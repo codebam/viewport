@@ -108,8 +108,24 @@ pub shareable extern service VeinRenderSys {
     fn gles_is_gles3(ctx_id: u64) -> i32 = "vein_gles_is_gles3"
     fn gles_background_effects_available(ctx_id: u64) -> i32 = "vein_gles_background_effects_available"
     fn gles_create_fbo(ctx_id: u64, width: i32, height: i32, fourcc: u32) -> u64 = "vein_gles_create_fbo"
+    fn gles_create_scanout_fbo(
+        ctx_id: u64,
+        width: i32,
+        height: i32,
+        fourcc: u32,
+        mut out_dmabuf_fd: i32,
+        mut out_stride: u32,
+        mut out_modifier: u64,
+    ) -> u64 = "vein_gles_create_scanout_fbo"
     fn gles_destroy_fbo(ctx_id: u64, fbo_id: u64) = "vein_gles_destroy_fbo"
     fn gles_bind_fbo(ctx_id: u64, fbo_id: u64, width: i32, height: i32) -> i32 = "vein_gles_bind_fbo"
+    fn gles_finish(ctx_id: u64) = "vein_gles_finish"
+    fn gles_query_dmabuf_formats(
+        ctx_id: u64,
+        @ptr mut out_fourccs: [u32],
+        @ptr mut out_modifiers: [u64],
+        max_pairs: u32,
+    ) -> i32 = "vein_gles_query_dmabuf_formats"
     fn gles_upload_shm(ctx_id: u64, @ptr pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> u64 = "vein_gles_upload_shm"
     fn gles_import_dmabuf(ctx_id: u64, desc: RawGlesDmabuf) -> u64 = "vein_gles_import_dmabuf"
     fn gles_destroy_texture(ctx_id: u64, tex_id: u64) = "vein_gles_destroy_texture"

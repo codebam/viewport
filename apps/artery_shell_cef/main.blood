@@ -5,13 +5,129 @@ namespace artery.shell.cef;
 
 pub const QUEUE_LIMIT: u64 = 512
 
-/// Native CEF CAPI shim probe.
+/// Native CEF CAPI shim bindings (`c/artery_cef_shim.c`).
 pub extern service CefShim {
     priv fn available() -> i32 = "artery_cef_available"
+    priv fn execute_process(argc: i32, argv: Option<std.ffi.Ptr<u8>>) -> i32 = "artery_cef_execute_process"
+    priv fn run(
+        argc: i32,
+        argv: Option<std.ffi.Ptr<u8>>,
+        url: std.ffi.CStr,
+        cache_dir: std.ffi.CStr,
+        transparent: i32,
+        user: Option<std.ffi.Ptr<u8>>,
+        on_devtools: Option<std.ffi.Ptr<u8>>,
+        on_crash: Option<std.ffi.Ptr<u8>>,
+        on_closed: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "artery_cef_run"
 }
 
 pub fn cef_available() -> bool needs { CefShim } {
     CefShim.available() != 0
+}
+
+/// Parsed geometry options alongside shared `artery.bridge.Options`.
+@derive(Copy, Eq, Show)
+pub struct WindowSize {
+    pub width: u32
+    pub height: u32
+}
+
+priv fn parse_dim_flag(args: [str], name: str, default_val: u32) -> u32 {
+    let prefix = "$name="
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let raw: Option<str> = if arg.starts_with(prefix) {
+            .Some(arg[prefix.len()..arg.len()].clone())
+        } else if arg == name && i + 1 < args.len() {
+            .Some(args[i + 1].clone())
+        } else {
+            .None
+        }
+        if raw is .Some(s) {
+            let n = std.num.parse_u64(s) catch { _ => 0u64 }
+            if n > 0u64 && n <= 32768u64 {
+                return n.to_u32()
+            }
+        }
+        i += 1
+    }
+    default_val
+}
+
+/// Parse `--width` / `--height` CLI flags (defaults to 1920x1080).
+pub fn parse_window_size(args: [str]) -> WindowSize {
+    WindowSize {
+        width: parse_dim_flag(args, "--width", 1920u32)
+        height: parse_dim_flag(args, "--height", 1080u32)
+    }
+}
+
+priv fn flush_outbound(ipc_fd: i32, mut outbound: artery.bridge.Outbound) -> bool needs { artery.bridge.BridgeSys } {
+    loop {
+        match outbound.take_batch() {
+            .Some(buf) => {
+                let rc = artery.bridge.write_fd(ipc_fd, buf.view_of())
+                if rc < 0 {
+                    return false
+                }
+            }
+            .None => return true
+        }
+    }
+}
+
+priv fn is_quit_event(json: str) -> bool {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) {
+        .Some("quit") => true
+        _ => false
+    }
+}
+
+priv fn pump_ipc_once(
+    ipc_fd: i32,
+    mut reader: artery.bridge.LineReader,
+    mut state: CefBridgeState,
+    mut outbound: artery.bridge.Outbound,
+    has_browser: bool,
+) -> i32 needs { artery.bridge.BridgeSys } {
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    let rrc = artery.bridge.read_fd_chunk(ipc_fd, mut buf, mut got_n)
+    if rrc == artery.bridge.LINE_EOF || rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
+        return -1i32
+    }
+    if rrc == artery.bridge.LINE_OK {
+        let n = got_n.to_u64()
+        if n > 0u64 {
+            if !reader.feed(buf[0..n]) {
+                return -1i32
+            }
+            loop {
+                match reader.next_line(false) {
+                    .Line(ln) => {
+                        if is_quit_event(ln) {
+                            return 1i32
+                        }
+                        let _ = state.on_compositor_event(ln, has_browser)
+                    }
+                    .Eof | .Overrun => return -1i32
+                    .Pending => break
+                }
+            }
+        }
+    }
+    if !flush_outbound(ipc_fd, mut outbound) {
+        return -1i32
+    }
+    0i32
 }
 
 /// Bounded counter tracking `Deliver` tasks in flight on CEF's unbounded UI task queue.
@@ -145,22 +261,70 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 return 1
             }
         }
+        let win_size = parse_window_size(argv.view_of())
+        let transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
+        let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
+        let extra = artery.bridge.extra_args_env("VIEWPORT_CEF_ARGS")
+        let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of())
+
+        if cef_available() {
+            let sub_rc = CefShim.execute_process(0i32, .None)
+            if sub_rc >= 0 {
+                return sub_rc.to_u8()
+            }
+        }
+
+        let ipc_fd = artery.bridge.connect_socket(opts.socket)
+        if ipc_fd < 0 {
+            std.sys.Stdio.eprintln("artery_shell_cef: failed to connect to ${opts.socket}")
+            return 1
+        }
+
         let cache = try {
             artery.bridge.PrivateDir.new("viewport-shell-cef")?
         } catch {
             e => {
+                artery.bridge.close_fd(ipc_fd)
                 std.sys.Stdio.eprintln("artery_shell_cef: $e")
                 return 1
             }
         }
-        let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
-        let extra = artery.bridge.extra_args_env("VIEWPORT_CEF_ARGS")
-        let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of())
-        let _state = CefBridgeState.new()
-        let ok = cef_available()
+
+        let state = CefBridgeState.new()
+        let reader = artery.bridge.LineReader.new()
+        let outbound = artery.bridge.Outbound.new()
+        let _ = outbound.send("{\"type\":\"config.query\"}")
+        let _ = outbound.send("{\"type\":\"output.query\"}")
+        let _ = flush_outbound(ipc_fd, mut outbound)
+
+        if !cef_available() {
+            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}, ${win_size.width}x${win_size.height}); set CEF_PATH")
+            artery.bridge.close_fd(ipc_fd)
+            artery.bridge.PrivateDir.cleanup(move cache)
+            return 1
+        }
+
+        let _ = pump_ipc_once(ipc_fd, mut reader, mut state, mut outbound, false)
+
+        let rc = provide { std.mem.Arena } {
+            let curl = std.ffi.CStr.from_str(opts.url) catch { std.Malformed { .. } => c"" }
+            let ccache = std.ffi.CStr.from_str(cache.path) catch { std.Malformed { .. } => c"" }
+            CefShim.run(
+                0i32,
+                .None,
+                curl,
+                ccache,
+                if transparent { 1i32 } else { 0i32 },
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+        }
+        artery.bridge.close_fd(ipc_fd)
         artery.bridge.PrivateDir.cleanup(move cache)
-        if !ok {
-            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}); set CEF_PATH")
+        if rc != 0 {
+            std.sys.Stdio.eprintln("artery_shell_cef: cef_run failed (rc=$rc)")
             return 1
         }
         0

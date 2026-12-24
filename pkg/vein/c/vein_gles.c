@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef EGL_PLATFORM_SURFACELESS_MESA
 #define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
@@ -48,10 +49,14 @@ typedef PFNEGLDESTROYIMAGEKHRPROC         FnEglDestroyImageKHR;
 typedef PFNGLEGLIMAGETARGETTEXTURE2DOESPROC FnGlEGLImageTargetTexture2DOES;
 typedef EGLBoolean (*FnEglExportDMABUFImageQueryMESA)(EGLDisplay dpy, EGLImageKHR image, int *fourcc, int *num_planes, EGLuint64KHR *modifiers);
 typedef EGLBoolean (*FnEglExportDMABUFImageMESA)(EGLDisplay dpy, EGLImageKHR image, int *fds, EGLint *strides, EGLint *offsets);
+typedef EGLBoolean (*FnEglQueryDmaBufFormatsEXT)(EGLDisplay dpy, EGLint max_formats, EGLint *formats, EGLint *num_formats);
+typedef EGLBoolean (*FnEglQueryDmaBufModifiersEXT)(EGLDisplay dpy, EGLint format, EGLint max_modifiers, EGLuint64KHR *modifiers, EGLBoolean *external_only, EGLint *num_modifiers);
 
 typedef struct {
     GLuint fbo;
     GLuint tex;
+    EGLImageKHR egl_image;
+    struct gbm_bo *gbm_bo;
     int32_t width;
     int32_t height;
     uint32_t fourcc;
@@ -91,6 +96,8 @@ typedef struct {
     FnGlEGLImageTargetTexture2DOES  p_glEGLImageTargetTexture2DOES;
     FnEglExportDMABUFImageQueryMESA p_eglExportDMABUFImageQueryMESA;
     FnEglExportDMABUFImageMESA      p_eglExportDMABUFImageMESA;
+    FnEglQueryDmaBufFormatsEXT      p_eglQueryDmaBufFormatsEXT;
+    FnEglQueryDmaBufModifiersEXT    p_eglQueryDmaBufModifiersEXT;
 
     GLuint vao;
 
@@ -580,6 +587,8 @@ static uint64_t finish_ctx_init(GlesCtx *c, uint32_t slot_idx) {
     c->p_glEGLImageTargetTexture2DOES = (FnGlEGLImageTargetTexture2DOES)eglGetProcAddress("glEGLImageTargetTexture2DOES");
     c->p_eglExportDMABUFImageQueryMESA = (FnEglExportDMABUFImageQueryMESA)eglGetProcAddress("eglExportDMABUFImageQueryMESA");
     c->p_eglExportDMABUFImageMESA = (FnEglExportDMABUFImageMESA)eglGetProcAddress("eglExportDMABUFImageMESA");
+    c->p_eglQueryDmaBufFormatsEXT = (FnEglQueryDmaBufFormatsEXT)eglGetProcAddress("eglQueryDmaBufFormatsEXT");
+    c->p_eglQueryDmaBufModifiersEXT = (FnEglQueryDmaBufModifiersEXT)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
 
     if (ext_has(egl_exts, "EGL_EXT_image_dma_buf_import") &&
         c->p_eglCreateImageKHR && c->p_eglDestroyImageKHR && c->p_glEGLImageTargetTexture2DOES) {
@@ -693,6 +702,14 @@ void vein_gles_destroy(uint64_t ctx_id) {
         if (c->fbos[i].in_use) {
             if (c->fbos[i].fbo) glDeleteFramebuffers(1, &c->fbos[i].fbo);
             if (c->fbos[i].tex) glDeleteTextures(1, &c->fbos[i].tex);
+            if (c->fbos[i].egl_image && c->p_eglDestroyImageKHR) {
+                c->p_eglDestroyImageKHR(c->dpy, c->fbos[i].egl_image);
+            }
+            if (c->fbos[i].gbm_bo) {
+                gbm_bo_destroy(c->fbos[i].gbm_bo);
+            }
+            c->fbos[i].egl_image = EGL_NO_IMAGE_KHR;
+            c->fbos[i].gbm_bo = NULL;
             c->fbos[i].in_use = 0;
         }
     }
@@ -768,11 +785,272 @@ uint64_t vein_gles_create_fbo(uint64_t ctx_id, int32_t width, int32_t height, ui
     GlesFboSlot *s = &c->fbos[idx];
     s->fbo = fbo;
     s->tex = tex;
+    s->egl_image = EGL_NO_IMAGE_KHR;
+    s->gbm_bo = NULL;
     s->width = width;
     s->height = height;
     s->fourcc = fourcc;
     s->gen = (s->gen + 1u) ? (s->gen + 1u) : 1u;
     s->in_use = 1;
+    return mk_h(s->gen, idx);
+}
+
+static int pair_already_emitted(
+    const uint32_t *fourccs,
+    const uint64_t *mods,
+    uint32_t count,
+    uint32_t fourcc,
+    uint64_t mod
+) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (fourccs[i] == fourcc && mods[i] == mod) return 1;
+    }
+    return 0;
+}
+
+static void emit_dmabuf_format_mods(
+    GlesCtx *c,
+    uint32_t fmt,
+    uint32_t *out_fourccs,
+    uint64_t *out_modifiers,
+    uint32_t max_pairs,
+    uint32_t *io_count
+) {
+    if (*io_count >= max_pairs) return;
+    if (!c->p_eglQueryDmaBufModifiersEXT) {
+        if (!pair_already_emitted(out_fourccs, out_modifiers, *io_count, fmt, DRM_FORMAT_MOD_LINEAR)) {
+            out_fourccs[*io_count] = fmt;
+            out_modifiers[*io_count] = DRM_FORMAT_MOD_LINEAR;
+            (*io_count)++;
+        }
+        return;
+    }
+
+    EGLint num_mods = 0;
+    if (!c->p_eglQueryDmaBufModifiersEXT(c->dpy, (EGLint)fmt, 0, NULL, NULL, &num_mods) || num_mods <= 0) {
+        if (!pair_already_emitted(out_fourccs, out_modifiers, *io_count, fmt, DRM_FORMAT_MOD_LINEAR)) {
+            out_fourccs[*io_count] = fmt;
+            out_modifiers[*io_count] = DRM_FORMAT_MOD_LINEAR;
+            (*io_count)++;
+        }
+        return;
+    }
+
+    EGLuint64KHR *mods = (EGLuint64KHR *)malloc((size_t)num_mods * sizeof(EGLuint64KHR));
+    EGLBoolean *ext_only = (EGLBoolean *)malloc((size_t)num_mods * sizeof(EGLBoolean));
+    if (!mods || !ext_only) {
+        free(mods);
+        free(ext_only);
+        return;
+    }
+
+    EGLint got = 0;
+    if (c->p_eglQueryDmaBufModifiersEXT(c->dpy, (EGLint)fmt, num_mods, mods, ext_only, &got) && got > 0) {
+        // Prioritize DRM_FORMAT_MOD_LINEAR first if present and non-external-only.
+        for (EGLint i = 0; i < got && *io_count < max_pairs; i++) {
+            if (mods[i] == DRM_FORMAT_MOD_LINEAR && !ext_only[i]) {
+                if (!pair_already_emitted(out_fourccs, out_modifiers, *io_count, fmt, DRM_FORMAT_MOD_LINEAR)) {
+                    out_fourccs[*io_count] = fmt;
+                    out_modifiers[*io_count] = DRM_FORMAT_MOD_LINEAR;
+                    (*io_count)++;
+                }
+                break;
+            }
+        }
+        for (EGLint i = 0; i < got && *io_count < max_pairs; i++) {
+            if (ext_only[i]) continue;
+            uint64_t m = (uint64_t)mods[i];
+            if (!pair_already_emitted(out_fourccs, out_modifiers, *io_count, fmt, m)) {
+                out_fourccs[*io_count] = fmt;
+                out_modifiers[*io_count] = m;
+                (*io_count)++;
+            }
+        }
+    }
+    free(mods);
+    free(ext_only);
+}
+
+int32_t vein_gles_query_dmabuf_formats(
+    uint64_t ctx_id,
+    uint32_t *out_fourccs,
+    uint64_t *out_modifiers,
+    uint32_t max_pairs
+) {
+    GlesCtx *c = get_ctx(ctx_id);
+    if (!c || !out_fourccs || !out_modifiers || max_pairs == 0u) return 0;
+
+    static const uint32_t k_priority_fourccs[] = {
+        DRM_FORMAT_XRGB8888,
+        DRM_FORMAT_ARGB8888,
+        DRM_FORMAT_XBGR8888,
+        DRM_FORMAT_ABGR8888,
+        DRM_FORMAT_XRGB2101010,
+        DRM_FORMAT_ARGB2101010,
+    };
+    const size_t n_prio = sizeof(k_priority_fourccs) / sizeof(k_priority_fourccs[0]);
+    uint32_t count = 0u;
+
+    if (c->has_dmabuf_modifiers && c->p_eglQueryDmaBufFormatsEXT) {
+        EGLint num_fmts = 0;
+        if (c->p_eglQueryDmaBufFormatsEXT(c->dpy, 0, NULL, &num_fmts) && num_fmts > 0) {
+            EGLint *fmts = (EGLint *)malloc((size_t)num_fmts * sizeof(EGLint));
+            if (fmts) {
+                EGLint got = 0;
+                if (c->p_eglQueryDmaBufFormatsEXT(c->dpy, num_fmts, fmts, &got) && got > 0) {
+                    // Priority formats first.
+                    for (size_t p = 0; p < n_prio && count < max_pairs; p++) {
+                        uint32_t target = k_priority_fourccs[p];
+                        for (EGLint i = 0; i < got; i++) {
+                            if ((uint32_t)fmts[i] == target) {
+                                emit_dmabuf_format_mods(c, target, out_fourccs, out_modifiers, max_pairs, &count);
+                                break;
+                            }
+                        }
+                    }
+                    // Remaining driver-advertised formats.
+                    for (EGLint i = 0; i < got && count < max_pairs; i++) {
+                        uint32_t fmt = (uint32_t)fmts[i];
+                        int is_prio = 0;
+                        for (size_t p = 0; p < n_prio; p++) {
+                            if (k_priority_fourccs[p] == fmt) { is_prio = 1; break; }
+                        }
+                        if (is_prio) continue;
+                        emit_dmabuf_format_mods(c, fmt, out_fourccs, out_modifiers, max_pairs, &count);
+                    }
+                }
+                free(fmts);
+            }
+        }
+    }
+
+    if (count == 0u) {
+        if (count < max_pairs) {
+            out_fourccs[count] = DRM_FORMAT_XRGB8888;
+            out_modifiers[count] = DRM_FORMAT_MOD_LINEAR;
+            count++;
+        }
+        if (count < max_pairs) {
+            out_fourccs[count] = DRM_FORMAT_ARGB8888;
+            out_modifiers[count] = DRM_FORMAT_MOD_LINEAR;
+            count++;
+        }
+    }
+    return (int32_t)count;
+}
+
+uint64_t vein_gles_create_scanout_fbo(
+    uint64_t ctx_id,
+    int32_t width,
+    int32_t height,
+    uint32_t fourcc,
+    int32_t *out_dmabuf_fd,
+    uint32_t *out_stride,
+    uint64_t *out_modifier
+) {
+    GlesCtx *c = get_ctx(ctx_id);
+    if (!c || !c->gbm || width <= 0 || height <= 0 ||
+        !out_dmabuf_fd || !out_stride || !out_modifier) {
+        return 0u;
+    }
+    if (!c->p_eglCreateImageKHR || !c->p_eglDestroyImageKHR || !c->p_glEGLImageTargetTexture2DOES) {
+        return 0u;
+    }
+    if (vein_gles_make_current(ctx_id) != 0) return 0u;
+
+    uint32_t idx = MAX_GLES_FBOS;
+    for (uint32_t i = 0; i < MAX_GLES_FBOS; i++) {
+        if (!c->fbos[i].in_use) { idx = i; break; }
+    }
+    if (idx >= MAX_GLES_FBOS) return 0u;
+
+    uint32_t fmt = (fourcc != 0u) ? fourcc : DRM_FORMAT_XRGB8888;
+    struct gbm_bo *bo = gbm_bo_create(
+        c->gbm,
+        (uint32_t)width,
+        (uint32_t)height,
+        fmt,
+        GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING
+    );
+    if (!bo) return 0u;
+
+    int fd = gbm_bo_get_fd(bo);
+    uint32_t stride = gbm_bo_get_stride(bo);
+    uint32_t offset = gbm_bo_get_offset(bo, 0);
+    uint64_t modifier = gbm_bo_get_modifier(bo);
+    if (fd < 0 || stride == 0u) {
+        if (fd >= 0) close(fd);
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
+
+    EGLint attribs[24];
+    int n = 0;
+    attribs[n++] = EGL_WIDTH;
+    attribs[n++] = (EGLint)width;
+    attribs[n++] = EGL_HEIGHT;
+    attribs[n++] = (EGLint)height;
+    attribs[n++] = EGL_LINUX_DRM_FOURCC_EXT;
+    attribs[n++] = (EGLint)fmt;
+    attribs[n++] = EGL_DMA_BUF_PLANE0_FD_EXT;
+    attribs[n++] = (EGLint)fd;
+    attribs[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+    attribs[n++] = (EGLint)offset;
+    attribs[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+    attribs[n++] = (EGLint)stride;
+    if (c->has_dmabuf_modifiers && modifier != DRM_FORMAT_MOD_INVALID) {
+        attribs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+        attribs[n++] = (EGLint)(modifier & 0xFFFFFFFFu);
+        attribs[n++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+        attribs[n++] = (EGLint)((modifier >> 32) & 0xFFFFFFFFu);
+    }
+    attribs[n++] = EGL_NONE;
+
+    EGLImageKHR img = c->p_eglCreateImageKHR(c->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
+    if (img == EGL_NO_IMAGE_KHR) {
+        close(fd);
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    c->p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+        c->p_eglDestroyImageKHR(c->dpy, img);
+        close(fd);
+        gbm_bo_destroy(bo);
+        return 0u;
+    }
+
+    GlesFboSlot *s = &c->fbos[idx];
+    s->fbo = fbo;
+    s->tex = tex;
+    s->egl_image = img;
+    s->gbm_bo = bo;
+    s->width = width;
+    s->height = height;
+    s->fourcc = fmt;
+    s->gen = (s->gen + 1u) ? (s->gen + 1u) : 1u;
+    s->in_use = 1;
+
+    *out_dmabuf_fd = fd;
+    *out_stride = stride;
+    *out_modifier = modifier;
     return mk_h(s->gen, idx);
 }
 
@@ -784,7 +1062,25 @@ void vein_gles_destroy_fbo(uint64_t ctx_id, uint64_t fbo_id) {
         if (s->fbo) glDeleteFramebuffers(1, &s->fbo);
         if (s->tex) glDeleteTextures(1, &s->tex);
     }
+    if (s->egl_image && c->p_eglDestroyImageKHR) {
+        c->p_eglDestroyImageKHR(c->dpy, s->egl_image);
+    }
+    if (s->gbm_bo) {
+        gbm_bo_destroy(s->gbm_bo);
+    }
+    s->fbo = 0;
+    s->tex = 0;
+    s->egl_image = EGL_NO_IMAGE_KHR;
+    s->gbm_bo = NULL;
     s->in_use = 0;
+}
+
+void vein_gles_finish(uint64_t ctx_id) {
+    GlesCtx *c = get_ctx(ctx_id);
+    if (!c) return;
+    if (vein_gles_make_current(ctx_id) == 0) {
+        glFinish();
+    }
 }
 
 int32_t vein_gles_bind_fbo(uint64_t ctx_id, uint64_t fbo_id, int32_t width, int32_t height) {

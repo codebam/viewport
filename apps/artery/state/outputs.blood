@@ -19,6 +19,22 @@ pub fn VrrMode.from_str(s: str) -> VrrMode {
     }
 }
 
+pub fn VrrMode.wire_name(r#self: VrrMode) -> str {
+    match r#self {
+        .Off => "off"
+        .Always => "always"
+        .Fullscreen => "fullscreen"
+        .GameOrVideo => "game-or-video"
+    }
+}
+
+pub fn VrrMode.is_enabled(r#self: VrrMode) -> bool {
+    match r#self {
+        .Off => false
+        _ => true
+    }
+}
+
 pub fn vrr_effective(mode: VrrMode, fullscreen: bool, game_or_video: bool) -> bool {
     match mode {
         .Off => false
@@ -62,9 +78,12 @@ pub struct OutputInfo {
     pub y: i32 = 0
     pub enabled: bool = true
     pub active: bool = false
+    pub primary: bool = false
+    pub power: bool = true
     pub hdr: bool = false
     pub hdr_capable: bool = false
     pub vrr: VrrMode = .Off
+    pub gamma_temp: f64 = 6500.0
     pub mirror_of: Option<str> = .None
     pub icc_path: Option<str> = .None
     pub has_vcgt: bool = false
@@ -180,14 +199,85 @@ pub struct OutputManager {
     pub revert_ms: u64 = PROVISIONAL_REVERT_MS
     pub adaptive_sync: bool = false
     pub cm_auto_hdr: bool = true
+    pub gamma_temp: f64 = 6500.0
     pub auto_hdr_tracked: Map<str, u32> = Map.new()
     pub auto_hdr_attempts: u32 = 0
 }
 
 pub fn OutputManager.new(width: u32, height: u32) -> OutputManager {
     let mgr: OutputManager = OutputManager {}
-    mgr.list.push(OutputInfo { name: "HEADLESS-1", width, height, active: true })
+    mgr.list.push(OutputInfo { name: "HEADLESS-1", width, height, active: true, primary: true })
     mgr
+}
+
+pub fn OutputManager.active_name(r#self: OutputManager) -> Option<str> {
+    for i in 0..r#self.list.len() {
+        if r#self.list[i].active {
+            return .Some(r#self.list[i].name.clone())
+        }
+    }
+    for i in 0..r#self.list.len() {
+        if r#self.list[i].primary {
+            return .Some(r#self.list[i].name.clone())
+        }
+    }
+    if !r#self.list.is_empty() {
+        return .Some(r#self.list[0].name.clone())
+    }
+    .None
+}
+
+pub fn OutputManager.set_active(mut r#self: OutputManager, name: str) -> bool {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i
+        .None => return false,
+    }
+    for i in 0..r#self.list.len() {
+        r#self.list[i].active = (i == idx)
+        r#self.list[i].primary = (i == idx)
+    }
+    true
+}
+
+pub fn OutputManager.set_power(mut r#self: OutputManager, name: str, on: bool) -> bool {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i
+        .None => return false,
+    }
+    r#self.list[idx].power = on
+    true
+}
+
+pub fn OutputManager.set_vrr(mut r#self: OutputManager, name: str, mode: VrrMode) -> bool {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i
+        .None => return false,
+    }
+    r#self.list[idx].vrr = mode
+    true
+}
+
+pub fn OutputManager.set_hdr(mut r#self: OutputManager, name: str, enabled: bool) -> bool {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i
+        .None => return false,
+    }
+    r#self.list[idx].hdr = enabled
+    true
+}
+
+pub fn clamp_gamma_temp(kelvin: f64) -> f64 {
+    if kelvin.is_nan() { return 6500.0 }
+    if kelvin < 1000.0 { 1000.0 } else if kelvin > 25000.0 { 25000.0 } else { kelvin }
+}
+
+pub fn OutputManager.set_gamma_temp(mut r#self: OutputManager, kelvin: f64) -> f64 {
+    let clamped = clamp_gamma_temp(kelvin)
+    r#self.gamma_temp = clamped
+    for i in 0..r#self.list.len() {
+        r#self.list[i].gamma_temp = clamped
+    }
+    clamped
 }
 
 pub fn OutputManager.find_index(r#self: OutputManager, name: str) -> Option<u64> {

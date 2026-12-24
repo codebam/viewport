@@ -4,6 +4,24 @@ namespace vein.compositor
 /// wp_viewporter, wp_fractional_scale_manager_v1, wp_alpha_modifier_v1,
 /// wp_content_type_manager_v1, wp_tearing_control_manager_v1,
 /// wp_fifo_manager_v1, and wp_commit_timing_manager_v1.
+@derive(Copy, Eq, Show)
+pub struct DmabufPlane {
+    pub plane_idx: u32
+    pub fd: i32
+    pub offset: u32
+    pub stride: u32
+    pub modifier: u64
+}
+
+pub struct DmabufBuffer {
+    pub obj_id: u64
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub flags: u32
+    pub planes: Vec<DmabufPlane>
+}
+
 pub struct CompositorState {
     pub surfaces: Map<u64, SurfaceState>
     pub regions: Map<u64, WlRegion>
@@ -14,6 +32,13 @@ pub struct CompositorState {
     pub presentation: PresentationState
     pub dmabuf: vein.dmabuf.DmabufManager
     pub syncobj: vein.dmabuf.SyncobjManager
+
+    // Real zwp_linux_dmabuf_v1 buffer & feedback tracking
+    pub dmabuf_main_device: u64
+    pub dmabuf_formats: Vec<(u32, u64)>
+    pub dmabuf_buffers: Map<u64, DmabufBuffer>
+    pub pending_dmabuf_feedbacks: Vec<u64>
+    dmabuf_pending_params: Map<u64, Vec<DmabufPlane>>
 
     // Auxiliary protocol object -> surface_id mappings
     pub viewport_to_surface: Map<u64, u64>
@@ -27,6 +52,12 @@ pub struct CompositorState {
 }
 
 pub fn CompositorState.new(main_device: u64) -> CompositorState {
+    let dmabuf_fmts: Vec<(u32, u64)> = [
+        (vein.dmabuf.FOURCC_ARGB8888, vein.dmabuf.MOD_LINEAR),
+        (vein.dmabuf.FOURCC_XRGB8888, vein.dmabuf.MOD_LINEAR),
+        (vein.dmabuf.FOURCC_ABGR8888, vein.dmabuf.MOD_LINEAR),
+        (vein.dmabuf.FOURCC_XBGR8888, vein.dmabuf.MOD_LINEAR),
+    ]
     CompositorState {
         surfaces: Map.new(),
         regions: Map.new(),
@@ -37,6 +68,11 @@ pub fn CompositorState.new(main_device: u64) -> CompositorState {
         presentation: PresentationState.new(),
         dmabuf: vein.dmabuf.DmabufManager.new(main_device),
         syncobj: vein.dmabuf.SyncobjManager.new(),
+        dmabuf_main_device: main_device,
+        dmabuf_formats: move dmabuf_fmts,
+        dmabuf_buffers: Map.new(),
+        pending_dmabuf_feedbacks: [],
+        dmabuf_pending_params: Map.new(),
         viewport_to_surface: Map.new(),
         surface_has_viewport: Map.new(),
         frac_scale_to_surface: Map.new(),
@@ -46,6 +82,21 @@ pub fn CompositorState.new(main_device: u64) -> CompositorState {
         fifo_to_surface: Map.new(),
         commit_timer_to_surface: Map.new(),
     }
+}
+
+pub fn CompositorState.build_dmabuf_format_table(c: CompositorState) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(c.dmabuf_formats.len() * 16u64)
+    for fmt in c.dmabuf_formats {
+        let (fourcc, modifier) = fmt
+        buf.push_u32_le(fourcc)
+        buf.push_u32_le(0u32)
+        buf.push_u64_le(modifier)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn CompositorState.get_single_pixel(c: CompositorState, buf_id: u64) -> Option<(u8, u8, u8, u8)> {
+    c.single_pixel.get_rgba8(buf_id)
 }
 
 pub fn CompositorState.get_surface_view(c: CompositorState, surface_id: u64) -> Option<view SurfaceState> {
@@ -145,8 +196,19 @@ pub fn CompositorState.handle_request(
 
     // Delegate buffer manager / presentation / dmabuf / syncobj
     if c.single_pixel.handle_request(ev) { return true }
-    if c.dmabuf.handle_request(ev, dmabuf_table_fd) { return true }
+    if handle_dmabuf_request(mut c, ev, dmabuf_table_fd) { return true }
     if c.syncobj.handle_request(ev) { return true }
+
+    if r.iface_idx == vein.proto.IFACE_WL_BUFFER {
+        if r.opcode == vein.proto.REQ_WL_BUFFER_DESTROY {
+            let _ = c.dmabuf_buffers.remove(r.obj_id)
+            c.dmabuf.remove_object(r.obj_id)
+            c.single_pixel.remove_buffer(r.obj_id)
+            vein.wl.destroy_resource(r.obj_id)
+            return true
+        }
+        return false
+    }
 
     if r.iface_idx == vein.proto.IFACE_WL_COMPOSITOR {
         if r.opcode == vein.proto.REQ_WL_COMPOSITOR_CREATE_SURFACE {
@@ -255,6 +317,11 @@ pub fn CompositorState.handle_request(
         if r.opcode == vein.proto.REQ_WP_VIEWPORT_DESTROY {
             if c.viewport_to_surface.remove(r.obj_id) is .Some(surf_id) {
                 let _ = c.surface_has_viewport.remove(surf_id)
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    surf.pending.viewport_src = .None
+                    surf.pending.viewport_dst = .None
+                    c.surfaces.insert(surf_id, move surf)
+                }
             }
             return true
         } else if r.opcode == vein.proto.REQ_WP_VIEWPORT_SET_SOURCE {
@@ -494,6 +561,9 @@ priv fn handle_surface_request(mut c: CompositorState, r: vein.wl.RawEvent, now_
         } else if c.single_pixel.get_color(buf_id) is .Some(color) {
             surf.pending.buffer = AttachedBuffer.SinglePixel { buffer_obj_id: buf_id, color }
             surf.pending.buffer_size = vein.util.SizeI32.new(1i32, 1i32)
+        } else if c.dmabuf_buffers.get_view(buf_id) is .Some(db) {
+            surf.pending.buffer = AttachedBuffer.Dmabuf { buffer_obj_id: buf_id }
+            surf.pending.buffer_size = vein.util.SizeI32.new(db.width.to_i32(), db.height.to_i32())
         } else if c.dmabuf.get_buffer_view(buf_id) is .Some(db) {
             surf.pending.buffer = AttachedBuffer.Dmabuf { buffer_obj_id: buf_id }
             surf.pending.buffer_size = vein.util.SizeI32.new(db.width, db.height)
@@ -535,6 +605,194 @@ priv fn handle_surface_request(mut c: CompositorState, r: vein.wl.RawEvent, now_
 
     c.surfaces.insert(r.obj_id, move surf)
     true
+}
+
+priv fn handle_dmabuf_request(
+    mut c: CompositorState,
+    ev: vein.wl.WlEvent,
+    dmabuf_table_fd: i32,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.iface_idx == vein.proto.IFACE_ZWP_LINUX_DMABUF_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_CREATE_PARAMS {
+            if r.new_obj_id != 0u64 {
+                c.dmabuf_pending_params.insert(r.new_obj_id, [])
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK
+               || r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK {
+            let fb_obj_id = r.new_obj_id
+            if fb_obj_id != 0u64 {
+                if dmabuf_table_fd >= 0i32 && c.dmabuf_main_device != 0u64 {
+                    c.dmabuf.feedback.send_to(fb_obj_id, dmabuf_table_fd)
+                } else {
+                    c.pending_dmabuf_feedbacks.push(fb_obj_id)
+                }
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_DESTROY {
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_LINUX_BUFFER_PARAMS_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY {
+            let _ = c.dmabuf_pending_params.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_ADD {
+            if r.arg_count < 6u32 {
+                return true
+            }
+            let fd = r.args[0].fd
+            let plane_idx = r.args[1].u
+            let offset = r.args[2].u
+            let stride = r.args[3].u
+            let mod_hi = r.args[4].u
+            let mod_lo = r.args[5].u
+            let modifier = (mod_hi.to_u64() << 32u64) | mod_lo.to_u64()
+            if plane_idx.to_u64() >= vein.dmabuf.MAX_PLANES {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
+                    "dmabuf plane index out of range",
+                )
+                return true
+            }
+            if c.dmabuf_pending_params.remove(r.obj_id) is .Some(planes) {
+                let duplicate = false
+                for p in planes {
+                    if p.plane_idx == plane_idx {
+                        duplicate = true
+                    }
+                }
+                if duplicate {
+                    c.dmabuf_pending_params.insert(r.obj_id, move planes)
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET,
+                        "dmabuf plane already set",
+                    )
+                    return true
+                }
+                planes.push(DmabufPlane { plane_idx, fd, offset, stride, modifier })
+                c.dmabuf_pending_params.insert(r.obj_id, move planes)
+            } else {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                    "buffer params already used",
+                )
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE {
+            return true
+        } else if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_CREATE
+               || r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED {
+            let is_immed = r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_CREATE_IMMED
+            let base: u64 = if is_immed { 1u64 } else { 0u64 }
+            let width_i = r.args[base].i
+            let height_i = r.args[base + 1u64].i
+            let format = r.args[base + 2u64].u
+            let flags = r.args[base + 3u64].u
+
+            let .Some(planes) = c.dmabuf_pending_params.remove(r.obj_id) else {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                    "buffer params already used",
+                )
+                return true
+            }
+
+            if width_i <= 0i32 || height_i <= 0i32 {
+                if is_immed {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS,
+                        "invalid dmabuf dimensions",
+                    )
+                } else {
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_BUFFER_PARAMS_V1_FAILED, [], [])
+                }
+                return true
+            }
+            if format == 0u32 {
+                if is_immed {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+                        "invalid dmabuf format",
+                    )
+                } else {
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_BUFFER_PARAMS_V1_FAILED, [], [])
+                }
+                return true
+            }
+            if planes.is_empty() {
+                if is_immed {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE,
+                        "dmabuf has no planes",
+                    )
+                } else {
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_BUFFER_PARAMS_V1_FAILED, [], [])
+                }
+                return true
+            }
+
+            let buf_obj_id: u64 = if is_immed {
+                r.new_obj_id
+            } else {
+                vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_WL_BUFFER, 1u32)
+            }
+            if buf_obj_id == 0u64 {
+                if !is_immed {
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_BUFFER_PARAMS_V1_FAILED, [], [])
+                }
+                return true
+            }
+
+            // Mirror into vein.dmabuf.DmabufManager for callers using get_buffer_view
+            let raw_planes: Vec<vein.dmabuf.Plane> = []
+            let mod_val = planes[0].modifier
+            for p in planes {
+                raw_planes.push(vein.dmabuf.Plane.new(p.fd, p.offset, p.stride))
+            }
+            let bid = c.dmabuf.next_buf_id
+            c.dmabuf.next_buf_id += 1u64
+            let y_inv = (flags & vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT) != 0u32
+            c.dmabuf.buffers.insert(buf_obj_id, vein.dmabuf.Dmabuf {
+                id: bid,
+                width: width_i,
+                height: height_i,
+                fourcc: format,
+                modifier: mod_val,
+                flags,
+                planes: move raw_planes,
+                y_inverted: y_inv,
+            })
+
+            c.dmabuf_buffers.insert(buf_obj_id, DmabufBuffer {
+                obj_id: buf_obj_id,
+                width: width_i.to_u32(),
+                height: height_i.to_u32(),
+                format,
+                flags,
+                planes: move planes,
+            })
+
+            if !is_immed {
+                let args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(buf_obj_id)]
+                vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_BUFFER_PARAMS_V1_CREATED, args, [])
+            }
+            return true
+        }
+        return false
+    }
+
+    false
 }
 
 priv fn fixed_to_f64(raw: i32) -> f64 {

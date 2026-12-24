@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "vein_abi.h"
 #include "vein_wl_protocols.gen.h"
 
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1224,6 +1225,54 @@ int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, siz
     sigaction(SIGBUS, &old_sa, NULL);
     wl_shm_buffer_end_access(shm);
     return faulted ? -6 : 0;
+}
+
+uint32_t vein_wl_shm_buffer_size(uint64_t buffer_obj_id) {
+    ObjSlot *os = get_obj(buffer_obj_id);
+    if (!os || !os->wl) return 0u;
+    struct wl_shm_buffer *sb = wl_shm_buffer_get(os->wl);
+    if (!sb) return 0u;
+    int32_t w = wl_shm_buffer_get_width(sb);
+    int32_t h = wl_shm_buffer_get_height(sb);
+    int32_t stride = wl_shm_buffer_get_stride(sb);
+    if (w <= 0 || h <= 0 || stride <= 0) return 0u;
+    uint64_t total = (uint64_t)h * (uint64_t)stride;
+    if (total == 0u || total > 0xFFFFFFFFu) return 0u;
+    return (uint32_t)total;
+}
+
+int32_t vein_wl_create_memfd_with_bytes(const uint8_t *data, size_t len) {
+    if (len > 0u && !data) return -1;
+    int fd = -1;
+#ifdef MFD_CLOEXEC
+    fd = memfd_create("vein-tbl", MFD_CLOEXEC);
+#endif
+    if (fd < 0) {
+        char tmpl[] = "/tmp/vein-tbl-XXXXXX";
+        fd = mkstemp(tmpl);
+        if (fd < 0) return -1;
+        unlink(tmpl);
+        set_cloexec_fd(fd);
+    }
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+    return (int32_t)fd;
 }
 
 void vein_wl_close_fd(int32_t fd) {

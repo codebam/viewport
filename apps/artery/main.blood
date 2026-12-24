@@ -554,15 +554,35 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                     }
                 }
                 if !sent_wl {
+                    // Try closing XWayland X11 window via WM_DELETE_WINDOW.
+                    let sent_x11 = false
+                    for li in 0..rt.x11_links.len() {
+                        if rt.x11_links[li].view_id == cvid {
+                            let xid = rt.x11_links[li].x11_win
+                            if rt.x11wm.is_some() {
+                                let taken = rt.x11wm.clone()
+                                rt.x11wm = .None
+                                if taken is .Some(wm_in) {
+                                    let wm = wm_in.clone()
+                                    wm.close_window(xid)
+                                    rt.x11wm = .Some(move wm)
+                                    sent_x11 = true
+                                }
+                            }
+                            break
+                        }
+                    }
                     // Fallback: close matching xdg_toplevel by surface_id if view_id link wasn't matched.
-                    if state.views.find_index(cvid) is .Some(vidx) {
-                        let vsurf = state.views.items[vidx].surface_id
-                        for ti in 0..rt.handlers.xdg.toplevels.len() {
-                            let tl = rt.handlers.xdg.toplevels[ti]
-                            for si in 0..rt.handlers.xdg.surfaces.len() {
-                                if rt.handlers.xdg.surfaces[si].obj_id == tl.xdg_surface_id && rt.handlers.xdg.surfaces[si].surface_id == vsurf {
-                                    vein.wl.post_event(tl.obj_id, vein.proto.EV_XDG_TOPLEVEL_CLOSE, [], [])
-                                    break
+                    if !sent_x11 {
+                        if state.views.find_index(cvid) is .Some(vidx) {
+                            let vsurf = state.views.items[vidx].surface_id
+                            for ti in 0..rt.handlers.xdg.toplevels.len() {
+                                let tl = rt.handlers.xdg.toplevels[ti]
+                                for si in 0..rt.handlers.xdg.surfaces.len() {
+                                    if rt.handlers.xdg.surfaces[si].obj_id == tl.xdg_surface_id && rt.handlers.xdg.surfaces[si].surface_id == vsurf {
+                                        vein.wl.post_event(tl.obj_id, vein.proto.EV_XDG_TOPLEVEL_CLOSE, [], [])
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -610,6 +630,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         // Poll --watch-shell debounced reload.
         rt.poll_shell_watch(mut state, now_ms)
         artery.runtime_lock_clip.poll_config_watch(mut rt.lc, mut state, now_ms)
+
+        // Apply pending DRM/KMS & libinput hardware state (VRR, HDR, gamma/night-light, cursor warp, input config).
+        rt.apply_pending_hardware(mut state, now_ms)
 
         state.tick_housekeeping(now_ms)
         if state.auto_hdr_pending {

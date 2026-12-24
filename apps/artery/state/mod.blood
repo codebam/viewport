@@ -22,6 +22,25 @@ pub fn unscale_about(px: f64, py: f64, ox: f64, oy: f64, scale: f64) -> (f64, f6
     artery.state.capture.unscale_about(px, py, ox, oy, scale)
 }
 
+/// Live libinput / seat input configuration updated by `input.config` IPC.
+pub struct InputConfig {
+    pub accel_speed: Option<f64> = .None
+    pub accel_profile: Option<str> = .None
+    pub natural_scroll: Option<bool> = .None
+    pub tap_to_click: Option<bool> = .None
+    pub disable_while_typing: Option<bool> = .None
+    pub left_handed: Option<bool> = .None
+    pub scroll_method: Option<str> = .None
+    pub click_method: Option<str> = .None
+    pub middle_emulation: Option<bool> = .None
+    pub scroll_factor: Option<f64> = .None
+    pub repeat_rate: Option<i32> = .None
+    pub repeat_delay: Option<i32> = .None
+    pub xkb_layout: Option<str> = .None
+    pub xkb_variant: Option<str> = .None
+    pub xkb_options: Option<str> = .None
+}
+
 /// Central compositor state owning registries, output manager, lock/PAM, shell lifecycle,
 /// input subsystem, IPC server, and deferred layout coalescing flags.
 pub struct ArteryState {
@@ -56,7 +75,52 @@ pub struct ArteryState {
     pub pending_clip_forget: bool = false
     pub pending_close_view_ids: Vec<u32> = []
     pub pending_unlock: Option<(u64, str)> = .None
+    pub pending_drm_vrr: Vec<(str, bool)> = []
+    pub pending_drm_hdr: Vec<(str, bool)> = []
+    pub pending_drm_power: Vec<(str, bool)> = []
+    pub pending_drm_gamma_temp: Option<f64> = .None
+    pub pending_cursor_warp: Option<(f64, f64)> = .None
+    pub pending_input_config_dirty: bool = false
+    pub input_config: InputConfig = InputConfig {}
     pub clipboard_history_json: str = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+}
+
+pub fn ArteryState.queue_drm_vrr(mut r#self: ArteryState, name: str, enabled: bool) {
+    for i in 0..r#self.pending_drm_vrr.len() {
+        if r#self.pending_drm_vrr[i].0 == name {
+            r#self.pending_drm_vrr[i] = (name.clone(), enabled)
+            return
+        }
+    }
+    r#self.pending_drm_vrr.push((name.clone(), enabled))
+}
+
+pub fn ArteryState.queue_drm_hdr(mut r#self: ArteryState, name: str, enabled: bool) {
+    for i in 0..r#self.pending_drm_hdr.len() {
+        if r#self.pending_drm_hdr[i].0 == name {
+            r#self.pending_drm_hdr[i] = (name.clone(), enabled)
+            return
+        }
+    }
+    r#self.pending_drm_hdr.push((name.clone(), enabled))
+}
+
+pub fn ArteryState.queue_drm_power(mut r#self: ArteryState, name: str, on: bool) {
+    for i in 0..r#self.pending_drm_power.len() {
+        if r#self.pending_drm_power[i].0 == name {
+            r#self.pending_drm_power[i] = (name.clone(), on)
+            return
+        }
+    }
+    r#self.pending_drm_power.push((name.clone(), on))
+}
+
+pub fn ArteryState.queue_drm_gamma_temp(mut r#self: ArteryState, temp_k: f64) {
+    r#self.pending_drm_gamma_temp = .Some(artery.state.outputs.clamp_gamma_temp(temp_k))
+}
+
+pub fn ArteryState.queue_cursor_warp(mut r#self: ArteryState, x: f64, y: f64) {
+    r#self.pending_cursor_warp = .Some((x, y))
 }
 
 pub fn ArteryState.new(width: u32, height: u32) -> ArteryState {

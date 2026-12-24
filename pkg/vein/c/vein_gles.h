@@ -28,10 +28,26 @@ int32_t  vein_gles_make_current(uint64_t ctx_id);
 int32_t  vein_gles_is_gles3(uint64_t ctx_id);
 int32_t  vein_gles_background_effects_available(uint64_t ctx_id);
 
-// Framebuffer objects
+// Framebuffer objects & scanout
 uint64_t vein_gles_create_fbo(uint64_t ctx_id, int32_t width, int32_t height, uint32_t fourcc);
+uint64_t vein_gles_create_scanout_fbo(
+    uint64_t ctx_id,
+    int32_t width,
+    int32_t height,
+    uint32_t fourcc,
+    int32_t *out_dmabuf_fd,
+    uint32_t *out_stride,
+    uint64_t *out_modifier
+);
 void     vein_gles_destroy_fbo(uint64_t ctx_id, uint64_t fbo_id);
 int32_t  vein_gles_bind_fbo(uint64_t ctx_id, uint64_t fbo_id, int32_t width, int32_t height);
+void     vein_gles_finish(uint64_t ctx_id);
+int32_t  vein_gles_query_dmabuf_formats(
+    uint64_t ctx_id,
+    uint32_t *out_fourccs,
+    uint64_t *out_modifiers,
+    uint32_t max_pairs
+);
 
 // Textures (SHM & DMA-BUF)
 uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);

@@ -306,10 +306,192 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     let cur = std.json.Cursor.new(raw.view_of())
     if req_type.starts_with("view.") {
         artery.apply.view.dispatch(mut state, req_type, cur, client_id)
-    } else if req_type.starts_with("output.") {
+    } else if req_type.starts_with("output.") || req_type == "night_light" {
         artery.apply.output.dispatch(mut state, req_type, cur, client_id)
     } else if req_type.starts_with("config.") || req_type == "settings.apply" {
         artery.apply.config.dispatch(mut state, req_type, cur, client_id)
+    } else if req_type == "cursor.warp" {
+        let rx = try { (cur.field("x")?).as_f64()? } catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: missing x\"}"); state.dispatch_client = 0; return } }
+        let ry = try { (cur.field("y")?).as_f64()? } catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: missing y\"}"); state.dispatch_client = 0; return } }
+        if rx.is_nan() || ry.is_nan() {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"cursor.warp\",\"message\":\"cursor.warp: invalid coordinates\"}")
+        } else {
+            let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+            state.input.move_pointer(rx, ry, now_ms)
+            state.queue_cursor_warp(state.input.pointer_x, state.input.pointer_y)
+            state.needs_render = true
+        }
+    } else if req_type == "input.config" {
+        if (try { Option<std.json.Cursor>.Some(cur.field("accel_speed")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            let v = f.as_f64() catch { std.json.Bad { .. } => 0.0 }
+            if !v.is_nan() {
+                let clamped = if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+                state.input_config.accel_speed = .Some(clamped)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("accel_profile")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.accel_profile = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("natural_scroll")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<bool>.Some(f.as_bool()?) } catch { std.json.Bad { .. } => Option<bool>.None }) is .Some(b) {
+                state.input_config.natural_scroll = .Some(b)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("tap_to_click")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<bool>.Some(f.as_bool()?) } catch { std.json.Bad { .. } => Option<bool>.None }) is .Some(b) {
+                state.input_config.tap_to_click = .Some(b)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("disable_while_typing")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<bool>.Some(f.as_bool()?) } catch { std.json.Bad { .. } => Option<bool>.None }) is .Some(b) {
+                state.input_config.disable_while_typing = .Some(b)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("left_handed")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<bool>.Some(f.as_bool()?) } catch { std.json.Bad { .. } => Option<bool>.None }) is .Some(b) {
+                state.input_config.left_handed = .Some(b)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("scroll_method")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.scroll_method = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("click_method")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.click_method = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("middle_emulation")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<bool>.Some(f.as_bool()?) } catch { std.json.Bad { .. } => Option<bool>.None }) is .Some(b) {
+                state.input_config.middle_emulation = .Some(b)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("scroll_factor")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            let v = f.as_f64() catch { std.json.Bad { .. } => 0.0 }
+            if !v.is_nan() && v > 0.0 {
+                state.input_config.scroll_factor = .Some(v)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("repeat_rate")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<i64>.Some(f.as_i64()?) } catch { std.json.Bad { .. } => Option<i64>.None }) is .Some(v) {
+                let rr = v.to_i32()
+                state.input_config.repeat_rate = .Some(rr)
+                state.config.keyboard.repeat_rate = .Some(rr)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("repeat_delay")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<i64>.Some(f.as_i64()?) } catch { std.json.Bad { .. } => Option<i64>.None }) is .Some(v) {
+                let rd = v.to_i32()
+                state.input_config.repeat_delay = .Some(rd)
+                state.config.keyboard.repeat_delay = .Some(rd)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("layout")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.xkb_layout = .Some(s.clone())
+                state.config.keyboard.layout = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("xkb_layout")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.xkb_layout = .Some(s.clone())
+                state.config.keyboard.layout = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("variant")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.xkb_variant = .Some(s.clone())
+                state.config.keyboard.variant = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("xkb_variant")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.xkb_variant = .Some(s.clone())
+                state.config.keyboard.variant = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("options")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.xkb_options = .Some(s.clone())
+                state.config.keyboard.options = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("xkb_options")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.input_config.xkb_options = .Some(s.clone())
+                state.config.keyboard.options = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("rules")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.config.keyboard.rules = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("model")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<str>.Some(f.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(s) {
+                state.config.keyboard.model = .Some(s)
+            }
+        }
+        if (try { Option<std.json.Cursor>.Some(cur.field("numlock_by_default")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+            if (try { Option<bool>.Some(f.as_bool()?) } catch { std.json.Bad { .. } => Option<bool>.None }) is .Some(b) {
+                state.config.keyboard.numlock_by_default = .Some(b)
+            }
+        }
+        state.pending_input_config_dirty = true
+        state.needs_render = true
+    } else if req_type == "background.focus" {
+        state.focused_view_id = 0
+        state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":0}", false)
+        state.needs_render = true
+    } else if req_type == "shell.command" {
+        let cmd = (try { (cur.field("command")?).as_str()? } catch { std.json.Bad { .. } => "" })
+        if cmd.is_empty() {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"shell.command\",\"message\":\"shell.command: missing command\"}")
+        } else {
+            let args_json = std.bytes.Bytes.new()
+            args_json.push_byte('[')
+            let args_key = line.find("\"args\"") catch { NotFound => line.len() }
+            if args_key < line.len() {
+                let tail = line[args_key..]
+                let open_b = tail.find("[") catch { NotFound => tail.len() }
+                if open_b < tail.len() {
+                    let pos: u64 = args_key + open_b + 1
+                    let count: u64 = 0
+                    while pos < line.len() && line.byte(pos) != ']' {
+                        if line.byte(pos) == '"' {
+                            let s = pos + 1
+                            let e = s
+                            while e < line.len() && line.byte(e) != '"' {
+                                if line.byte(e) == '\\' && e + 1 < line.len() { e += 2 } else { e += 1 }
+                            }
+                            if e < line.len() {
+                                if count > 0 { args_json.push_byte(',') }
+                                args_json.push_byte('"')
+                                args_json.push_str(line[s..e])
+                                args_json.push_byte('"')
+                                count += 1
+                                pos = e + 1
+                                continue
+                            }
+                            break
+                        }
+                        pos += 1
+                    }
+                }
+            }
+            args_json.push_byte(']')
+            let aj = args_json.to_str() ?? "[]"
+            state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${esc_json_str(cmd)}\",\"args\":$aj}", false)
+        }
+    } else if req_type == "extensions.query" {
+        state.ipc.send_to(client_id, "{\"type\":\"extensions.list\",\"extensions\":[]}")
+    } else if req_type == "extensions.reload" {
+        state.needs_render = true
+    } else if req_type == "config.extensions" {
+        state.needs_render = true
     } else if req_type == "bind.add" {
         let chord = (cur.field("chord") catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"bind.add\",\"message\":\"bind.add: missing chord\"}"); state.dispatch_client = 0; return } }).as_str() catch { std.json.Bad { .. } => "" }
         let action = (cur.field("action") catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"bind.add\",\"message\":\"bind.add: missing action\"}"); state.dispatch_client = 0; return } }).as_str() catch { std.json.Bad { .. } => "" }

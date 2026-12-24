@@ -44,7 +44,14 @@ pub fn ShmState.copy_buffer(
     max_bytes: u64,
 ) -> ShmCopyResult needs { vein.VeinSys } fails { ShmFault } {
     let cap = if max_bytes == 0u64 { 128u64 * 1024u64 * 1024u64 } else { max_bytes }
-    let dst: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let sz = vein.VeinSys.wl_shm_buffer_size(buffer_obj_id).to_u64()
+    if sz == 0u64 {
+        fail .NotShmBuffer
+    }
+    if sz > cap {
+        fail .BufferTooSmall
+    }
+    let dst: Vec<u8> = std.Vec.filled(sz, 0u8)
     let meta = vein.wl.ShmCopyMeta {
         width: 0u32,
         height: 0u32,
@@ -55,12 +62,12 @@ pub fn ShmState.copy_buffer(
     }
     let rc = vein.VeinSys.wl_shm_copy_buffer(
         buffer_obj_id,
-        mut dst.slice_mut(0u64, cap),
-        std.ffi.CSize.from_u64(cap),
+        mut dst.slice_mut(0u64, sz),
+        std.ffi.CSize.from_u64(sz),
         mut meta,
     )
     if rc == 0i32 {
-        let len = std.num.min(meta.data_len.to_u64(), cap)
+        let len = std.num.min(meta.data_len.to_u64(), sz)
         dst.truncate(len)
         return ShmCopyResult { meta, pixels: move dst }
     }

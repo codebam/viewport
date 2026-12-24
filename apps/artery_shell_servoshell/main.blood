@@ -490,8 +490,159 @@ pub fn create_script_dir(script: str) -> artery.bridge.PrivateDir needs { artery
     dir
 }
 
+/// Parsed geometry options alongside shared `artery.bridge.Options`.
+@derive(Copy, Eq, Show)
+pub struct WindowSize {
+    pub width: u32
+    pub height: u32
+}
+
+priv fn parse_dim_flag(args: [str], name: str, default_val: u32) -> u32 {
+    let prefix = "$name="
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let raw: Option<str> = if arg.starts_with(prefix) {
+            .Some(arg[prefix.len()..arg.len()].clone())
+        } else if arg == name && i + 1 < args.len() {
+            .Some(args[i + 1].clone())
+        } else {
+            .None
+        }
+        if raw is .Some(s) {
+            let n = std.num.parse_u64(s) catch { _ => 0u64 }
+            if n > 0u64 && n <= 32768u64 {
+                return n.to_u32()
+            }
+        }
+        i += 1
+    }
+    default_val
+}
+
+/// Parse `--width` / `--height` CLI flags (defaults to 1920x1080).
+pub fn parse_window_size(args: [str]) -> WindowSize {
+    WindowSize {
+        width: parse_dim_flag(args, "--width", 1920u32)
+        height: parse_dim_flag(args, "--height", 1080u32)
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_http_request(raw: str) -> Option<(BridgeRequest, str)> {
+    let hdr_end = raw.find("\r\n\r\n") catch { NotFound => return .None }
+    if hdr_end > MAX_HEADER_BYTES {
+        return .None
+    }
+    let head = raw[0..hdr_end].clone()
+    let body = raw[hdr_end + 4..].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let req_line = lines[0]
+    if req_line.len() > MAX_REQUEST_LINE {
+        return .None
+    }
+    let parts = artery.bridge.split_args_whitespace(req_line)
+    if parts.len() < 2 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let target = parts[1]
+    let qpos = target.find("?") catch { NotFound => target.len() }
+    let path = target[0..qpos].clone()
+    let query = if qpos < target.len() { target[qpos + 1..].clone() } else { "" }
+
+    let token: Option<str> = .None
+    let content_length: Option<u64> = .None
+    let keep_alive = true
+    let count = if lines.len() - 1 > MAX_HEADER_LINES { MAX_HEADER_LINES + 1 } else { lines.len() }
+    for i in 1..count {
+        let ln = lines[i]
+        let cpos = ln.find(":") catch { NotFound => continue }
+        let k = ascii_lower(ln[0..cpos].trim())
+        let v = ln[cpos + 1..].trim()
+        if k == "x-viewport-token" {
+            token = .Some(v.clone())
+        } else if k == "content-length" {
+            let n = std.num.parse_u64(v) catch { _ => MAX_BODY + 1 }
+            content_length = .Some(n)
+        } else if k == "connection" {
+            keep_alive = ascii_lower(v) != "close"
+        }
+    }
+    .Some((BridgeRequest { method, path, query, token, content_length, keep_alive }, body))
+}
+
+priv fn is_quit_event(json: str) -> bool {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) {
+        .Some("quit") => true
+        _ => false
+    }
+}
+
+priv fn flush_outbound(ipc_fd: i32, mut outbound: artery.bridge.Outbound) -> bool needs { artery.bridge.BridgeSys } {
+    loop {
+        match outbound.take_batch() {
+            .Some(buf) => {
+                let rc = artery.bridge.write_fd(ipc_fd, buf.view_of())
+                if rc < 0 {
+                    return false
+                }
+            }
+            .None => return true
+        }
+    }
+}
+
+priv fn serve_http_conn(
+    move conn_fd: std.os.Fd,
+    token: str,
+    mut log: EventLog,
+    mut outbound: artery.bridge.Outbound,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn_fd)
+    let buf = std.bytes.Bytes.new()
+    let got = std.sys.Net.recv_upto(conn_fd, mut buf, MAX_HEADER_BYTES + MAX_BODY) catch { _ => return }
+    if got == 0 {
+        return
+    }
+    let raw = buf.to_str() catch { std.Malformed { .. } => return }
+    let (resp, sent) = match parse_http_request(raw) {
+        .Some((req, body)) => handle_bridge_request(req, body, token, mut log)
+        .None => {
+            let empty_sent: Vec<str> = []
+            (BridgeResponse { status: 400, content_type: "text/plain", body: "bad request", keep_alive: false }, empty_sent)
+        }
+    }
+    for i in 0..sent.len() {
+        let _ = outbound.send(sent[i])
+    }
+    let wire = format_http_response(resp)
+    let _ = try std.sys.Net.send(conn_fd, std.bytes.of_str(wire).view_of())
+}
+
 /// Entry point for the out-of-process servoshell backend.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.ProcSys, std.sys.Clock } {
     provide { artery.bridge.BridgeSys, ServoshellSys } {
         ServoshellSys.catch_signals()
         let argv = std.os.args()
@@ -503,6 +654,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 return 1
             }
         }
+        let win_size = parse_window_size(argv.view_of())
         let token = try {
             artery.bridge.random_hex(16)?
         } catch {
@@ -511,20 +663,162 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 return 1
             }
         }
-        let script = bridge_script(0, token)
+
+        let ipc_fd = artery.bridge.connect_socket(opts.socket)
+        if ipc_fd < 0 {
+            std.sys.Stdio.eprintln("artery_shell_servoshell: failed to connect to ${opts.socket}")
+            return 1
+        }
+
+        let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), listen_opts) catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_servoshell: loopback bind failed: $e")
+                artery.bridge.close_fd(ipc_fd)
+                return 1
+            }
+        }
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let port = std.sys.Net.local_port(listener) catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_servoshell: local_port failed: $e")
+                std.sys.Net.close_quiet(move listener)
+                artery.bridge.close_fd(ipc_fd)
+                return 1
+            }
+        }
+
+        let script = bridge_script(port, token)
         let dir = try {
             create_script_dir(script)?
         } catch {
             e => {
                 std.sys.Stdio.eprintln("artery_shell_servoshell: $e")
+                std.sys.Net.close_quiet(move listener)
+                artery.bridge.close_fd(ipc_fd)
                 return 1
             }
         }
+
+        let bin = std.sys.Env.var("VIEWPORT_SERVOSHELL_BIN") ?? "servoshell"
         let extra = artery.bridge.extra_args_env("VIEWPORT_SERVOSHELL_ARGS")
-        let _cmd_args = build_servoshell_args(opts, dir.path, extra.view_of())
-        let _log = EventLog.new()
-        let _conns = ConnectionLimit.new()
+        let cmd_args = build_servoshell_args(opts, dir.path, extra.view_of())
+        let spawn_argv: Vec<str> = [bin.clone(), "--window-size=${win_size.width}x${win_size.height}"]
+        for i in 0..cmd_args.len() {
+            spawn_argv.push(cmd_args[i].clone())
+        }
+        let envp = std.sys.inherited_env()
+        let pid = std.sys.SpawnPid { value: 0 }
+        let spawn_rc = std.sys.ProcSys.spawn_attrs(mut pid, bin, .None, .None, spawn_argv, envp) catch {
+            std.os.Errno { code } => code
+        }
+        if spawn_rc != 0 || pid.value <= 0 {
+            std.sys.Stdio.eprintln("artery_shell_servoshell: failed to spawn $bin (errno=$spawn_rc)")
+            artery.bridge.PrivateDir.cleanup(move dir)
+            std.sys.Net.close_quiet(move listener)
+            artery.bridge.close_fd(ipc_fd)
+            return 1
+        }
+
+        let log = EventLog.new()
+        let conns = ConnectionLimit.new()
+        let reader = artery.bridge.LineReader.new()
+        let outbound = artery.bridge.Outbound.new()
+        let _ = outbound.send("{\"type\":\"config.query\"}")
+        let _ = outbound.send("{\"type\":\"output.query\"}")
+        let _ = flush_outbound(ipc_fd, mut outbound)
+
+        let ipc_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+        let running = true
+        while running && ServoshellSys.is_stopping() == 0 {
+            let had_activity = false
+            let got_n = std.ffi.CSize.from_u64(0u64)
+            let rrc = artery.bridge.read_fd_chunk(ipc_fd, mut ipc_buf, mut got_n)
+            if rrc == artery.bridge.LINE_EOF || rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
+                running = false
+                break
+            }
+            if rrc == artery.bridge.LINE_OK {
+                let n = got_n.to_u64()
+                if n > 0u64 {
+                    had_activity = true
+                    if !reader.feed(ipc_buf[0..n]) {
+                        running = false
+                        break
+                    }
+                    loop {
+                        match reader.next_line(false) {
+                            .Line(ln) => {
+                                if is_quit_event(ln) {
+                                    running = false
+                                    break
+                                }
+                                if artery.bridge.is_reload(ln) {
+                                    log.push(.Reload)
+                                } else {
+                                    log.push(.Event(ln))
+                                }
+                            }
+                            .Eof | .Overrun => {
+                                running = false
+                                break
+                            }
+                            .Pending => break
+                        }
+                    }
+                }
+            }
+
+            // Accept pending loopback HTTP bridge requests (bounded by MAX_CONNECTIONS).
+            loop {
+                if !conns.try_acquire() {
+                    break
+                }
+                let accepted = std.sys.Net.accept_nonblocking(listener) catch {
+                    _ => {
+                        conns.release()
+                        break
+                    }
+                }
+                had_activity = true
+                serve_http_conn(move accepted, token, mut log, mut outbound)
+                conns.release()
+            }
+
+            if !flush_outbound(ipc_fd, mut outbound) {
+                running = false
+                break
+            }
+
+            let exited = std.sys.peek_child_exit(pid.value) catch { _ => .None }
+            if exited is .Some(exit_info) {
+                let asked = ServoshellSys.is_stopping() != 0 || !running
+                let ok = match exit_info {
+                    .Code { code } => code == 0u8
+                    _ => false
+                }
+                if child_failed(ok, asked) {
+                    std.sys.Stdio.eprintln("artery_shell_servoshell: child exited unexpectedly ($exit_info)")
+                    log.close()
+                    artery.bridge.PrivateDir.cleanup(move dir)
+                    std.sys.Net.close_quiet(move listener)
+                    artery.bridge.close_fd(ipc_fd)
+                    return 1
+                }
+                running = false
+                break
+            }
+
+            if !had_activity {
+                std.time.sleep(std.time.millis(16))
+            }
+        }
+
+        log.close()
+        let _ = ServoshellSys.stop_child(pid.value, TERM_GRACE_MS.to_i32())
         artery.bridge.PrivateDir.cleanup(move dir)
+        std.sys.Net.close_quiet(move listener)
+        artery.bridge.close_fd(ipc_fd)
         0
     }
 }

@@ -15,6 +15,18 @@ pub fn SinglePixelManager.get_color(m: SinglePixelManager, buf_obj_id: u64) -> O
     m.buffers.get_cloned(buf_obj_id)
 }
 
+pub fn SinglePixelManager.get_rgba8(m: SinglePixelManager, buf_obj_id: u64) -> Option<(u8, u8, u8, u8)> {
+    if m.buffers.get_cloned(buf_obj_id) is .Some(c) {
+        return .Some((
+            (c.r >> 24u32).to_u8(),
+            (c.g >> 24u32).to_u8(),
+            (c.b >> 24u32).to_u8(),
+            (c.a >> 24u32).to_u8(),
+        ))
+    }
+    .None
+}
+
 pub fn SinglePixelManager.remove_buffer(mut m: SinglePixelManager, buf_obj_id: u64) {
     let _ = m.buffers.remove(buf_obj_id)
 }

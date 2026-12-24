@@ -1107,6 +1107,200 @@ void artery_sys_blit_surface(
     );
 }
 
+void artery_sys_blit_surface_scaled(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    const uint8_t *src,
+    size_t src_len,
+    int32_t sw,
+    int32_t sh,
+    uint32_t stride,
+    uint32_t fmt,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t src_x,
+    int32_t src_y,
+    int32_t src_w,
+    int32_t src_h,
+    uint8_t alpha
+) {
+    if (!dst || !src || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0 ||
+        dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 ||
+        stride < 4u || alpha == 0u) {
+        return;
+    }
+
+    int swap_rb = (fmt == 0x34324258u || fmt == 0x34324241u); /* XBGR8888 / ABGR8888 */
+    int opaque  = (fmt == 1u || fmt == 0x34324258u);          /* XRGB8888 / XBGR8888 */
+
+    if (!swap_rb && dst_w == src_w && dst_h == src_h &&
+        src_x >= 0 && src_y >= 0 && src_x + src_w <= sw && src_y + src_h <= sh) {
+        artery_sys_blit_surface_alpha(
+            dst, dst_len, fw, fh, src, src_len,
+            src_w, src_h, stride, fmt, dst_x, dst_y, src_x, src_y, alpha
+        );
+        return;
+    }
+
+    int32_t dx0 = dst_x < 0 ? 0 : dst_x;
+    int32_t dy0 = dst_y < 0 ? 0 : dst_y;
+    int32_t dx1 = (int64_t)dst_x + (int64_t)dst_w > (int64_t)fw ? fw : dst_x + dst_w;
+    int32_t dy1 = (int64_t)dst_y + (int64_t)dst_h > (int64_t)fh ? fh : dst_y + dst_h;
+    if (dx0 >= dx1 || dy0 >= dy1) return;
+
+    uint64_t dx_step = ((uint64_t)(uint32_t)src_w << 16) / (uint64_t)(uint32_t)dst_w;
+    uint64_t dy_step = ((uint64_t)(uint32_t)src_h << 16) / (uint64_t)(uint32_t)dst_h;
+    uint64_t sy_fp = (uint64_t)(uint32_t)(dy0 - dst_y) * dy_step;
+    uint32_t ga = (uint32_t)alpha;
+
+    for (int32_t dy = dy0; dy < dy1; dy++) {
+        int32_t sy = src_y + (int32_t)(sy_fp >> 16);
+        sy_fp += dy_step;
+        if (sy < 0) sy = 0;
+        if (sy >= sh) sy = sh - 1;
+
+        size_t srow_off = (size_t)sy * (size_t)stride;
+        size_t drow_off = (size_t)dy * (size_t)fw * 4u;
+        if (srow_off >= src_len || drow_off >= dst_len) continue;
+
+        uint64_t sx_fp = (uint64_t)(uint32_t)(dx0 - dst_x) * dx_step;
+        for (int32_t dx = dx0; dx < dx1; dx++) {
+            int32_t sx = src_x + (int32_t)(sx_fp >> 16);
+            sx_fp += dx_step;
+            if (sx < 0) sx = 0;
+            if (sx >= sw) sx = sw - 1;
+
+            size_t soff = srow_off + (size_t)sx * 4u;
+            size_t doff = drow_off + (size_t)dx * 4u;
+            if (soff + 4u > src_len || doff + 4u > dst_len) continue;
+
+            uint32_t sb, sg, sr;
+            if (swap_rb) {
+                sr = src[soff + 0u];
+                sg = src[soff + 1u];
+                sb = src[soff + 2u];
+            } else {
+                sb = src[soff + 0u];
+                sg = src[soff + 1u];
+                sr = src[soff + 2u];
+            }
+            uint32_t sa = opaque ? 255u : (uint32_t)src[soff + 3u];
+            uint8_t *dp = dst + doff;
+
+            if (opaque && ga == 255u) {
+                dp[0] = (uint8_t)sb;
+                dp[1] = (uint8_t)sg;
+                dp[2] = (uint8_t)sr;
+                dp[3] = 0xffu;
+            } else if (opaque) {
+                uint32_t inv = 255u - ga;
+                uint32_t b = (sb * ga + (uint32_t)dp[0] * inv) / 255u;
+                uint32_t g = (sg * ga + (uint32_t)dp[1] * inv) / 255u;
+                uint32_t r = (sr * ga + (uint32_t)dp[2] * inv) / 255u;
+                dp[0] = b > 255u ? 255u : (uint8_t)b;
+                dp[1] = g > 255u ? 255u : (uint8_t)g;
+                dp[2] = r > 255u ? 255u : (uint8_t)r;
+                dp[3] = 0xffu;
+            } else if (ga == 255u) {
+                if (sa == 255u) {
+                    dp[0] = (uint8_t)sb;
+                    dp[1] = (uint8_t)sg;
+                    dp[2] = (uint8_t)sr;
+                    dp[3] = 0xffu;
+                } else if (sa > 0u) {
+                    uint32_t inv = 255u - sa;
+                    uint32_t b = sb + ((uint32_t)dp[0] * inv) / 255u;
+                    uint32_t g = sg + ((uint32_t)dp[1] * inv) / 255u;
+                    uint32_t r = sr + ((uint32_t)dp[2] * inv) / 255u;
+                    dp[0] = b > 255u ? 255u : (uint8_t)b;
+                    dp[1] = g > 255u ? 255u : (uint8_t)g;
+                    dp[2] = r > 255u ? 255u : (uint8_t)r;
+                    dp[3] = 0xffu;
+                }
+            } else if (sa > 0u) {
+                uint32_t eff_a = (sa * ga) / 255u;
+                uint32_t inv = 255u - eff_a;
+                uint32_t b = (sb * ga + (uint32_t)dp[0] * inv) / 255u;
+                uint32_t g = (sg * ga + (uint32_t)dp[1] * inv) / 255u;
+                uint32_t r = (sr * ga + (uint32_t)dp[2] * inv) / 255u;
+                dp[0] = b > 255u ? 255u : (uint8_t)b;
+                dp[1] = g > 255u ? 255u : (uint8_t)g;
+                dp[2] = r > 255u ? 255u : (uint8_t)r;
+                dp[3] = 0xffu;
+            }
+        }
+    }
+}
+
+void artery_sys_fill_rect_alpha(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    uint8_t b,
+    uint8_t g,
+    uint8_t r,
+    uint8_t a
+) {
+    if (!dst || fw <= 0 || fh <= 0 || w <= 0 || h <= 0 || a == 0u) return;
+    int32_t x0 = x < 0 ? 0 : x;
+    int32_t y0 = y < 0 ? 0 : y;
+    int32_t x1 = (int64_t)x + (int64_t)w > (int64_t)fw ? fw : x + w;
+    int32_t y1 = (int64_t)y + (int64_t)h > (int64_t)fh ? fh : y + h;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    if (a == 255u) {
+        uint32_t px = (uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16) | (0xffu << 24);
+        for (int32_t dy = y0; dy < y1; dy++) {
+            size_t row_off = (size_t)dy * (size_t)fw * 4u;
+            size_t end_off = row_off + (size_t)x1 * 4u;
+            if (row_off >= dst_len) break;
+            if (end_off <= dst_len) {
+                uint32_t *dp = (uint32_t *)(dst + row_off);
+                for (int32_t dx = x0; dx < x1; dx++) {
+                    dp[dx] = px;
+                }
+            } else {
+                for (int32_t dx = x0; dx < x1; dx++) {
+                    size_t off = row_off + (size_t)dx * 4u;
+                    if (off + 4u > dst_len) break;
+                    dst[off + 0u] = b;
+                    dst[off + 1u] = g;
+                    dst[off + 2u] = r;
+                    dst[off + 3u] = 0xffu;
+                }
+            }
+        }
+        return;
+    }
+
+    uint32_t sa = (uint32_t)a;
+    uint32_t inv = 255u - sa;
+    uint32_t sb = (uint32_t)b * sa;
+    uint32_t sg = (uint32_t)g * sa;
+    uint32_t sr = (uint32_t)r * sa;
+    for (int32_t dy = y0; dy < y1; dy++) {
+        size_t row_off = (size_t)dy * (size_t)fw * 4u;
+        if (row_off >= dst_len) break;
+        for (int32_t dx = x0; dx < x1; dx++) {
+            size_t off = row_off + (size_t)dx * 4u;
+            if (off + 4u > dst_len) break;
+            dst[off + 0u] = (uint8_t)((sb + (uint32_t)dst[off + 0u] * inv) / 255u);
+            dst[off + 1u] = (uint8_t)((sg + (uint32_t)dst[off + 1u] * inv) / 255u);
+            dst[off + 2u] = (uint8_t)((sr + (uint32_t)dst[off + 2u] * inv) / 255u);
+            dst[off + 3u] = 0xffu;
+        }
+    }
+}
+
 static int str_contains_ci(const char *hay, const char *needle) {
     if (!needle || !needle[0]) return 1;
     if (!hay || !hay[0]) return 0;

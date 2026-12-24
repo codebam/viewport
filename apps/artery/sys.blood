@@ -122,6 +122,41 @@ pub shareable extern service ArterySys {
         src_y: i32,
         alpha: u8
     ) = "artery_sys_blit_surface_alpha";
+    fn blit_surface_scaled(
+        @ptr mut dst: [u8],
+        dst_len: u64,
+        fw: i32,
+        fh: i32,
+        @ptr src: [u8],
+        src_len: u64,
+        sw: i32,
+        sh: i32,
+        stride: u32,
+        fmt: u32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+        alpha: u8
+    ) = "artery_sys_blit_surface_scaled";
+    fn fill_rect_alpha(
+        @ptr mut dst: [u8],
+        dst_len: u64,
+        fw: i32,
+        fh: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        b: u8,
+        g: u8,
+        r: u8,
+        a: u8
+    ) = "artery_sys_fill_rect_alpha";
     fn scan_desktop_apps(filter: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_scan_desktop_apps";
     fn launch_desktop_app(app_id: std.ffi.CStr) -> i32 = "artery_sys_launch_desktop_app";
     fn fill_bg(@ptr mut dst: [u8], dst_len: u64, b: u8, g: u8, r: u8) = "artery_sys_fill_bg";

@@ -87,6 +87,8 @@ pub struct XdgShellState {
     pub tokens: Vec<ActivationTokenRecord>
     pub exports: Vec<ExportedToplevelRecord>
     pub icons: Vec<ToplevelIconRecord>
+    pub pending_move_requests: Vec<(u64, u32)>
+    pub pending_resize_requests: Vec<(u64, u32, u32)>
 }
 
 pub fn XdgShellState.new() -> XdgShellState {
@@ -105,6 +107,8 @@ pub fn XdgShellState.new() -> XdgShellState {
         tokens: [],
         exports: [],
         icons: [],
+        pending_move_requests: [],
+        pending_resize_requests: [],
     }
 }
 
@@ -180,6 +184,46 @@ priv fn XdgShellState.send_wm_capabilities(toplevel_obj: u64) needs { vein.VeinS
     let payload: Vec<u8> = []
     let arr = xdg_push_u32_array(mut payload, caps)
     vein.wl.post_event(toplevel_obj, vein.proto.EV_XDG_TOPLEVEL_WM_CAPABILITIES, [arr], payload.view_of())
+}
+
+priv fn XdgShellState.reply_configure_if_sent(
+    mut s: XdgShellState,
+    tl_idx: u64,
+    space: vein.desktop.Space,
+) needs { vein.VeinSys } {
+    let tl_obj = s.toplevels[tl_idx].obj_id
+    let xdg_surf_obj = s.toplevels[tl_idx].xdg_surface_id
+    let wid = s.toplevels[tl_idx].window_id
+    let configured = false
+    let gw: i32 = 0i32
+    let gh: i32 = 0i32
+    for si in 0..s.surfaces.len() {
+        if s.surfaces[si].obj_id == xdg_surf_obj {
+            configured = s.surfaces[si].pending_serial != 0u32
+            gw = s.surfaces[si].geometry.width
+            gh = s.surfaces[si].geometry.height
+            break
+        }
+    }
+    if !configured { return }
+    let states: Vec<u32> = []
+    if s.toplevels[tl_idx].maximized {
+        states.push(vein.proto.ENUM_XDG_TOPLEVEL_STATE_MAXIMIZED)
+    }
+    if s.toplevels[tl_idx].fullscreen {
+        states.push(vein.proto.ENUM_XDG_TOPLEVEL_STATE_FULLSCREEN)
+    }
+    for w in space.windows {
+        if w.id == wid {
+            if w.activated {
+                states.push(vein.proto.ENUM_XDG_TOPLEVEL_STATE_ACTIVATED)
+            }
+            break
+        }
+    }
+    let w_out = if gw > 0i32 { gw } else { 0i32 }
+    let h_out = if gh > 0i32 { gh } else { 0i32 }
+    let _ = s.configure_toplevel(tl_obj, xdg_surf_obj, w_out, h_out, states.view_of())
 }
 
 pub fn XdgShellState.handle_event(
@@ -402,6 +446,10 @@ pub fn XdgShellState.handle_event(
                     }
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_PARENT {
                     s.toplevels[i].parent_toplevel_id = r.args[0].obj_id
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_MOVE {
+                    s.pending_move_requests.push((wid, r.args[1].u))
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_RESIZE {
+                    s.pending_resize_requests.push((wid, r.args[1].u, r.args[2].u))
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MIN_SIZE {
                     s.toplevels[i].min_w = r.args[0].i
                     s.toplevels[i].min_h = r.args[1].i
@@ -413,26 +461,31 @@ pub fn XdgShellState.handle_event(
                     for w in 0..space.windows.len() {
                         if space.windows[w].id == wid { space.windows[w].maximized = true }
                     }
+                    s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_UNSET_MAXIMIZED {
                     s.toplevels[i].maximized = false
                     for w in 0..space.windows.len() {
                         if space.windows[w].id == wid { space.windows[w].maximized = false }
                     }
+                    s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_FULLSCREEN {
                     s.toplevels[i].fullscreen = true
                     for w in 0..space.windows.len() {
                         if space.windows[w].id == wid { space.windows[w].fullscreen = true }
                     }
+                    s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_UNSET_FULLSCREEN {
                     s.toplevels[i].fullscreen = false
                     for w in 0..space.windows.len() {
                         if space.windows[w].id == wid { space.windows[w].fullscreen = false }
                     }
+                    s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MINIMIZED {
                     s.toplevels[i].minimized = true
                     for w in 0..space.windows.len() {
                         if space.windows[w].id == wid { space.windows[w].minimized = true }
                     }
+                    s.reply_configure_if_sent(i, space)
                 } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_DESTROY {
                     space.remove_window(wid)
                     s.toplevels.retain { t => t.obj_id != r.obj_id }
@@ -522,8 +575,12 @@ pub fn XdgShellState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ZXDG_TOPLEVEL_DECORATION_V1 {
         if r.opcode == vein.proto.REQ_ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE {
-            let mode = r.args[0].u
-            vein.wl.post_event(r.obj_id, vein.proto.EV_ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE, [vein.wl.RawArg.uint(mode)], [])
+            vein.wl.post_event(
+                r.obj_id,
+                vein.proto.EV_ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)],
+                [],
+            )
         } else if r.opcode == vein.proto.REQ_ZXDG_TOPLEVEL_DECORATION_V1_UNSET_MODE {
             vein.wl.post_event(
                 r.obj_id,
@@ -551,7 +608,12 @@ pub fn XdgShellState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION {
         if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_REQUEST_MODE {
-            vein.wl.post_event(r.obj_id, vein.proto.EV_ORG_KDE_KWIN_SERVER_DECORATION_MODE, [vein.wl.RawArg.uint(r.args[0].u)], [])
+            vein.wl.post_event(
+                r.obj_id,
+                vein.proto.EV_ORG_KDE_KWIN_SERVER_DECORATION_MODE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)],
+                [],
+            )
         } else if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_RELEASE {
             vein.wl.destroy_resource(r.obj_id)
         }

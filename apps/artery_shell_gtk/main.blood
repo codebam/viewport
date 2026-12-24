@@ -18,13 +18,137 @@ pub const RETRY_WITHOUT_DMABUF: i32 = 87
 /// Exit status telling the compositor this slot exhausted all recovery attempts.
 pub const DEGRADED_EXHAUSTED: i32 = 88
 
-/// Native GTK4 + WebKitGTK 6.0 shim probe.
+/// Native GTK4 + WebKitGTK 6.0 shim bindings (`c/artery_gtk_shim.c`).
 pub extern service GtkShim {
     priv fn available() -> i32 = "artery_gtk_available"
+    priv fn run(
+        shell_url: std.ffi.CStr,
+        subframe_guard_js: std.ffi.CStr,
+        fallback_html: std.ffi.CStr,
+        transparent: i32,
+        inspector: i32,
+        degraded: i32,
+        user: Option<std.ffi.Ptr<u8>>,
+        on_message: Option<std.ffi.Ptr<u8>>,
+        check_origin: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "artery_gtk_run"
 }
 
 pub fn gtk_available() -> bool needs { GtkShim } {
     GtkShim.available() != 0
+}
+
+/// Parsed geometry options alongside shared `artery.bridge.Options`.
+@derive(Copy, Eq, Show)
+pub struct WindowSize {
+    pub width: u32
+    pub height: u32
+}
+
+priv fn parse_dim_flag(args: [str], name: str, default_val: u32) -> u32 {
+    let prefix = "$name="
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let raw: Option<str> = if arg.starts_with(prefix) {
+            .Some(arg[prefix.len()..arg.len()].clone())
+        } else if arg == name && i + 1 < args.len() {
+            .Some(args[i + 1].clone())
+        } else {
+            .None
+        }
+        if raw is .Some(s) {
+            let n = std.num.parse_u64(s) catch { _ => 0u64 }
+            if n > 0u64 && n <= 32768u64 {
+                return n.to_u32()
+            }
+        }
+        i += 1
+    }
+    default_val
+}
+
+/// Parse `--width` / `--height` CLI flags (defaults to 1920x1080).
+pub fn parse_window_size(args: [str]) -> WindowSize {
+    WindowSize {
+        width: parse_dim_flag(args, "--width", 1920u32)
+        height: parse_dim_flag(args, "--height", 1080u32)
+    }
+}
+
+priv fn flush_outbound(ipc_fd: i32, mut outbound: artery.bridge.Outbound) -> bool needs { artery.bridge.BridgeSys } {
+    loop {
+        match outbound.take_batch() {
+            .Some(buf) => {
+                let rc = artery.bridge.write_fd(ipc_fd, buf.view_of())
+                if rc < 0 {
+                    return false
+                }
+            }
+            .None => return true
+        }
+    }
+}
+
+priv fn is_quit_event(json: str) -> bool {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) {
+        .Some("quit") => true
+        _ => false
+    }
+}
+
+/// Drain non-blocking IPC events and dispatch reload/quit state transitions.
+priv fn pump_ipc_once(
+    ipc_fd: i32,
+    mut reader: artery.bridge.LineReader,
+    mut queue: artery.bridge.EventQueue,
+    mut outbound: artery.bridge.Outbound,
+    mut origin: OriginGate,
+    mut loaded: bool,
+    mut drain: Drain,
+) -> i32 needs { artery.bridge.BridgeSys } {
+    let buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    let rrc = artery.bridge.read_fd_chunk(ipc_fd, mut buf, mut got_n)
+    if rrc == artery.bridge.LINE_EOF || rrc == artery.bridge.LINE_ERR || rrc == artery.bridge.LINE_OVERRUN {
+        return -1i32
+    }
+    if rrc == artery.bridge.LINE_OK {
+        let n = got_n.to_u64()
+        if n > 0u64 {
+            if !reader.feed(buf[0..n]) {
+                return -1i32
+            }
+            loop {
+                match reader.next_line(false) {
+                    .Line(ln) => {
+                        if is_quit_event(ln) {
+                            return 1i32
+                        }
+                        if artery.bridge.is_reload(ln) {
+                            let _ = forced_reload(if loaded { .Shell } else { .Fallback }, origin.allows())
+                            loaded = false
+                            let _ = drain.finish()
+                        } else if deliver_live_must_queue(loaded, drain, queue) {
+                            let _ = queue.push(ln)
+                        }
+                    }
+                    .Eof | .Overrun => return -1i32
+                    .Pending => break
+                }
+            }
+        }
+    }
+    if !flush_outbound(ipc_fd, mut outbound) {
+        return -1i32
+    }
+    0i32
 }
 
 /// Three-state view contents for reload and load-failure decisions.
@@ -228,7 +352,7 @@ pub fn deliver_live_must_queue(loaded: bool, drain: Drain, queue: artery.bridge.
 
 /// Entry point for the out-of-process WebKitGTK shell.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    provide { GtkShim } {
+    provide { artery.bridge.BridgeSys, GtkShim } {
         let argv = std.os.args()
         let opts = try {
             artery.bridge.parse_checked(argv.view_of())?
@@ -238,12 +362,64 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 return 1
             }
         }
-        let _transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
-        let _degraded = artery.bridge.env_flag("WEBKIT_DISABLE_DMABUF_RENDERER")
-        if !gtk_available() {
-            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url})")
+        let win_size = parse_window_size(argv.view_of())
+        let transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
+        let degraded = artery.bridge.env_flag("WEBKIT_DISABLE_DMABUF_RENDERER")
+
+        let ipc_fd = artery.bridge.connect_socket(opts.socket)
+        if ipc_fd < 0 {
+            std.sys.Stdio.eprintln("artery_shell_gtk: failed to connect to ${opts.socket}")
             return 1
         }
-        0
+
+        let origin = OriginGate.new()
+        origin.update_uri(.Some(opts.url.clone()))
+        let reader = artery.bridge.LineReader.new()
+        let queue = artery.bridge.EventQueue.new(512u64)
+        let outbound = artery.bridge.Outbound.new()
+        let drain = Drain.new()
+        let loaded = false
+        let _ = outbound.send("{\"type\":\"config.query\"}")
+        let _ = outbound.send("{\"type\":\"output.query\"}")
+        let _ = flush_outbound(ipc_fd, mut outbound)
+
+        if !gtk_available() {
+            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url}, ${win_size.width}x${win_size.height})")
+            artery.bridge.close_fd(ipc_fd)
+            return 1
+        }
+
+        // Drain any immediate compositor snapshot before entering GTK main loop.
+        let _ = pump_ipc_once(ipc_fd, mut reader, mut queue, mut outbound, mut origin, mut loaded, mut drain)
+
+        let fallback_html = "<!doctype html><html><body><h1>Viewport Shell</h1><p>Reloading...</p></body></html>"
+        let rc = provide { std.mem.Arena } {
+            let curl = std.ffi.CStr.from_str(opts.url) catch { std.Malformed { .. } => c"" }
+            let cguard = std.ffi.CStr.from_str(artery_ipc.SUBFRAME_GUARD) catch { std.Malformed { .. } => c"" }
+            let cfb = std.ffi.CStr.from_str(fallback_html) catch { std.Malformed { .. } => c"" }
+            GtkShim.run(
+                curl,
+                cguard,
+                cfb,
+                if transparent { 1i32 } else { 0i32 },
+                if opts.inspector { 1i32 } else { 0i32 },
+                if degraded { 1i32 } else { 0i32 },
+                .None,
+                .None,
+                .None,
+            )
+        }
+        // Preserve exit codes 87 (RETRY_WITHOUT_DMABUF) / 88 (DEGRADED_EXHAUSTED).
+        if rc == RETRY_WITHOUT_DMABUF || rc == DEGRADED_EXHAUSTED {
+            artery.bridge.close_fd(ipc_fd)
+            return rc.to_u8()
+        }
+        if rc < 0 {
+            std.sys.Stdio.eprintln("artery_shell_gtk: gtk_run failed (rc=$rc)")
+            artery.bridge.close_fd(ipc_fd)
+            return 1
+        }
+        artery.bridge.close_fd(ipc_fd)
+        if rc > 0 && rc < 256 { rc.to_u8() } else { 0u8 }
     }
 }

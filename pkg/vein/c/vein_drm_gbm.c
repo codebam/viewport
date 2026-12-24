@@ -3,6 +3,8 @@
 #endif
 #include "vein_drm_gbm.h"
 
+#include <drm.h>
+#include <drm_fourcc.h>
 #include <drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -21,6 +24,7 @@
 #define VEIN_FLIP_RING_CAP 64u
 #define VEIN_MAX_PROP_SNAP 512u
 #define VEIN_MAX_DUMB_OUTS 8u
+#define VEIN_MAX_DMABUF_FBS 64u
 
 typedef struct {
     uint32_t handle;
@@ -50,6 +54,31 @@ typedef struct {
 } PropSnap;
 
 typedef struct {
+    uint32_t crtc_id;
+    uint32_t handle;
+    uint32_t w;
+    uint32_t h;
+    uint32_t pitch;
+    int32_t  hot_x;
+    int32_t  hot_y;
+    uint64_t size;
+    uint8_t *map;
+} CursorBuf;
+
+typedef struct {
+    uint32_t fb_id;
+    uint32_t gem_handle;
+} DmabufFbEntry;
+
+typedef struct {
+    uint32_t in_use;
+    uint32_t connector_id;
+    uint32_t crtc_id;
+    uint32_t mode_index;
+    uint32_t modeset_done;
+} FbOutSlot;
+
+typedef struct {
     int32_t fd;
     int32_t atomic_ok;
     PropSnap snaps[VEIN_MAX_PROP_SNAP];
@@ -59,11 +88,10 @@ typedef struct {
     uint32_t flip_tail;
     uint32_t flip_count;
     DumbOutSlot dumb_outs[VEIN_MAX_DUMB_OUTS];
-    uint32_t cursor_handle;
-    uint32_t cursor_w;
-    uint32_t cursor_h;
-    uint32_t cursor_ready;
+    CursorBuf cursor_bufs[VEIN_MAX_DUMB_OUTS];
     uint32_t cursor_crtc_set[VEIN_MAX_DUMB_OUTS];
+    DmabufFbEntry dmabuf_fbs[VEIN_MAX_DMABUF_FBS];
+    FbOutSlot fb_outs[VEIN_MAX_DUMB_OUTS];
 } VeinDrmCtx;
 
 typedef struct {
@@ -345,11 +373,21 @@ uint64_t vein_drm_open_fd(int32_t fd) {
     return (uint64_t)(slot + 1u);
 }
 
+static void destroy_cursor_buf(int fd, CursorBuf *cb);
+
 void vein_drm_close(uint64_t drm_id) {
     if (drm_id == 0 || drm_id > VEIN_MAX_DRM_CTXS) return;
     VeinDrmCtx *ctx = g_drms[drm_id - 1u];
     if (!ctx) return;
     vein_drm_restore_state(drm_id);
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        destroy_cursor_buf(ctx->fd, &ctx->cursor_bufs[i]);
+    }
+    for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
+        if (ctx->dmabuf_fbs[i].fb_id != 0u) {
+            vein_drm_rm_fb(drm_id, ctx->dmabuf_fbs[i].fb_id);
+        }
+    }
     g_drms[drm_id - 1u] = NULL;
     free(ctx);
 }
@@ -984,21 +1022,89 @@ int32_t vein_drm_present_dumb(
     );
 }
 
-static int ensure_hw_cursor(VeinDrmCtx *ctx) {
-    if (ctx->cursor_ready) return ctx->cursor_handle ? 0 : -1;
-    ctx->cursor_ready = 1u;
+static void destroy_cursor_buf(int fd, CursorBuf *cb) {
+    if (!cb) return;
+    if (cb->map && cb->map != MAP_FAILED) {
+        munmap(cb->map, (size_t)cb->size);
+    }
+    if (cb->handle != 0u) {
+        struct drm_mode_destroy_dumb dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = cb->handle;
+        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    }
+    memset(cb, 0, sizeof(*cb));
+}
+
+static void draw_default_cursor_pixels(CursorBuf *cb) {
+    memset(cb->map, 0, (size_t)cb->size);
+    /* Crisp 16x16 white pointer with black 1px border (ARGB8888 little-endian B,G,R,A) */
+    for (int y = 0; y < 16 && (uint32_t)y < cb->h; y++) {
+        for (int x = 0; x < (16 - y) && (uint32_t)x < cb->w; x++) {
+            int border = (x == 0 || y == 0 || x == (15 - y));
+            uint8_t col = border ? 0x00u : 0xffu;
+            uint8_t *p = cb->map + (size_t)y * cb->pitch + (size_t)x * 4u;
+            p[0] = col; p[1] = col; p[2] = col; p[3] = 0xffu;
+        }
+    }
+}
+
+static void cursor_crtc_mark_set(VeinDrmCtx *ctx, uint32_t crtc_id) {
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->cursor_crtc_set[i] == crtc_id) return;
+    }
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->cursor_crtc_set[i] == 0u) {
+            ctx->cursor_crtc_set[i] = crtc_id;
+            return;
+        }
+    }
+}
+
+static void cursor_crtc_clear(VeinDrmCtx *ctx, uint32_t crtc_id) {
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->cursor_crtc_set[i] == crtc_id) {
+            ctx->cursor_crtc_set[i] = 0u;
+        }
+    }
+}
+
+static int cursor_crtc_is_set(const VeinDrmCtx *ctx, uint32_t crtc_id) {
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->cursor_crtc_set[i] == crtc_id) return 1;
+    }
+    return 0;
+}
+
+static CursorBuf *ensure_crtc_cursor(VeinDrmCtx *ctx, uint32_t crtc_id, int *out_created) {
+    if (out_created) *out_created = 0;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->cursor_bufs[i].crtc_id == crtc_id && ctx->cursor_bufs[i].handle != 0u) {
+            return &ctx->cursor_bufs[i];
+        }
+    }
+    CursorBuf *cb = NULL;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->cursor_bufs[i].crtc_id == 0u) {
+            cb = &ctx->cursor_bufs[i];
+            break;
+        }
+    }
+    if (!cb) return NULL;
+
     uint64_t cap_w = 64, cap_h = 64;
     if (drmGetCap(ctx->fd, DRM_CAP_CURSOR_WIDTH, &cap_w) != 0 || cap_w == 0 || cap_w > 512) cap_w = 64;
     if (drmGetCap(ctx->fd, DRM_CAP_CURSOR_HEIGHT, &cap_h) != 0 || cap_h == 0 || cap_h > 512) cap_h = 64;
     uint32_t cw = (uint32_t)cap_w;
     uint32_t ch = (uint32_t)cap_h;
+
     struct drm_mode_create_dumb creq;
     memset(&creq, 0, sizeof(creq));
     creq.width = cw;
     creq.height = ch;
     creq.bpp = 32;
     if (drmIoctl(ctx->fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
-        return -1;
+        return NULL;
     }
     struct drm_mode_map_dumb mreq;
     memset(&mreq, 0, sizeof(mreq));
@@ -1008,7 +1114,7 @@ static int ensure_hw_cursor(VeinDrmCtx *ctx) {
         memset(&dreq, 0, sizeof(dreq));
         dreq.handle = creq.handle;
         drmIoctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-        return -1;
+        return NULL;
     }
     uint8_t *map = (uint8_t *)mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->fd, (off_t)mreq.offset);
     if (map == MAP_FAILED) {
@@ -1016,57 +1122,275 @@ static int ensure_hw_cursor(VeinDrmCtx *ctx) {
         memset(&dreq, 0, sizeof(dreq));
         dreq.handle = creq.handle;
         drmIoctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-        return -1;
+        return NULL;
     }
-    memset(map, 0, (size_t)creq.size);
-    /* Crisp 16x16 white pointer with black 1px border (ARGB8888 little-endian B,G,R,A) */
-    for (int y = 0; y < 16 && (uint32_t)y < ch; y++) {
-        for (int x = 0; x < (16 - y) && (uint32_t)x < cw; x++) {
-            int border = (x == 0 || y == 0 || x == (15 - y));
-            uint8_t col = border ? 0x00u : 0xffu;
-            uint8_t *p = map + (size_t)y * creq.pitch + (size_t)x * 4u;
-            p[0] = col; p[1] = col; p[2] = col; p[3] = 0xffu;
+
+    cb->crtc_id = crtc_id;
+    cb->handle = creq.handle;
+    cb->w = cw;
+    cb->h = ch;
+    cb->pitch = creq.pitch;
+    cb->hot_x = 0;
+    cb->hot_y = 0;
+    cb->size = creq.size;
+    cb->map = map;
+    if (out_created) *out_created = 1;
+    return cb;
+}
+
+int32_t vein_drm_set_cursor_image(
+    uint64_t drm_id,
+    uint32_t crtc_id,
+    const uint8_t *bgra,
+    uint32_t width,
+    uint32_t height,
+    int32_t hot_x,
+    int32_t hot_y
+) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
+    CursorBuf *cb = ensure_crtc_cursor(ctx, crtc_id, NULL);
+    if (!cb) return -ENODEV;
+
+    memset(cb->map, 0, (size_t)cb->size);
+    if (!bgra || width == 0u || height == 0u) {
+        draw_default_cursor_pixels(cb);
+        cb->hot_x = 0;
+        cb->hot_y = 0;
+    } else {
+        uint32_t cw = width < cb->w ? width : cb->w;
+        uint32_t ch = height < cb->h ? height : cb->h;
+        size_t copy_bytes = (size_t)cw * 4u;
+        size_t src_stride = (size_t)width * 4u;
+        for (uint32_t y = 0; y < ch; y++) {
+            uint8_t *dst_row = cb->map + (size_t)y * cb->pitch;
+            const uint8_t *src_row = bgra + (size_t)y * src_stride;
+            memcpy(dst_row, src_row, copy_bytes);
         }
+        cb->hot_x = hot_x;
+        cb->hot_y = hot_y;
     }
-    munmap(map, (size_t)creq.size);
-    ctx->cursor_handle = creq.handle;
-    ctx->cursor_w = cw;
-    ctx->cursor_h = ch;
+
+    int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
+    if (rc != 0) {
+        rc = drmModeSetCursor(ctx->fd, crtc_id, cb->handle, cb->w, cb->h);
+    }
+    if (rc != 0) {
+        cursor_crtc_clear(ctx, crtc_id);
+        return -(errno ? errno : EIO);
+    }
+    cursor_crtc_mark_set(ctx, crtc_id);
     return 0;
 }
 
 int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32_t y, int32_t visible) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
     if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
-    if (ensure_hw_cursor(ctx) != 0) return -ENODEV;
+    int created = 0;
+    CursorBuf *cb = ensure_crtc_cursor(ctx, crtc_id, &created);
+    if (!cb) return -ENODEV;
+    if (created) {
+        draw_default_cursor_pixels(cb);
+    }
     if (!visible) {
-        for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
-            if (ctx->cursor_crtc_set[i] == crtc_id) {
-                ctx->cursor_crtc_set[i] = 0u;
-            }
-        }
+        cursor_crtc_clear(ctx, crtc_id);
         return drmModeSetCursor(ctx->fd, crtc_id, 0u, 0u, 0u) == 0 ? 0 : -errno;
     }
-    int slot_idx = -1;
-    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
-        if (ctx->cursor_crtc_set[i] == crtc_id) { slot_idx = (int)i; break; }
-    }
-    if (slot_idx < 0) {
-        if (drmModeSetCursor(ctx->fd, crtc_id, ctx->cursor_handle, ctx->cursor_w, ctx->cursor_h) != 0) {
+    if (!cursor_crtc_is_set(ctx, crtc_id)) {
+        int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
+        if (rc != 0) {
+            rc = drmModeSetCursor(ctx->fd, crtc_id, cb->handle, cb->w, cb->h);
+        }
+        if (rc != 0) {
             return -(errno ? errno : EIO);
         }
-        for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
-            if (ctx->cursor_crtc_set[i] == 0u) { ctx->cursor_crtc_set[i] = crtc_id; break; }
-        }
+        cursor_crtc_mark_set(ctx, crtc_id);
     }
     if (drmModeMoveCursor(ctx->fd, crtc_id, x, y) != 0) {
-        if (drmModeSetCursor(ctx->fd, crtc_id, ctx->cursor_handle, ctx->cursor_w, ctx->cursor_h) != 0) {
+        int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
+        if (rc != 0) {
+            rc = drmModeSetCursor(ctx->fd, crtc_id, cb->handle, cb->w, cb->h);
+        }
+        if (rc != 0) {
+            cursor_crtc_clear(ctx, crtc_id);
             return -(errno ? errno : EIO);
         }
+        cursor_crtc_mark_set(ctx, crtc_id);
         if (drmModeMoveCursor(ctx->fd, crtc_id, x, y) != 0) {
             return -(errno ? errno : EIO);
         }
     }
+    return 0;
+}
+
+int32_t vein_drm_get_gamma_size(uint64_t drm_id, uint32_t crtc_id) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
+    drmModeCrtc *c = drmModeGetCrtc(ctx->fd, crtc_id);
+    if (!c) return -(errno ? errno : ENOENT);
+    int32_t gs = (int32_t)c->gamma_size;
+    drmModeFreeCrtc(c);
+    return gs;
+}
+
+uint64_t vein_drm_device_rdev(uint64_t drm_id) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0) return 0u;
+    struct stat st;
+    if (fstat(ctx->fd, &st) != 0) return 0u;
+    return (uint64_t)st.st_rdev;
+}
+
+static int gem_handle_in_use(const VeinDrmCtx *ctx, uint32_t gem_handle) {
+    for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
+        if (ctx->dmabuf_fbs[i].fb_id != 0u && ctx->dmabuf_fbs[i].gem_handle == gem_handle) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+uint32_t vein_drm_add_fb_from_dmabuf(
+    uint64_t drm_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fourcc,
+    uint32_t stride,
+    uint32_t offset,
+    uint64_t modifier,
+    int32_t dmabuf_fd
+) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || width == 0u || height == 0u || dmabuf_fd < 0) return 0u;
+
+    uint32_t slot = VEIN_MAX_DMABUF_FBS;
+    for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
+        if (ctx->dmabuf_fbs[i].fb_id == 0u) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == VEIN_MAX_DMABUF_FBS) return 0u;
+
+    uint32_t gem_handle = 0u;
+    if (drmPrimeFDToHandle(ctx->fd, dmabuf_fd, &gem_handle) != 0 || gem_handle == 0u) {
+        return 0u;
+    }
+
+    uint32_t handles[4] = { gem_handle, 0u, 0u, 0u };
+    uint32_t pitches[4] = { stride, 0u, 0u, 0u };
+    uint32_t offsets[4] = { offset, 0u, 0u, 0u };
+    uint64_t modifiers[4] = { modifier, 0u, 0u, 0u };
+    uint32_t fb_id = 0u;
+    int rc = -1;
+
+    if (modifier != 0u && modifier != DRM_FORMAT_MOD_INVALID) {
+        rc = drmModeAddFB2WithModifiers(
+            ctx->fd, width, height, fourcc,
+            handles, pitches, offsets, modifiers,
+            &fb_id, DRM_MODE_FB_MODIFIERS
+        );
+    }
+    if (rc != 0) {
+        rc = drmModeAddFB2(
+            ctx->fd, width, height, fourcc,
+            handles, pitches, offsets,
+            &fb_id, 0u
+        );
+    }
+    if (rc != 0 || fb_id == 0u) {
+        if (!gem_handle_in_use(ctx, gem_handle)) {
+            struct drm_gem_close cl;
+            memset(&cl, 0, sizeof(cl));
+            cl.handle = gem_handle;
+            drmIoctl(ctx->fd, DRM_IOCTL_GEM_CLOSE, &cl);
+        }
+        return 0u;
+    }
+
+    ctx->dmabuf_fbs[slot].fb_id = fb_id;
+    ctx->dmabuf_fbs[slot].gem_handle = gem_handle;
+    return fb_id;
+}
+
+void vein_drm_rm_fb(uint64_t drm_id, uint32_t fb_id) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || fb_id == 0u) return;
+
+    drmModeRmFB(ctx->fd, fb_id);
+
+    uint32_t gem_handle = 0u;
+    for (uint32_t i = 0; i < VEIN_MAX_DMABUF_FBS; i++) {
+        if (ctx->dmabuf_fbs[i].fb_id == fb_id) {
+            gem_handle = ctx->dmabuf_fbs[i].gem_handle;
+            ctx->dmabuf_fbs[i].fb_id = 0u;
+            ctx->dmabuf_fbs[i].gem_handle = 0u;
+            break;
+        }
+    }
+    if (gem_handle != 0u && !gem_handle_in_use(ctx, gem_handle)) {
+        struct drm_gem_close cl;
+        memset(&cl, 0, sizeof(cl));
+        cl.handle = gem_handle;
+        drmIoctl(ctx->fd, DRM_IOCTL_GEM_CLOSE, &cl);
+    }
+}
+
+int32_t vein_drm_present_fb(
+    uint64_t drm_id,
+    uint32_t connector_id,
+    uint32_t crtc_id,
+    uint32_t mode_index,
+    uint32_t fb_id
+) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || connector_id == 0u || crtc_id == 0u || fb_id == 0u) {
+        return -EINVAL;
+    }
+
+    FbOutSlot *slot = NULL;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->fb_outs[i].in_use && ctx->fb_outs[i].crtc_id == crtc_id) {
+            slot = &ctx->fb_outs[i];
+            break;
+        }
+    }
+    if (!slot) {
+        for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+            if (!ctx->fb_outs[i].in_use) {
+                slot = &ctx->fb_outs[i];
+                memset(slot, 0, sizeof(*slot));
+                slot->in_use = 1u;
+                slot->crtc_id = crtc_id;
+                break;
+            }
+        }
+    }
+    if (!slot) return -ENOSPC;
+
+    int need_modeset = (!slot->modeset_done || slot->connector_id != connector_id || slot->mode_index != mode_index);
+    if (!need_modeset) {
+        int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, 0, NULL);
+        if (frc == 0) return 0;
+        if (errno == EBUSY) return 1;
+    }
+
+    drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
+    if (!conn || conn->count_modes <= 0) {
+        if (conn) drmModeFreeConnector(conn);
+        return -ENODEV;
+    }
+    uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
+    uint32_t cid = connector_id;
+    int rc = drmModeSetCrtc(ctx->fd, crtc_id, fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
+    int err = errno;
+    drmModeFreeConnector(conn);
+    if (rc != 0) {
+        return -(err ? err : EIO);
+    }
+    slot->connector_id = connector_id;
+    slot->mode_index = mode_index;
+    slot->modeset_done = 1u;
     return 0;
 }
 

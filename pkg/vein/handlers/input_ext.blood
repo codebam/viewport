@@ -37,14 +37,25 @@ pub struct XwKeyboardGrabRecord {
     pub surface_id: u64
 }
 
+pub struct GestureRecord {
+    pub obj_id: u64
+    pub client_id: u64
+}
+
 pub struct InputExtState {
     pub cursor_shape: u32
+    pub active_cursor_shape: u32
+    pub cursor_shape_dirty: bool
     pub warp_x: i32
     pub warp_y: i32
     pub idle_inhibitors: Vec<IdleInhibitorRecord>
     pub idle_notifications: Vec<IdleNotificationRecord>
     pub pointer_constraints: Vec<PointerConstraintRecord>
     pub relative_pointers: Vec<u64>
+    pub relative_pointer_clients: Map<u64, u64>
+    pub swipe_gestures: Vec<GestureRecord>
+    pub pinch_gestures: Vec<GestureRecord>
+    pub hold_gestures: Vec<GestureRecord>
     pub shortcut_inhibitors: Vec<ShortcutInhibitorRecord>
     pub text_inputs: Vec<u64>
     pub input_methods: Vec<u64>
@@ -56,18 +67,227 @@ pub struct InputExtState {
 pub fn InputExtState.new() -> InputExtState {
     InputExtState {
         cursor_shape: 1u32,
+        active_cursor_shape: 1u32,
+        cursor_shape_dirty: false,
         warp_x: 0i32,
         warp_y: 0i32,
         idle_inhibitors: [],
         idle_notifications: [],
         pointer_constraints: [],
         relative_pointers: [],
+        relative_pointer_clients: Map.new(),
+        swipe_gestures: [],
+        pinch_gestures: [],
+        hold_gestures: [],
         shortcut_inhibitors: [],
         text_inputs: [],
         input_methods: [],
         virtual_keyboards: [],
         virtual_pointers: [],
         xw_grabs: [],
+    }
+}
+
+priv fn ie_f64_to_fixed(v: f64) -> i32 {
+    (v * 256.0).to_i32()
+}
+
+pub fn InputExtState.send_relative_motion(
+    s: InputExtState,
+    client_id: u64,
+    time_us: u64,
+    dx: f64,
+    dy: f64,
+    dx_unaccel: f64,
+    dy_unaccel: f64,
+) needs { vein.VeinSys } {
+    let ut_hi = (time_us >> 32u64).to_u32()
+    let ut_lo = (time_us & 0xFFFF_FFFFu64).to_u32()
+    let fx = ie_f64_to_fixed(dx)
+    let fy = ie_f64_to_fixed(dy)
+    let ux = ie_f64_to_fixed(dx_unaccel)
+    let uy = ie_f64_to_fixed(dy_unaccel)
+    for rp in s.relative_pointers {
+        let send = if client_id == 0u64 {
+            true
+        } else if s.relative_pointer_clients.get_cloned(rp) is .Some(cid) {
+            cid == client_id
+        } else {
+            false
+        }
+        if send {
+            vein.wl.post_event(rp, vein.proto.EV_ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION, [
+                vein.wl.RawArg.uint(ut_hi),
+                vein.wl.RawArg.uint(ut_lo),
+                vein.wl.RawArg.fixed_raw(fx),
+                vein.wl.RawArg.fixed_raw(fy),
+                vein.wl.RawArg.fixed_raw(ux),
+                vein.wl.RawArg.fixed_raw(uy),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_swipe_begin(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    time_ms: u32,
+    surface_id: u64,
+    fingers: u32,
+) needs { vein.VeinSys } {
+    for g in s.swipe_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_BEGIN, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.obj(surface_id),
+                vein.wl.RawArg.uint(fingers),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_swipe_update(
+    s: InputExtState,
+    client_id: u64,
+    time_ms: u32,
+    dx: f64,
+    dy: f64,
+) needs { vein.VeinSys } {
+    let fx = ie_f64_to_fixed(dx)
+    let fy = ie_f64_to_fixed(dy)
+    for g in s.swipe_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_UPDATE, [
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.fixed_raw(fx),
+                vein.wl.RawArg.fixed_raw(fy),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_swipe_end(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    time_ms: u32,
+    cancelled: bool,
+) needs { vein.VeinSys } {
+    let c = if cancelled { 1i32 } else { 0i32 }
+    for g in s.swipe_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_END, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.int(c),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_pinch_begin(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    time_ms: u32,
+    surface_id: u64,
+    fingers: u32,
+) needs { vein.VeinSys } {
+    for g in s.pinch_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_PINCH_V1_BEGIN, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.obj(surface_id),
+                vein.wl.RawArg.uint(fingers),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_pinch_update(
+    s: InputExtState,
+    client_id: u64,
+    time_ms: u32,
+    dx: f64,
+    dy: f64,
+    scale: f64,
+    rotation: f64,
+) needs { vein.VeinSys } {
+    let fx = ie_f64_to_fixed(dx)
+    let fy = ie_f64_to_fixed(dy)
+    let fs = ie_f64_to_fixed(scale)
+    let fr = ie_f64_to_fixed(rotation)
+    for g in s.pinch_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_PINCH_V1_UPDATE, [
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.fixed_raw(fx),
+                vein.wl.RawArg.fixed_raw(fy),
+                vein.wl.RawArg.fixed_raw(fs),
+                vein.wl.RawArg.fixed_raw(fr),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_pinch_end(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    time_ms: u32,
+    cancelled: bool,
+) needs { vein.VeinSys } {
+    let c = if cancelled { 1i32 } else { 0i32 }
+    for g in s.pinch_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_PINCH_V1_END, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.int(c),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_hold_begin(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    time_ms: u32,
+    surface_id: u64,
+    fingers: u32,
+) needs { vein.VeinSys } {
+    for g in s.hold_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_HOLD_V1_BEGIN, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.obj(surface_id),
+                vein.wl.RawArg.uint(fingers),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_hold_end(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    time_ms: u32,
+    cancelled: bool,
+) needs { vein.VeinSys } {
+    let c = if cancelled { 1i32 } else { 0i32 }
+    for g in s.hold_gestures {
+        if client_id == 0u64 || g.client_id == client_id {
+            vein.wl.post_event(g.obj_id, vein.proto.EV_ZWP_POINTER_GESTURE_HOLD_V1_END, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(time_ms),
+                vein.wl.RawArg.int(c),
+            ], [])
+        }
     }
 }
 
@@ -125,6 +345,8 @@ pub fn InputExtState.handle_event(
                 return true
             }
             s.cursor_shape = shape
+            s.active_cursor_shape = shape
+            s.cursor_shape_dirty = true
         } else if r.opcode == vein.proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -187,6 +409,7 @@ pub fn InputExtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWP_RELATIVE_POINTER_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER {
             s.relative_pointers.push(r.new_obj_id)
+            s.relative_pointer_clients.insert(r.new_obj_id, r.client_id)
         } else if r.opcode == vein.proto.REQ_ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -196,13 +419,44 @@ pub fn InputExtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWP_RELATIVE_POINTER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_RELATIVE_POINTER_V1_DESTROY {
             s.relative_pointers.retain { id => id != r.obj_id }
+            let _ = s.relative_pointer_clients.remove(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
     }
 
     if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_GESTURES_V1 {
-        if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURES_V1_RELEASE {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURES_V1_GET_SWIPE_GESTURE {
+            s.swipe_gestures.push(GestureRecord { obj_id: r.new_obj_id, client_id: r.client_id })
+        } else if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURES_V1_GET_PINCH_GESTURE {
+            s.pinch_gestures.push(GestureRecord { obj_id: r.new_obj_id, client_id: r.client_id })
+        } else if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURES_V1_GET_HOLD_GESTURE {
+            s.hold_gestures.push(GestureRecord { obj_id: r.new_obj_id, client_id: r.client_id })
+        } else if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURES_V1_RELEASE {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_GESTURE_SWIPE_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURE_SWIPE_V1_DESTROY {
+            s.swipe_gestures.retain { g => g.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_GESTURE_PINCH_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURE_PINCH_V1_DESTROY {
+            s.pinch_gestures.retain { g => g.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_GESTURE_HOLD_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURE_HOLD_V1_DESTROY {
+            s.hold_gestures.retain { g => g.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true

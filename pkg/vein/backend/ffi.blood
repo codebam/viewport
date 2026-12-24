@@ -282,6 +282,35 @@ pub shareable extern service VeinBackendSys {
         y: i32,
         visible: i32,
     ) -> i32 = "vein_drm_move_cursor"
+    fn drm_set_cursor_image(
+        drm_id: u64,
+        crtc_id: u32,
+        @ptr bgra: [u8],
+        width: u32,
+        height: u32,
+        hot_x: i32,
+        hot_y: i32,
+    ) -> i32 = "vein_drm_set_cursor_image"
+    fn drm_get_gamma_size(drm_id: u64, crtc_id: u32) -> i32 = "vein_drm_get_gamma_size"
+    fn drm_device_rdev(drm_id: u64) -> u64 = "vein_drm_device_rdev"
+    fn drm_add_fb_from_dmabuf(
+        drm_id: u64,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        stride: u32,
+        offset: u32,
+        modifier: u64,
+        dmabuf_fd: i32,
+    ) -> u32 = "vein_drm_add_fb_from_dmabuf"
+    fn drm_rm_fb(drm_id: u64, fb_id: u32) = "vein_drm_rm_fb"
+    fn drm_present_fb(
+        drm_id: u64,
+        connector_id: u32,
+        crtc_id: u32,
+        mode_index: u32,
+        fb_id: u32,
+    ) -> i32 = "vein_drm_present_fb"
     fn drm_parse_edid(@ptr edid: [u8], len: std.ffi.CSize, mut out_info: RawDrmConnectorInfo) -> i32 = "vein_drm_parse_edid"
 
     // libgbm

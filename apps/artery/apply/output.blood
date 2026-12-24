@@ -40,8 +40,11 @@ pub fn format_output_layout(state: artery.state.ArteryState) -> str {
         let o = state.outputs.list[i]
         let en = if o.enabled { "true" } else { "false" }
         let act = if o.active { "true" } else { "false" }
+        let pri = if o.primary || o.active { "true" } else { "false" }
+        let pwr = if o.power { "true" } else { "false" }
         let hdr = if o.hdr { "true" } else { "false" }
-        out.push_str("{\"name\":\"${o.name}\",\"width\":${o.width},\"height\":${o.height},\"x\":${o.x},\"y\":${o.y},\"scale\":${o.scale},\"transform\":\"${o.transform}\",\"enabled\":$en,\"active\":$act,\"hdr\":$hdr}")
+        let vrr = o.vrr.wire_name()
+        out.push_str("{\"name\":\"${o.name}\",\"x\":${o.x},\"y\":${o.y},\"width\":${o.width},\"height\":${o.height},\"scale\":${o.scale},\"refresh\":${o.refresh_mhz},\"vrr\":\"$vrr\",\"hdr\":$hdr,\"primary\":$pri,\"transform\":\"${o.transform}\",\"enabled\":$en,\"active\":$act,\"power\":$pwr}")
     }
     out.push_str("]}")
     out.to_str() ?? "{\"type\":\"output.layout\",\"outputs\":[]}"
@@ -67,7 +70,7 @@ pub fn dispatch(
 ) needs { artery.sys.ArterySys } {
     let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
     match req_type {
-        "output.query" => {
+        "output.query" | "output.layout" => {
             answer_output_layout(mut state, client_id)
         }
         "output.confirm" => {
@@ -79,6 +82,13 @@ pub fn dispatch(
             if state.outputs.revert(name) {
                 state.auto_hdr_pending = true
                 state.needs_render = true
+                for i in 0..state.outputs.list.len() {
+                    let o = state.outputs.list[i]
+                    if name.is_empty() || o.name == name {
+                        state.queue_drm_hdr(o.name, o.hdr)
+                        state.queue_drm_power(o.name, o.enabled && o.power)
+                    }
+                }
                 broadcast_output_layout(mut state)
             }
         }
@@ -104,22 +114,132 @@ pub fn dispatch(
         }
         "output.active" => {
             let name = opt_str(cur, "name") ?? ""
-            if state.outputs.find_index(name) is .Some(idx) {
-                for i in 0..state.outputs.list.len() {
-                    state.outputs.list[i].active = (i == idx)
-                }
+            if state.outputs.set_active(name) {
                 broadcast_output_layout(mut state)
             } else {
                 state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.active\",\"message\":\"output.active: no such output $name\"}")
             }
         }
-        "output.hdr" => {
-            let name = opt_str(cur, "name") ?? ""
-            if state.outputs.find_index(name) is .None {
-                state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.hdr\",\"message\":\"output.hdr: no such output $name\"}")
-                return
+        "output.vrr" => {
+            let name = opt_str(cur, "name") ?? (state.outputs.active_name() ?? "")
+            let idx = match state.outputs.find_index(name) {
+                .Some(i) => i
+                .None => {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.vrr\",\"message\":\"output.vrr: no such output $name\"}")
+                    return
+                }
             }
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.hdr\",\"message\":\"output.hdr: no colour pipeline\"}")
+            let mode: artery.state.outputs.VrrMode = match opt_str(cur, "vrr") {
+                .Some(s) => artery.state.outputs.VrrMode.from_str(s)
+                .None => match opt_str(cur, "mode") {
+                    .Some(s) => artery.state.outputs.VrrMode.from_str(s)
+                    .None => match opt_bool(cur, "enabled") {
+                        .Some(true) => artery.state.outputs.VrrMode.Always
+                        .Some(false) => artery.state.outputs.VrrMode.Off
+                        .None => match opt_bool(cur, "vrr") {
+                            .Some(true) => artery.state.outputs.VrrMode.Always
+                            .Some(false) => artery.state.outputs.VrrMode.Off
+                            .None => if state.outputs.list[idx].vrr.is_enabled() { artery.state.outputs.VrrMode.Off } else { artery.state.outputs.VrrMode.Always }
+                        }
+                    }
+                }
+            }
+            state.outputs.list[idx].vrr = mode
+            state.queue_drm_vrr(state.outputs.list[idx].name, mode.is_enabled())
+            state.needs_render = true
+            broadcast_output_layout(mut state)
+        }
+        "output.hdr" => {
+            let name = opt_str(cur, "name") ?? (state.outputs.active_name() ?? "")
+            let idx = match state.outputs.find_index(name) {
+                .Some(i) => i
+                .None => {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.hdr\",\"message\":\"output.hdr: no such output $name\"}")
+                    return
+                }
+            }
+            // Absent `enabled` toggles, matching origin/main crates/viewport/src/apply.rs.
+            let want = match opt_bool(cur, "enabled") {
+                .Some(b) => b
+                .None => match opt_bool(cur, "hdr") {
+                    .Some(b) => b
+                    .None => !state.outputs.list[idx].hdr
+                }
+            }
+            state.outputs.list[idx].hdr = want
+            let target_name = state.outputs.list[idx].name.clone()
+            let _ = state.outputs.auto_hdr_tracked.remove(target_name)
+            state.queue_drm_hdr(target_name, want)
+            state.needs_render = true
+            broadcast_output_layout(mut state)
+        }
+        "output.power" => {
+            let name = opt_str(cur, "name") ?? (state.outputs.active_name() ?? "")
+            let idx = match state.outputs.find_index(name) {
+                .Some(i) => i
+                .None => {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.power\",\"message\":\"output.power: no such output $name\"}")
+                    return
+                }
+            }
+            let want = match opt_bool(cur, "on") {
+                .Some(b) => b
+                .None => match opt_bool(cur, "enabled") {
+                    .Some(b) => b
+                    .None => match opt_str(cur, "state") {
+                        .Some("on") | .Some("true") | .Some("1") => true
+                        .Some("off") | .Some("false") | .Some("0") => false
+                        _ => !state.outputs.list[idx].power
+                    }
+                }
+            }
+            state.outputs.list[idx].power = want
+            state.queue_drm_power(state.outputs.list[idx].name, want)
+            state.needs_render = true
+            broadcast_output_layout(mut state)
+        }
+        "output.gamma" | "night_light" => {
+            let raw_temp: Option<f64> = match opt_f64(cur, "temperature") {
+                .Some(t) => .Some(t)
+                .None => match opt_f64(cur, "temp") {
+                    .Some(t) => .Some(t)
+                    .None => match opt_f64(cur, "kelvin") {
+                        .Some(t) => .Some(t)
+                        .None => opt_f64(cur, "gamma")
+                    }
+                }
+            }
+            let temp_k: f64 = match raw_temp {
+                .Some(t) => t
+                .None => match opt_bool(cur, "enabled") {
+                    .Some(false) => 6500.0
+                    .Some(true) => 4000.0
+                    .None => {
+                        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"$req_type: missing temperature\"}")
+                        return
+                    }
+                }
+            }
+            let clamped = artery.state.outputs.clamp_gamma_temp(temp_k)
+            if opt_str(cur, "name") is .Some(name) {
+                if !name.is_empty() {
+                    match state.outputs.find_index(name) {
+                        .Some(idx) => {
+                            state.outputs.list[idx].gamma_temp = clamped
+                        }
+                        .None => {
+                            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"$req_type: no such output $name\"}")
+                            return
+                        }
+                    }
+                } else {
+                    let _ = state.outputs.set_gamma_temp(clamped)
+                }
+            } else {
+                let _ = state.outputs.set_gamma_temp(clamped)
+            }
+            state.queue_drm_gamma_temp(clamped)
+            state.needs_render = true
         }
         "output.test_remove" => {
             let name = opt_str(cur, "name") ?? ""
@@ -161,13 +281,28 @@ pub fn dispatch(
                 }
             }
             state.outputs.begin_provisional(name, now_ms)
-            if opt_bool(cur, "enabled") is .Some(en) { state.outputs.list[idx].enabled = en }
-            if opt_bool(cur, "hdr") is .Some(hdr) { state.outputs.list[idx].hdr = hdr }
+            if opt_bool(cur, "enabled") is .Some(en) {
+                state.outputs.list[idx].enabled = en
+                state.outputs.list[idx].power = en
+                state.queue_drm_power(state.outputs.list[idx].name, en)
+            }
+            if opt_bool(cur, "hdr") is .Some(hdr) {
+                state.outputs.list[idx].hdr = hdr
+                state.queue_drm_hdr(state.outputs.list[idx].name, hdr)
+            }
             if opt_f64(cur, "scale") is .Some(sc) { if sc > 0.0 { state.outputs.list[idx].scale = sc } }
             if opt_str(cur, "transform") is .Some(tr) { state.outputs.list[idx].transform = tr }
             if opt_i64(cur, "x") is .Some(x) { state.outputs.list[idx].x = x.to_i32() }
             if opt_i64(cur, "y") is .Some(y) { state.outputs.list[idx].y = y.to_i32() }
-            if opt_str(cur, "vrr") is .Some(v) { state.outputs.list[idx].vrr = artery.state.outputs.VrrMode.from_str(v) }
+            if opt_str(cur, "vrr") is .Some(v) {
+                let vm = artery.state.outputs.VrrMode.from_str(v)
+                state.outputs.list[idx].vrr = vm
+                state.queue_drm_vrr(state.outputs.list[idx].name, vm.is_enabled())
+            } else if opt_bool(cur, "adaptive_sync") is .Some(as_on) {
+                let vm: artery.state.outputs.VrrMode = if as_on { .Always } else { .Off }
+                state.outputs.list[idx].vrr = vm
+                state.queue_drm_vrr(state.outputs.list[idx].name, as_on)
+            }
             if opt_str(cur, "mirror") is .Some(m) {
                 state.outputs.list[idx].mirror_of = if m.is_empty() { .None } else { .Some(m) }
             }

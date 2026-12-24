@@ -335,3 +335,50 @@ pub fn DrmDevice.present_dumb_region(
 pub fn DrmDevice.move_cursor(d: DrmDevice, crtc_id: u32, x: i32, y: i32, visible: bool) -> i32 needs { VeinBackendSys } {
     VeinBackendSys.drm_move_cursor(d.handle, crtc_id, x, y, if visible { 1i32 } else { 0i32 })
 }
+
+pub fn DrmDevice.set_cursor_image(
+    d: DrmDevice,
+    crtc_id: u32,
+    bgra: [u8],
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
+) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_set_cursor_image(d.handle, crtc_id, bgra, width, height, hot_x, hot_y)
+}
+
+pub fn DrmDevice.get_gamma_size(d: DrmDevice, crtc_id: u32) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_get_gamma_size(d.handle, crtc_id)
+}
+
+pub fn DrmDevice.device_rdev(d: DrmDevice) -> u64 needs { VeinBackendSys } {
+    VeinBackendSys.drm_device_rdev(d.handle)
+}
+
+pub fn DrmDevice.add_fb_from_dmabuf(
+    d: DrmDevice,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    stride: u32,
+    offset: u32,
+    modifier: u64,
+    dmabuf_fd: i32,
+) -> u32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_add_fb_from_dmabuf(d.handle, width, height, fourcc, stride, offset, modifier, dmabuf_fd)
+}
+
+pub fn DrmDevice.rm_fb(d: DrmDevice, fb_id: u32) needs { VeinBackendSys } {
+    VeinBackendSys.drm_rm_fb(d.handle, fb_id)
+}
+
+pub fn DrmDevice.present_fb(
+    d: DrmDevice,
+    connector_id: u32,
+    crtc_id: u32,
+    mode_index: u32,
+    fb_id: u32,
+) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_present_fb(d.handle, connector_id, crtc_id, mode_index, fb_id)
+}

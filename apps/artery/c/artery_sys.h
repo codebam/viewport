@@ -228,6 +228,45 @@ void artery_sys_blit_surface_alpha(
     uint8_t alpha
 );
 
+/* Fast C scaled surface blit (wp_viewport + buffer_scale) with XRGB/ARGB/XBGR/ABGR support. */
+void artery_sys_blit_surface_scaled(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    const uint8_t *src,
+    size_t src_len,
+    int32_t sw,
+    int32_t sh,
+    uint32_t stride,
+    uint32_t fmt,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t src_x,
+    int32_t src_y,
+    int32_t src_w,
+    int32_t src_h,
+    uint8_t alpha
+);
+
+/* Fast C solid rectangle fill with alpha blending onto BGRA framebuffer. */
+void artery_sys_fill_rect_alpha(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    uint8_t b,
+    uint8_t g,
+    uint8_t r,
+    uint8_t a
+);
+
 /* Scan XDG .desktop files matching filter (case-insensitive) into JSON array out_buf. */
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap);
 

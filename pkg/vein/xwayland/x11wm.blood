@@ -490,6 +490,27 @@ pub fn X11Wm.ungrab_keyboard(mut wm: X11Wm, time: u32) needs { VeinXwaylandSys }
     }
 }
 
+pub fn X11Wm.configure_window(mut wm: X11Wm, win: u32, x: i32, y: i32, w: i32, h: i32) needs { VeinXwaylandSys } {
+    let nw = std.num.max(w, 1i32)
+    let nh = std.num.max(h, 1i32)
+    let _ = VeinXwaylandSys.wm_configure_window(wm.handle, win, x, y, nw.to_u32(), nh.to_u32(), 0x0fu32)
+    let _ = VeinXwaylandSys.wm_flush(wm.handle)
+    for i in 0..wm.windows.len() {
+        if wm.windows[i].x11_win == win {
+            wm.windows[i].x = x
+            wm.windows[i].y = y
+            wm.windows[i].width = nw
+            wm.windows[i].height = nh
+            break
+        }
+    }
+}
+
+pub fn X11Wm.close_window(mut wm: X11Wm, win: u32) needs { VeinXwaylandSys } {
+    let _ = VeinXwaylandSys.wm_send_delete(wm.handle, win, 0u32)
+    let _ = VeinXwaylandSys.wm_flush(wm.handle)
+}
+
 pub fn X11Wm.notify_wayland_clipboard(mut wm: X11Wm, mimes: Vec<str>, bytes: Vec<u8>, time: u32) needs { VeinXwaylandSys } {
     wm.selection.wayland_clipboard_mimes = mimes.clone()
     wm.selection.pending_wl_data_bytes = bytes.clone()

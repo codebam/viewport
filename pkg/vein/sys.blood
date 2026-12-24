@@ -35,7 +35,9 @@ pub shareable extern service VeinSys {
     fn wl_obj_client(obj_id: u64) -> u64 = "vein_wl_obj_client"
     fn wl_shm_init(disp_id: u64) -> i32 = "vein_wl_shm_init"
     fn wl_shm_copy_buffer(buffer_obj_id: u64, @ptr mut dst: [u8], dst_cap: std.ffi.CSize, mut out_meta: wl.ShmCopyMeta) -> i32 = "vein_wl_shm_copy_buffer"
+    fn wl_shm_buffer_size(buffer_obj_id: u64) -> u32 = "vein_wl_shm_buffer_size"
     fn wl_shm_write_buffer(buffer_obj_id: u64, @ptr src: [u8], src_len: std.ffi.CSize, src_w: u32, src_h: u32, src_stride: u32, reg_x: i32, reg_y: i32) -> i32 = "vein_wl_shm_write_buffer"
+    fn wl_create_memfd_with_bytes(@ptr data: [u8], len: std.ffi.CSize) -> i32 = "vein_wl_create_memfd_with_bytes"
     fn wl_close_fd(fd: i32) = "vein_wl_close_fd"
     fn test_socketpair_client_run(disp_id: u64, cap_mask: u32) -> i32 = "vein_test_socketpair_client_run"
 }

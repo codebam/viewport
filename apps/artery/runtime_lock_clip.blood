@@ -221,6 +221,82 @@ pub fn blend_surface_onto(
     )
 }
 
+/// Scaled alpha-blend of a surface region `(src_x, src_y, src_w, src_h)` onto
+/// destination rect `(dst_x, dst_y, dst_w, dst_h)` with global opacity `alpha` (`0..255`).
+pub fn blend_surface_scaled(
+    mut dst: Vec<u8>,
+    fw: i32,
+    fh: i32,
+    src: [u8],
+    sw: i32,
+    sh: i32,
+    stride: u32,
+    fmt: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    alpha: u8,
+) needs { artery.sys.ArterySys } {
+    let dlen = dst.len()
+    artery.sys.ArterySys.blit_surface_scaled(
+        mut dst.slice_mut(0u64, dlen),
+        dlen,
+        fw,
+        fh,
+        src,
+        src.len(),
+        sw,
+        sh,
+        stride,
+        fmt,
+        dst_x,
+        dst_y,
+        dst_w,
+        dst_h,
+        src_x,
+        src_y,
+        src_w,
+        src_h,
+        alpha,
+    )
+}
+
+/// Fill rectangle `(x, y, w, h)` with BGRA color `(b, g, r, a)` alpha-blended onto `dst`.
+pub fn fill_rect_alpha(
+    mut dst: Vec<u8>,
+    fw: i32,
+    fh: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    b: u8,
+    g: u8,
+    r: u8,
+    a: u8,
+) needs { artery.sys.ArterySys } {
+    let dlen = dst.len()
+    artery.sys.ArterySys.fill_rect_alpha(
+        mut dst.slice_mut(0u64, dlen),
+        dlen,
+        fw,
+        fh,
+        x,
+        y,
+        w,
+        h,
+        b,
+        g,
+        r,
+        a,
+    )
+}
+
 /// Composite a foreign-toplevel capture buffer INCLUDING any child `xdg_popup`
 /// surfaces and their `ext-background-effect-v1` backdrop blur regions.
 pub fn composite_window_capture_with_popups(

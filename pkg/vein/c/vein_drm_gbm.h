@@ -161,6 +161,35 @@ int32_t  vein_drm_move_cursor(
     int32_t y,
     int32_t visible
 );
+int32_t  vein_drm_set_cursor_image(
+    uint64_t drm_id,
+    uint32_t crtc_id,
+    const uint8_t *bgra,
+    uint32_t width,
+    uint32_t height,
+    int32_t hot_x,
+    int32_t hot_y
+);
+int32_t  vein_drm_get_gamma_size(uint64_t drm_id, uint32_t crtc_id);
+uint64_t vein_drm_device_rdev(uint64_t drm_id);
+uint32_t vein_drm_add_fb_from_dmabuf(
+    uint64_t drm_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fourcc,
+    uint32_t stride,
+    uint32_t offset,
+    uint64_t modifier,
+    int32_t dmabuf_fd
+);
+void     vein_drm_rm_fb(uint64_t drm_id, uint32_t fb_id);
+int32_t  vein_drm_present_fb(
+    uint64_t drm_id,
+    uint32_t connector_id,
+    uint32_t crtc_id,
+    uint32_t mode_index,
+    uint32_t fb_id
+);
 
 // libgbm buffer objects
 uint64_t vein_gbm_create_device(int32_t drm_fd);

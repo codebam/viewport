@@ -38,6 +38,9 @@ pub struct OutputMgmtState {
     pub powers: Vec<OutputPowerRecord>
     pub gammas: Vec<GammaControlRecord>
     pub lease_requests: Vec<DrmLeaseRequestRecord>
+    pub pending_gamma_fds: Vec<(u64, i32, u32)>
+    pub pending_gamma_resets: Vec<u64>
+    pub pending_power_modes: Vec<(u64, bool)>
 }
 
 pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
@@ -50,6 +53,9 @@ pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
         powers: [],
         gammas: [],
         lease_requests: [],
+        pending_gamma_fds: [],
+        pending_gamma_resets: [],
+        pending_power_modes: [],
     }
 }
 
@@ -260,13 +266,15 @@ pub fn OutputMgmtState.handle_event(
             }
             for i in 0..s.powers.len() {
                 if s.powers[i].obj_id == r.obj_id {
+                    let enabled = mode == vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
                     s.powers[i].mode = mode
                     let oid = s.powers[i].output_id
                     for j in 0..space.outputs.len() {
                         if space.outputs[j].id == oid {
-                            space.outputs[j].power_on = mode == vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+                            space.outputs[j].power_on = enabled
                         }
                     }
+                    s.pending_power_modes.push((oid, enabled))
                     vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_POWER_V1_MODE, [vein.wl.RawArg.uint(mode)], [])
                 }
             }
@@ -305,7 +313,27 @@ pub fn OutputMgmtState.handle_event(
     }
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_GAMMA_CONTROL_V1 {
-        if r.opcode == vein.proto.REQ_ZWLR_GAMMA_CONTROL_V1_DESTROY {
+        if r.opcode == vein.proto.REQ_ZWLR_GAMMA_CONTROL_V1_SET_GAMMA {
+            let fd = r.args[0].fd
+            if fd < 0i32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA,
+                    "invalid gamma fd",
+                )
+                return true
+            }
+            for g in s.gammas {
+                if g.obj_id == r.obj_id {
+                    s.pending_gamma_fds.push((g.output_id, fd, g.gamma_size))
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_ZWLR_GAMMA_CONTROL_V1_DESTROY {
+            for g in s.gammas {
+                if g.obj_id == r.obj_id {
+                    s.pending_gamma_resets.push(g.output_id)
+                }
+            }
             s.gammas.retain { g => g.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
