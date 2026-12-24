@@ -61,6 +61,9 @@ typedef struct {
     uint32_t pitch;
     int32_t  hot_x;
     int32_t  hot_y;
+    int32_t  last_x;
+    int32_t  last_y;
+    int32_t  has_pos;
     uint64_t size;
     uint8_t *map;
 } CursorBuf;
@@ -1192,6 +1195,9 @@ int32_t vein_drm_set_cursor_image(
         return -(errno ? errno : EIO);
     }
     cursor_crtc_mark_set(ctx, crtc_id);
+    if (cb->has_pos) {
+        (void)drmModeMoveCursor(ctx->fd, crtc_id, cb->last_x - cb->hot_x, cb->last_y - cb->hot_y);
+    }
     return 0;
 }
 
@@ -1208,6 +1214,11 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
         cursor_crtc_clear(ctx, crtc_id);
         return drmModeSetCursor(ctx->fd, crtc_id, 0u, 0u, 0u) == 0 ? 0 : -errno;
     }
+    cb->last_x = x;
+    cb->last_y = y;
+    cb->has_pos = 1;
+    int32_t mx = x - cb->hot_x;
+    int32_t my = y - cb->hot_y;
     if (!cursor_crtc_is_set(ctx, crtc_id)) {
         int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
         if (rc != 0) {
@@ -1218,7 +1229,7 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
         }
         cursor_crtc_mark_set(ctx, crtc_id);
     }
-    if (drmModeMoveCursor(ctx->fd, crtc_id, x, y) != 0) {
+    if (drmModeMoveCursor(ctx->fd, crtc_id, mx, my) != 0) {
         int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
         if (rc != 0) {
             rc = drmModeSetCursor(ctx->fd, crtc_id, cb->handle, cb->w, cb->h);
@@ -1228,7 +1239,7 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
             return -(errno ? errno : EIO);
         }
         cursor_crtc_mark_set(ctx, crtc_id);
-        if (drmModeMoveCursor(ctx->fd, crtc_id, x, y) != 0) {
+        if (drmModeMoveCursor(ctx->fd, crtc_id, mx, my) != 0) {
             return -(errno ? errno : EIO);
         }
     }

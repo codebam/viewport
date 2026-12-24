@@ -478,6 +478,21 @@ priv fn ArteryRuntime.surface_client_id(rt: ArteryRuntime, surf_id: u64) -> u64 
     0u64
 }
 
+priv fn ArteryRuntime.surface_xdg_geometry_origin(rt: ArteryRuntime, surf_id: u64) -> (f64, f64) {
+    if surf_id == 0u64 {
+        return (0.0, 0.0)
+    }
+    for xsi in 0..rt.handlers.xdg.surfaces.len() {
+        let xs = rt.handlers.xdg.surfaces[xsi]
+        if xs.surface_id == surf_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+            let gx = if xs.geometry.x > 0i32 { xs.geometry.x.to_f64() } else { 0.0 }
+            let gy = if xs.geometry.y > 0i32 { xs.geometry.y.to_f64() } else { 0.0 }
+            return (gx, gy)
+        }
+    }
+    (0.0, 0.0)
+}
+
 pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys } {
     if rt.focused_wl_surface == surf_id {
         return
@@ -675,8 +690,9 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                 let rh = v.box_rect.height.to_f64()
                                 if ev.raw.x >= rx && ev.raw.x < rx + rw && ev.raw.y >= ry && ev.raw.y < ry + rh {
                                     hit_surf = v.surface_id
-                                    lx = ev.raw.x - rx
-                                    ly = ev.raw.y - ry
+                                    let (gx, gy) = rt.surface_xdg_geometry_origin(v.surface_id)
+                                    lx = ev.raw.x - rx + gx
+                                    ly = ev.raw.y - ry + gy
                                     break
                                 }
                             }
@@ -1151,8 +1167,9 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                     }
                     if state.input.pointer_x >= hit_x0 && state.input.pointer_x < hit_x1 && state.input.pointer_y >= hit_y0 && state.input.pointer_y < hit_y1 {
                         hit_surf = v.surface_id
-                        lx = state.input.pointer_x - rx
-                        ly = state.input.pointer_y - ry
+                        let (gx, gy) = rt.surface_xdg_geometry_origin(v.surface_id)
+                        lx = state.input.pointer_x - rx + gx
+                        ly = state.input.pointer_y - ry + gy
                         break
                     }
                 }
@@ -1362,8 +1379,9 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                         if px >= hit_x0 && px < hit_x1 && py >= hit_y0 && py < hit_y1 {
                             clicked_vid = .Some(vid)
                             clicked_surf = v.surface_id
-                            clicked_lx = px - rx
-                            clicked_ly = py - ry
+                            let (gx, gy) = rt.surface_xdg_geometry_origin(v.surface_id)
+                            clicked_lx = px - rx + gx
+                            clicked_ly = py - ry + gy
                             break
                         }
                     }
