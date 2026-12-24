@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -1539,4 +1540,52 @@ void vein_gbm_bo_destroy(uint64_t gbm_id, uint64_t bo_handle) {
             return;
         }
     }
+}
+
+uint32_t vein_drm_syncobj_import(uint64_t drm_id, int32_t syncobj_fd) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || syncobj_fd < 0) return 0u;
+    uint32_t handle = 0u;
+    if (drmSyncobjFDToHandle(ctx->fd, syncobj_fd, &handle) != 0) {
+        return 0u;
+    }
+    return handle;
+}
+
+void vein_drm_syncobj_destroy(uint64_t drm_id, uint32_t handle) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || handle == 0u) return;
+    (void)drmSyncobjDestroy(ctx->fd, handle);
+}
+
+int32_t vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, int64_t timeout_ms) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || handle == 0u) return -1;
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    int64_t deadline = timeout_ms > 0 ? (now_ns + timeout_ms * 1000000LL) : 0LL;
+    uint32_t h = handle;
+    uint64_t p = point;
+    int rc = drmSyncobjTimelineWait(
+        ctx->fd,
+        &h,
+        &p,
+        1u,
+        deadline,
+        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+        NULL
+    );
+    if (rc == 0) return 0;
+    if (errno == ETIME) return 1;
+    return -1;
+}
+
+int32_t vein_drm_syncobj_signal(uint64_t drm_id, uint32_t handle, uint64_t point) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || handle == 0u) return -1;
+    uint32_t h = handle;
+    uint64_t p = point;
+    return drmSyncobjTimelineSignal(ctx->fd, &h, &p, 1u) == 0 ? 0 : -1;
 }

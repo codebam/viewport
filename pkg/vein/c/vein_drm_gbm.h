@@ -191,6 +191,12 @@ int32_t  vein_drm_present_fb(
     uint32_t fb_id
 );
 
+// DRM timeline syncobj (wp_linux_drm_syncobj_v1)
+uint32_t vein_drm_syncobj_import(uint64_t drm_id, int32_t syncobj_fd);
+void     vein_drm_syncobj_destroy(uint64_t drm_id, uint32_t handle);
+int32_t  vein_drm_syncobj_wait(uint64_t drm_id, uint32_t handle, uint64_t point, int64_t timeout_ms);
+int32_t  vein_drm_syncobj_signal(uint64_t drm_id, uint32_t handle, uint64_t point);
+
 // libgbm buffer objects
 uint64_t vein_gbm_create_device(int32_t drm_fd);
 void     vein_gbm_destroy_device(uint64_t gbm_id);

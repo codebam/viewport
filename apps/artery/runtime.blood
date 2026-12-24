@@ -103,6 +103,9 @@ pub struct ArteryRuntime {
     pub dmabuf_surfaces: Map<u64, u64> = Map.new()
     pub dmabuf_surface_dims: Map<u64, (u32, u32)> = Map.new()
     pub dmabuf_surface_opaque: Map<u64, bool> = Map.new()
+    pub syncobj_timelines: Vec<(u64, u64, u32, bool)> = []
+    pub surface_pending_acquire: Vec<(u64, u64, u64)> = []
+    pub surface_active_release: Vec<(u64, u64, u64)> = []
     pub shm_tex_cache: Map<u64, u64> = Map.new()
     pub single_pixel_surfaces: Map<u64, (u8, u8, u8, u8)> = Map.new()
     pub cursor_surface_id: u64 = 0
@@ -111,8 +114,14 @@ pub struct ArteryRuntime {
     pub libinput_devices: Vec<u32> = []
     pub interactive_grab_kind: u32 = 0
     pub interactive_grab_view_id: u32 = 0
+    pub interactive_grab_button: u32 = 0
+    pub interactive_grab_edge: str = "bottom-right"
     pub interactive_grab_start_x: f64 = 0.0
     pub interactive_grab_start_y: f64 = 0.0
+    pub interactive_grab_last_x: f64 = 0.0
+    pub interactive_grab_last_y: f64 = 0.0
+    pub interactive_grab_rem_x: f64 = 0.0
+    pub interactive_grab_rem_y: f64 = 0.0
     pub interactive_grab_orig_x: i32 = 0
     pub interactive_grab_orig_y: i32 = 0
     pub interactive_grab_orig_w: i32 = 0
@@ -275,7 +284,6 @@ pub fn register_globals(d: vein.wl.Display, cm_enabled: bool, blur_enabled: bool
     let _ = d.add_global(vein.proto.IFACE_WP_TEARING_CONTROL_MANAGER_V1, 1u32, 0u32, 0u32)
     let _ = d.add_global(vein.proto.IFACE_WP_FIFO_MANAGER_V1, 1u32, 0u32, 0u32)
     let _ = d.add_global(vein.proto.IFACE_WP_COMMIT_TIMING_MANAGER_V1, 1u32, 0u32, 0u32)
-    let _ = d.add_global(vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1u32, 0u32, 0u32)
 
     // XWayland-only globals
     let _ = d.add_global(vein.proto.IFACE_XWAYLAND_SHELL_V1, 1u32, xw_only, 0u32)
@@ -1072,27 +1080,49 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     if !active_out_name.is_empty() {
         let _ = state.outputs.set_active(active_out_name)
     }
-    // Interactive drag-move (1) or drag-resize (2) via Mod4+Left/Right drag or xdg_toplevel.move/resize.
-    if rt.interactive_grab_kind != 0u32 && rt.interactive_grab_view_id != 0u32 {
-        if state.views.find_index(rt.interactive_grab_view_id) is .Some(vidx) {
-            let dx = (state.input.pointer_x - rt.interactive_grab_start_x).to_i32()
-            let dy = (state.input.pointer_y - rt.interactive_grab_start_y).to_i32()
-            if rt.interactive_grab_kind == 1u32 {
-                state.views.items[vidx].box_rect.x = rt.interactive_grab_orig_x + dx
-                state.views.items[vidx].box_rect.y = rt.interactive_grab_orig_y + dy
-            } else {
-                let nw = std.num.max(120i32, rt.interactive_grab_orig_w + dx)
-                let nh = std.num.max(80i32, rt.interactive_grab_orig_h + dy)
-                state.views.items[vidx].box_rect.width = nw
-                state.views.items[vidx].box_rect.height = nh
+    // Interactive drag-move (1), drag-resize (2), or canvas-pan (3): forward integer
+    // pixel deltas to the shell (which owns floating & tiled layout rects) and settle on release.
+    if rt.interactive_grab_kind != 0u32 {
+        let px = state.input.pointer_x
+        let py = state.input.pointer_y
+        rt.interactive_grab_rem_x += px - rt.interactive_grab_last_x
+        rt.interactive_grab_rem_y += py - rt.interactive_grab_last_y
+        rt.interactive_grab_last_x = px
+        rt.interactive_grab_last_y = py
+        let dx = rt.interactive_grab_rem_x.to_i32()
+        let dy = rt.interactive_grab_rem_y.to_i32()
+        if dx != 0i32 || dy != 0i32 {
+            rt.interactive_grab_rem_x -= dx.to_f64()
+            rt.interactive_grab_rem_y -= dy.to_f64()
+            if rt.interactive_grab_kind == 3u32 {
+                state.ipc.broadcast(
+                    "{\"type\":\"shell.command\",\"command\":\"canvas.pan.delta\",\"args\":[\"$dx\",\"$dy\"]}",
+                    false
+                )
+            } else if rt.interactive_grab_view_id != 0u32 {
+                let gvid = rt.interactive_grab_view_id
+                if state.views.find_index(gvid).is_some() {
+                    if rt.interactive_grab_kind == 1u32 {
+                        state.ipc.broadcast(
+                            "{\"type\":\"shell.command\",\"command\":\"layout.move.delta\",\"args\":[\"$gvid\",\"$dx\",\"$dy\"]}",
+                            false
+                        )
+                    } else {
+                        let edge = rt.interactive_grab_edge
+                        state.ipc.broadcast(
+                            "{\"type\":\"shell.command\",\"command\":\"layout.resize.delta\",\"args\":[\"$gvid\",\"$dx\",\"$dy\",\"$edge\"]}",
+                            false
+                        )
+                    }
+                } else {
+                    rt.interactive_grab_kind = 0u32
+                    rt.interactive_grab_view_id = 0u32
+                    rt.interactive_grab_button = 0u32
+                    state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"layout.drag.end\",\"args\":[]}", false)
+                }
             }
-            state.views.items[vidx].placed = true
-            state.needs_render = true
-            return
-        } else {
-            rt.interactive_grab_kind = 0u32
-            rt.interactive_grab_view_id = 0u32
         }
+        return
     }
     let hit_surf: u64 = rt.shell_surface_id
     let lx: f64 = state.input.pointer_x
@@ -1138,6 +1168,59 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                 ly = state.input.pointer_y
                 hit_layer = true
                 break
+            }
+        }
+    }
+    // Check mapped XWayland override-redirect menus/tooltips & xdg_popups (topmost first) above normal views.
+    if !builtin_locked && !hit_layer {
+        if rt.x11wm is .Some(wm) {
+            let xwi = wm.windows.len()
+            while xwi > 0 {
+                xwi -= 1
+                let xw = wm.windows[xwi]
+                if !xw.mapped || !xw.override_redirect { continue }
+                let xsurf = if xw.wl_surface_id != 0u64 {
+                    xw.wl_surface_id
+                } else if xw.wl_surface_serial != 0u64 {
+                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                } else {
+                    0u64
+                }
+                if xsurf == 0u64 { continue }
+                let rx = xw.x.to_f64()
+                let ry = xw.y.to_f64()
+                let rw = xw.width.to_f64()
+                let rh = xw.height.to_f64()
+                if rw > 0.0 && rh > 0.0 && state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
+                    hit_surf = xsurf
+                    lx = state.input.pointer_x - rx
+                    ly = state.input.pointer_y - ry
+                    hit_layer = true
+                    break
+                }
+            }
+        }
+    }
+    if !builtin_locked && !hit_layer {
+        let ppi = rt.space.popups.popups.len()
+        while ppi > 0 {
+            ppi -= 1
+            let pop = rt.space.popups.popups[ppi]
+            if !pop.mapped { continue }
+            let has_buf = rt.lc.surface_has_committed_buf.get_cloned(pop.surface_id) ?? false
+            if !has_buf { continue }
+            if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
+                let rx = px0.to_f64()
+                let ry = py0.to_f64()
+                let rw = pw.to_f64()
+                let rh = ph.to_f64()
+                if rw > 0.0 && rh > 0.0 && state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
+                    hit_surf = pop.surface_id
+                    lx = state.input.pointer_x - rx + pgx.to_f64()
+                    ly = state.input.pointer_y - ry + pgy.to_f64()
+                    hit_layer = true
+                    break
+                }
             }
         }
     }
@@ -1241,10 +1324,16 @@ priv fn ArteryRuntime.dispatch_pointer_button(
 ) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
     if btn_state == 0u32 && rt.interactive_grab_kind != 0u32 {
-        rt.interactive_grab_kind = 0u32
-        rt.interactive_grab_view_id = 0u32
-        state.needs_render = true
-        return
+        if rt.interactive_grab_button == 0u32 || rt.interactive_grab_button == button {
+            rt.interactive_grab_kind = 0u32
+            rt.interactive_grab_view_id = 0u32
+            rt.interactive_grab_button = 0u32
+            rt.interactive_grab_rem_x = 0.0
+            rt.interactive_grab_rem_y = 0.0
+            state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"layout.drag.end\",\"args\":[]}", false)
+            state.needs_render = true
+            return
+        }
     }
     if btn_state == 0u32 && rt.handlers.selection.dnd_active {
         rt.handlers.selection.dnd_drop()
@@ -1275,8 +1364,9 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             }
             return
         }
-        // Mod4 + Left-Click (272) -> interactive move; Mod4 + Right-Click (273) -> interactive resize.
-        let logo_held = (state.input.modifiers & artery.input.binding.MOD_LOGO) != 0u32
+        // Mod4 + Left-Click (272) -> interactive move (or canvas pan on empty desktop);
+        // Mod4 + Right-Click (273) -> interactive resize from nearest corner.
+        let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
         if logo_held && (button == 272u32 || button == 273u32) {
             let si = state.stack_order.len()
             while si > 0 {
@@ -1289,22 +1379,64 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                         let ry = v.box_rect.y.to_f64()
                         let rw = v.box_rect.width.to_f64()
                         let rh = v.box_rect.height.to_f64()
-                        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                        let hit_x0 = rx
+                        let hit_y0 = ry
+                        let hit_x1 = rx + rw
+                        let hit_y1 = ry + rh
+                        if v.clip is .Some(cr) {
+                            if cr.width <= 0 || cr.height <= 0 { continue }
+                            hit_x0 = std.num.max(hit_x0, cr.x.to_f64())
+                            hit_y0 = std.num.max(hit_y0, cr.y.to_f64())
+                            hit_x1 = std.num.min(hit_x1, (cr.x + cr.width).to_f64())
+                            hit_y1 = std.num.min(hit_y1, (cr.y + cr.height).to_f64())
+                            if hit_x1 <= hit_x0 || hit_y1 <= hit_y0 { continue }
+                        }
+                        if px >= hit_x0 && px < hit_x1 && py >= hit_y0 && py < hit_y1 {
                             rt.interactive_grab_kind = if button == 272u32 { 1u32 } else { 2u32 }
                             rt.interactive_grab_view_id = vid
+                            rt.interactive_grab_button = button
+                            let west = px < rx + rw * 0.5
+                            let north = py < ry + rh * 0.5
+                            rt.interactive_grab_edge = if north && west {
+                                "top-left"
+                            } else if north {
+                                "top-right"
+                            } else if west {
+                                "bottom-left"
+                            } else {
+                                "bottom-right"
+                            }
                             rt.interactive_grab_start_x = px
                             rt.interactive_grab_start_y = py
+                            rt.interactive_grab_last_x = px
+                            rt.interactive_grab_last_y = py
+                            rt.interactive_grab_rem_x = 0.0
+                            rt.interactive_grab_rem_y = 0.0
                             rt.interactive_grab_orig_x = v.box_rect.x
                             rt.interactive_grab_orig_y = v.box_rect.y
                             rt.interactive_grab_orig_w = v.box_rect.width
                             rt.interactive_grab_orig_h = v.box_rect.height
                             state.focused_view_id = vid
+                            state.raise_view(vid)
+                            state.restack()
                             state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
                             if v.surface_id != 0u64 { rt.focus_wl_surface(v.surface_id) }
                             return
                         }
                     }
                 }
+            }
+            if button == 272u32 {
+                rt.interactive_grab_kind = 3u32
+                rt.interactive_grab_view_id = 0u32
+                rt.interactive_grab_button = button
+                rt.interactive_grab_start_x = px
+                rt.interactive_grab_start_y = py
+                rt.interactive_grab_last_x = px
+                rt.interactive_grab_last_y = py
+                rt.interactive_grab_rem_x = 0.0
+                rt.interactive_grab_rem_y = 0.0
+                return
             }
         }
         let clicked_vid: Option<u32> = .None
@@ -1350,6 +1482,77 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                     hit_layer = true
                     break
                 }
+            }
+        }
+        let hit_popup = false
+        if !builtin_locked && !hit_layer {
+            if rt.x11wm is .Some(wm) {
+                let xwi = wm.windows.len()
+                while xwi > 0 {
+                    xwi -= 1
+                    let xw = wm.windows[xwi]
+                    if !xw.mapped || !xw.override_redirect { continue }
+                    let xsurf = if xw.wl_surface_id != 0u64 {
+                        xw.wl_surface_id
+                    } else if xw.wl_surface_serial != 0u64 {
+                        rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                    } else {
+                        0u64
+                    }
+                    if xsurf == 0u64 { continue }
+                    let rx = xw.x.to_f64()
+                    let ry = xw.y.to_f64()
+                    let rw = xw.width.to_f64()
+                    let rh = xw.height.to_f64()
+                    if rw > 0.0 && rh > 0.0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                        clicked_surf = xsurf
+                        clicked_lx = px - rx
+                        clicked_ly = py - ry
+                        hit_layer = true
+                        hit_popup = true
+                        break
+                    }
+                }
+            }
+        }
+        if !builtin_locked && !hit_layer {
+            let ppi = rt.space.popups.popups.len()
+            while ppi > 0 {
+                ppi -= 1
+                let pop = rt.space.popups.popups[ppi]
+                if !pop.mapped { continue }
+                let has_buf = rt.lc.surface_has_committed_buf.get_cloned(pop.surface_id) ?? false
+                if !has_buf { continue }
+                if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
+                    let rx = px0.to_f64()
+                    let ry = py0.to_f64()
+                    let rw = pw.to_f64()
+                    let rh = ph.to_f64()
+                    if rw > 0.0 && rh > 0.0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                        clicked_surf = pop.surface_id
+                        clicked_lx = px - rx + pgx.to_f64()
+                        clicked_ly = py - ry + pgy.to_f64()
+                        hit_layer = true
+                        hit_popup = true
+                        break
+                    }
+                }
+            }
+        }
+        if !hit_popup && !rt.handlers.xdg.popups.is_empty() {
+            let dismissed_any = false
+            for pi in 0..rt.handlers.xdg.popups.len() {
+                if rt.handlers.xdg.popups[pi].grabbed {
+                    vein.wl.post_event(rt.handlers.xdg.popups[pi].obj_id, vein.proto.EV_XDG_POPUP_POPUP_DONE, [], [])
+                    rt.handlers.xdg.popups[pi].grabbed = false
+                    dismissed_any = true
+                }
+            }
+            if dismissed_any {
+                for p in 0..rt.space.popups.popups.len() {
+                    rt.space.popups.popups[p].grabbed = false
+                }
+                rt.display.flush()
             }
         }
         if !builtin_locked && !hit_layer {
@@ -1761,9 +1964,26 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                         let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
                         if tfd >= 0i32 {
                             rt.dmabuf_table_fd = tfd
+                            let lin_idx: Vec<u16> = []
+                            for fi in 0..fmts.len() {
+                                if fmts[fi].modifier == vein.dmabuf.MOD_LINEAR {
+                                    lin_idx.push(fi.to_u16())
+                                }
+                            }
+                            vein.VeinSys.wl_set_dmabuf_feedback(
+                                rt.display.handle,
+                                tfd,
+                                tbl.len().to_u32(),
+                                rdev,
+                                fmts.len().to_u32(),
+                                lin_idx.view_of(),
+                                lin_idx.len().to_u32(),
+                            )
+                            rt.compositor.dmabuf_feedback_in_c = true
                             let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
+                            let _ = rt.display.add_global(vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1u32, 0u32, 0u32)
                             dmabuf_global_added = true
-                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled via Vulkan (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
+                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 + wp_linux_drm_syncobj_manager_v1 enabled via Vulkan (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
                         }
                     }
                     artery.sys.log_err("drm: Vulkan GPU scanout active (${vk_name}) across ${drm_outs.len()} outputs")
@@ -1805,8 +2025,25 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                         let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
                         if tfd >= 0i32 {
                             rt.dmabuf_table_fd = tfd
+                            let lin_idx: Vec<u16> = []
+                            for fi in 0..fmts.len() {
+                                if fmts[fi].modifier == vein.dmabuf.MOD_LINEAR {
+                                    lin_idx.push(fi.to_u16())
+                                }
+                            }
+                            vein.VeinSys.wl_set_dmabuf_feedback(
+                                rt.display.handle,
+                                tfd,
+                                tbl.len().to_u32(),
+                                rdev,
+                                fmts.len().to_u32(),
+                                lin_idx.view_of(),
+                                lin_idx.len().to_u32(),
+                            )
+                            rt.compositor.dmabuf_feedback_in_c = true
                             let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
-                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled via GLES3 (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
+                            let _ = rt.display.add_global(vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1, 1u32, 0u32, 0u32)
+                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 + wp_linux_drm_syncobj_manager_v1 enabled via GLES3 (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
                         }
                     }
                     let scanout_ok = true
@@ -2506,6 +2743,248 @@ pub fn ArteryRuntime.complete_presentation_feedbacks(
     rt.display.flush()
 }
 
+priv fn xdg_resize_edge_name(edges: u32) -> str {
+    match edges {
+        1u32 => "top",
+        2u32 => "bottom",
+        4u32 => "left",
+        5u32 => "top-left",
+        6u32 => "bottom-left",
+        8u32 => "right",
+        9u32 => "top-right",
+        10u32 => "bottom-right",
+        _ => "bottom-right",
+    }
+}
+
+/// Resolve an `xdg_popup`'s global screen placement `(screen_x, screen_y, src_x, src_y, w, h)`
+/// by walking nested popup parents up to the owning toplevel view (or layer surface).
+/// Returns `.None` if the owning toplevel view is currently hidden or minimized.
+priv fn ArteryRuntime.popup_screen_rect(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    pop: vein.desktop.Popup,
+) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let acc_x = pop.geometry.x
+    let acc_y = pop.geometry.y
+    let cur_xdg = pop.parent_surface_id
+    let depth: i32 = 0i32
+    while cur_xdg != 0u64 && depth < 16i32 {
+        let stepped = false
+        for pi in 0..rt.handlers.xdg.popups.len() {
+            if rt.handlers.xdg.popups[pi].xdg_surface_id == cur_xdg {
+                let parent_pid = rt.handlers.xdg.popups[pi].popup_id
+                for sp in 0..rt.space.popups.popups.len() {
+                    if rt.space.popups.popups[sp].id == parent_pid {
+                        acc_x += rt.space.popups.popups[sp].geometry.x
+                        acc_y += rt.space.popups.popups[sp].geometry.y
+                        break
+                    }
+                }
+                cur_xdg = rt.handlers.xdg.popups[pi].parent_xdg_surface_id
+                stepped = true
+                break
+            }
+        }
+        if !stepped {
+            break
+        }
+        depth += 1i32
+    }
+    let px_off: i32 = 0i32
+    let py_off: i32 = 0i32
+    let found_root = false
+    if cur_xdg != 0u64 {
+        for si in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[si].obj_id == cur_xdg {
+                let psurf = rt.handlers.xdg.surfaces[si].surface_id
+                for vi in 0..state.views.items.len() {
+                    let v = state.views.items[vi]
+                    if v.surface_id == psurf {
+                        if !v.mapped || !v.visible || v.minimized {
+                            return .None
+                        }
+                        px_off = v.box_rect.x
+                        py_off = v.box_rect.y
+                        found_root = true
+                        break
+                    }
+                }
+                if !found_root {
+                    for lmi in 0..rt.space.layer_maps.len() {
+                        for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                            let ls = rt.space.layer_maps[lmi].layers[li]
+                            if ls.surface_id == psurf && ls.mapped {
+                                px_off = ls.configured_rect.x
+                                py_off = ls.configured_rect.y
+                                found_root = true
+                                break
+                            }
+                        }
+                        if found_root { break }
+                    }
+                }
+                break
+            }
+        }
+    }
+    let pgx: i32 = 0i32
+    let pgy: i32 = 0i32
+    let pw = pop.geometry.width
+    let ph = pop.geometry.height
+    for xsi in 0..rt.handlers.xdg.surfaces.len() {
+        let xs = rt.handlers.xdg.surfaces[xsi]
+        if xs.surface_id == pop.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+            pgx = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
+            pgy = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+            if pw <= 0i32 { pw = xs.geometry.width }
+            if ph <= 0i32 { ph = xs.geometry.height }
+            break
+        }
+    }
+    if pw <= 0i32 || ph <= 0i32 {
+        if rt.dmabuf_surface_dims.get_cloned(pop.surface_id) is .Some((dw, dh)) {
+            if pw <= 0i32 { pw = dw.to_i32() }
+            if ph <= 0i32 { ph = dh.to_i32() }
+        } else if rt.find_surface_pixels(pop.surface_id) is .Some(pi) {
+            if pw <= 0i32 { pw = rt.surface_pixels[pi].width.to_i32() }
+            if ph <= 0i32 { ph = rt.surface_pixels[pi].height.to_i32() }
+        }
+    }
+    .Some((px_off + acc_x, py_off + acc_y, pgx, pgy, pw, ph))
+}
+
+priv fn ArteryRuntime.syncobj_find_handle(rt: ArteryRuntime, tl_id: u64) -> u32 {
+    for ti in 0..rt.syncobj_timelines.len() {
+        if rt.syncobj_timelines[ti].0 == tl_id {
+            return rt.syncobj_timelines[ti].2
+        }
+    }
+    0u32
+}
+
+priv fn ArteryRuntime.syncobj_is_referenced(rt: ArteryRuntime, tl_id: u64) -> bool {
+    for i in 0..rt.surface_pending_acquire.len() {
+        if rt.surface_pending_acquire[i].1 == tl_id { return true }
+    }
+    for i in 0..rt.surface_active_release.len() {
+        if rt.surface_active_release[i].1 == tl_id { return true }
+    }
+    false
+}
+
+priv fn ArteryRuntime.syncobj_maybe_destroy(mut rt: ArteryRuntime, tl_id: u64) needs { vein.backend.VeinBackendSys } {
+    if rt.syncobj_is_referenced(tl_id) {
+        return
+    }
+    let handle: u32 = 0u32
+    let should_remove = false
+    for ti in 0..rt.syncobj_timelines.len() {
+        if rt.syncobj_timelines[ti].0 == tl_id && rt.syncobj_timelines[ti].3 {
+            handle = rt.syncobj_timelines[ti].2
+            should_remove = true
+            break
+        }
+    }
+    if should_remove {
+        if handle != 0u32 {
+            if rt.drm is .Some(d) {
+                d.syncobj_destroy(handle)
+            }
+        }
+        rt.syncobj_timelines.retain { t => t.0 != tl_id }
+    }
+}
+
+priv fn ArteryRuntime.syncobj_signal_point(mut rt: ArteryRuntime, tl_id: u64, point: u64) needs { vein.backend.VeinBackendSys } {
+    let h = rt.syncobj_find_handle(tl_id)
+    if h != 0u32 {
+        if rt.drm is .Some(d) {
+            let _ = d.syncobj_signal(h, point)
+        }
+    }
+    rt.syncobj_maybe_destroy(tl_id)
+}
+
+priv fn ArteryRuntime.syncobj_release_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.backend.VeinBackendSys } {
+    let to_signal: Vec<(u64, u64)> = []
+    let kept: Vec<(u64, u64, u64)> = []
+    for i in 0..rt.surface_active_release.len() {
+        let e = rt.surface_active_release[i]
+        if e.0 == surf_id {
+            to_signal.push((e.1, e.2))
+        } else {
+            kept.push(e)
+        }
+    }
+    rt.surface_active_release = move kept
+    for i in 0..to_signal.len() {
+        rt.syncobj_signal_point(to_signal[i].0, to_signal[i].1)
+    }
+}
+
+priv fn ArteryRuntime.syncobj_wait_pending_acquires(mut rt: ArteryRuntime) needs { vein.backend.VeinBackendSys } {
+    if rt.surface_pending_acquire.is_empty() {
+        return
+    }
+    let pending: Vec<(u64, u64, u64)> = rt.surface_pending_acquire.clone()
+    rt.surface_pending_acquire = []
+    for i in 0..pending.len() {
+        let (_sid, tl_id, pt) = pending[i]
+        let h = rt.syncobj_find_handle(tl_id)
+        if h != 0u32 {
+            if rt.drm is .Some(d) {
+                let _ = d.syncobj_wait(h, pt, 16i64)
+            }
+        }
+        rt.syncobj_maybe_destroy(tl_id)
+    }
+}
+
+priv fn ArteryRuntime.syncobj_on_client_disconnect(mut rt: ArteryRuntime, client_id: u64) needs { vein.backend.VeinBackendSys } {
+    let dead_tls: Vec<(u64, u32)> = []
+    let kept_tls: Vec<(u64, u64, u32, bool)> = []
+    for i in 0..rt.syncobj_timelines.len() {
+        let t = rt.syncobj_timelines[i]
+        if t.1 == client_id {
+            dead_tls.push((t.0, t.2))
+        } else {
+            kept_tls.push(t)
+        }
+    }
+    rt.syncobj_timelines = move kept_tls
+    if dead_tls.is_empty() {
+        return
+    }
+    let kept_acq: Vec<(u64, u64, u64)> = []
+    for i in 0..rt.surface_pending_acquire.len() {
+        let e = rt.surface_pending_acquire[i]
+        let is_dead = false
+        for di in 0..dead_tls.len() {
+            if dead_tls[di].0 == e.1 { is_dead = true; break }
+        }
+        if !is_dead { kept_acq.push(e) }
+    }
+    rt.surface_pending_acquire = move kept_acq
+    let kept_rel: Vec<(u64, u64, u64)> = []
+    for i in 0..rt.surface_active_release.len() {
+        let e = rt.surface_active_release[i]
+        let is_dead = false
+        for di in 0..dead_tls.len() {
+            if dead_tls[di].0 == e.1 { is_dead = true; break }
+        }
+        if !is_dead { kept_rel.push(e) }
+    }
+    rt.surface_active_release = move kept_rel
+    if rt.drm is .Some(d) {
+        for di in 0..dead_tls.len() {
+            if dead_tls[di].1 != 0u32 {
+                d.syncobj_destroy(dead_tls[di].1)
+            }
+        }
+    }
+}
+
 pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.drm is .None {
         return true
@@ -2515,6 +2994,7 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
             return true
         }
     }
+    rt.syncobj_wait_pending_acquires()
     // Primary zero-copy Vulkan DRM scanout path (matching origin/main viewport-vulkan).
     let can_vk = rt.vk.is_some() && !rt.drm_outputs.is_empty() && rt.drm_outputs[0].vk_target_0 != 0u64 && rt.drm_outputs[0].gpu_fb_0 != 0u32
     if can_vk {
@@ -2616,22 +3096,25 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                         for pi in 0..rt.space.popups.popups.len() {
                             let pop = rt.space.popups.popups[pi]
                             if !pop.mapped { continue }
-                            let px_off: i32 = 0i32
-                            let py_off: i32 = 0i32
-                            for si in 0..rt.handlers.xdg.surfaces.len() {
-                                if rt.handlers.xdg.surfaces[si].obj_id == pop.parent_surface_id {
-                                    let psurf = rt.handlers.xdg.surfaces[si].surface_id
-                                    for vi in 0..state.views.items.len() {
-                                        if state.views.items[vi].surface_id == psurf {
-                                            px_off = state.views.items[vi].box_rect.x
-                                            py_off = state.views.items[vi].box_rect.y
-                                            break
-                                        }
-                                    }
-                                    break
+                            if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
+                                rt.push_vk_surface_tree(mut frame, pop.surface_id, px0, py0, pgx, pgy, pw, ph, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                            }
+                        }
+                        if rt.x11wm is .Some(wm) {
+                            for xwi in 0..wm.windows.len() {
+                                let xw = wm.windows[xwi]
+                                if !xw.mapped || !xw.override_redirect { continue }
+                                let xsurf = if xw.wl_surface_id != 0u64 {
+                                    xw.wl_surface_id
+                                } else if xw.wl_surface_serial != 0u64 {
+                                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                                } else {
+                                    0u64
+                                }
+                                if xsurf != 0u64 {
+                                    rt.push_vk_surface_tree(mut frame, xsurf, xw.x, xw.y, 0i32, 0i32, xw.width, xw.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                                 }
                             }
-                            rt.push_vk_surface_tree(mut frame, pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, 0i32, 0i32, pop.geometry.width, pop.geometry.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                         }
                         if rt.shell_surface_id != 0u64 {
                             if !state.overlays.is_empty() {
@@ -2794,22 +3277,25 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                         for pi in 0..rt.space.popups.popups.len() {
                             let pop = rt.space.popups.popups[pi]
                             if !pop.mapped { continue }
-                            let px_off: i32 = 0i32
-                            let py_off: i32 = 0i32
-                            for si in 0..rt.handlers.xdg.surfaces.len() {
-                                if rt.handlers.xdg.surfaces[si].obj_id == pop.parent_surface_id {
-                                    let psurf = rt.handlers.xdg.surfaces[si].surface_id
-                                    for vi in 0..state.views.items.len() {
-                                        if state.views.items[vi].surface_id == psurf {
-                                            px_off = state.views.items[vi].box_rect.x
-                                            py_off = state.views.items[vi].box_rect.y
-                                            break
-                                        }
-                                    }
-                                    break
+                            if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
+                                rt.draw_gles_surface_tree(gles, pop.surface_id, px0, py0, pgx, pgy, pw, ph, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                            }
+                        }
+                        if rt.x11wm is .Some(wm) {
+                            for xwi in 0..wm.windows.len() {
+                                let xw = wm.windows[xwi]
+                                if !xw.mapped || !xw.override_redirect { continue }
+                                let xsurf = if xw.wl_surface_id != 0u64 {
+                                    xw.wl_surface_id
+                                } else if xw.wl_surface_serial != 0u64 {
+                                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                                } else {
+                                    0u64
+                                }
+                                if xsurf != 0u64 {
+                                    rt.draw_gles_surface_tree(gles, xsurf, xw.x, xw.y, 0i32, 0i32, xw.width, xw.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                                 }
                             }
-                            rt.draw_gles_surface_tree(gles, pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, 0i32, 0i32, pop.geometry.width, pop.geometry.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                         }
                         if rt.shell_surface_id != 0u64 {
                             if !state.overlays.is_empty() {
@@ -2935,8 +3421,13 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                     let v = state.views.items[vidx]
                     rt.interactive_grab_kind = 1u32
                     rt.interactive_grab_view_id = vid
+                    rt.interactive_grab_button = 0u32
                     rt.interactive_grab_start_x = state.input.pointer_x
                     rt.interactive_grab_start_y = state.input.pointer_y
+                    rt.interactive_grab_last_x = state.input.pointer_x
+                    rt.interactive_grab_last_y = state.input.pointer_y
+                    rt.interactive_grab_rem_x = 0.0
+                    rt.interactive_grab_rem_y = 0.0
                     rt.interactive_grab_orig_x = v.box_rect.x
                     rt.interactive_grab_orig_y = v.box_rect.y
                     rt.interactive_grab_orig_w = v.box_rect.width
@@ -2949,7 +3440,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
     if !rt.handlers.xdg.pending_resize_requests.is_empty() {
         let reqs = rt.handlers.xdg.pending_resize_requests.clone()
         rt.handlers.xdg.pending_resize_requests = []
-        let (wid, _, _) = reqs[reqs.len() - 1]
+        let (wid, _, edges) = reqs[reqs.len() - 1]
         for li in 0..rt.links.len() {
             if rt.links[li].wl_win_id == wid {
                 let vid = rt.links[li].view_id
@@ -2957,8 +3448,14 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                     let v = state.views.items[vidx]
                     rt.interactive_grab_kind = 2u32
                     rt.interactive_grab_view_id = vid
+                    rt.interactive_grab_button = 0u32
+                    rt.interactive_grab_edge = xdg_resize_edge_name(edges)
                     rt.interactive_grab_start_x = state.input.pointer_x
                     rt.interactive_grab_start_y = state.input.pointer_y
+                    rt.interactive_grab_last_x = state.input.pointer_x
+                    rt.interactive_grab_last_y = state.input.pointer_y
+                    rt.interactive_grab_rem_x = 0.0
+                    rt.interactive_grab_rem_y = 0.0
                     rt.interactive_grab_orig_x = v.box_rect.x
                     rt.interactive_grab_orig_y = v.box_rect.y
                     rt.interactive_grab_orig_w = v.box_rect.width
@@ -3621,6 +4118,10 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                     rt.space.windows[wi].maximized = state.views.items[vidx].maximized
                     rt.space.windows[wi].minimized = state.views.items[vidx].minimized
                     rt.space.windows[wi].mapped = has_buffer || rt.space.windows[wi].mapped
+                    let vr = state.views.items[vidx].box_rect
+                    if vr.width > 0i32 && vr.height > 0i32 {
+                        rt.space.windows[wi].bbox = vein.desktop.Rect.new(vr.x, vr.y, vr.width, vr.height)
+                    }
                     if ft_changed {
                         rt.handlers.foreign_toplevel.notify_window_changed(rt.space.windows[wi])
                     }
@@ -3667,9 +4168,13 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             artery.sys.log_err("view $vid: painted ${sp.width}x${sp.height}")
                         }
                         artery.sys.log_err("view $vid: ${tl.app_id} \"${tl.title}\"")
+                        if (tl.parent_toplevel_id != 0u64 || tl.modal) && !state.views.items[vidx].floating {
+                            state.views.items[vidx].floating = true
+                        }
                         let cap = if state.views.items[vidx].capture_allowed { "true" } else { "false" }
+                        let fl = if state.views.items[vidx].floating { "true" } else { "false" }
                         state.ipc.broadcast(
-                            "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(tl.app_id)}\",\"title\":\"${escape_json(tl.title)}\",\"visible\":true,\"minimized\":false,\"capture\":$cap}",
+                            "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(tl.app_id)}\",\"title\":\"${escape_json(tl.title)}\",\"visible\":true,\"minimized\":false,\"capture\":$cap,\"floating\":$fl}",
                             false
                         )
                         if state.views.items[vidx].fullscreen {
@@ -4078,29 +4583,31 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
                 rt.composite_surface_tree_offset(v.surface_id, dst_x, dst_y, gx, gy, dst_w, dst_h, alpha_u8, 0i32)
     }
 
-    // Composite mapped xdg_popups on top of views (menus, dropdowns, tooltips).
+    // Composite mapped xdg_popups and XWayland override-redirect menus on top of views.
     for pi in 0..rt.space.popups.popups.len() {
         let pop = rt.space.popups.popups[pi]
         if !pop.mapped {
             continue
         }
-        let px_off: i32 = 0i32
-        let py_off: i32 = 0i32
-        // Resolve parent xdg_surface to its mapped view's screen origin.
-        for si in 0..rt.handlers.xdg.surfaces.len() {
-            if rt.handlers.xdg.surfaces[si].obj_id == pop.parent_surface_id {
-                let psurf = rt.handlers.xdg.surfaces[si].surface_id
-                for vi in 0..state.views.items.len() {
-                    if state.views.items[vi].surface_id == psurf {
-                        px_off = state.views.items[vi].box_rect.x
-                        py_off = state.views.items[vi].box_rect.y
-                        break
-                    }
-                }
-                break
+        if rt.popup_screen_rect(state, pop) is .Some((px0, py0, pgx, pgy, pw, ph)) {
+            rt.composite_surface_tree_offset(pop.surface_id, px0, py0, pgx, pgy, pw, ph, 255u8, 0i32)
+        }
+    }
+    if rt.x11wm is .Some(wm) {
+        for xwi in 0..wm.windows.len() {
+            let xw = wm.windows[xwi]
+            if !xw.mapped || !xw.override_redirect { continue }
+            let xsurf = if xw.wl_surface_id != 0u64 {
+                xw.wl_surface_id
+            } else if xw.wl_surface_serial != 0u64 {
+                rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+            } else {
+                0u64
+            }
+            if xsurf != 0u64 {
+                rt.composite_surface_tree(xsurf, xw.x, xw.y, xw.width, xw.height, 0i32)
             }
         }
-        rt.composite_surface_tree(pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, pop.geometry.width, pop.geometry.height, 0i32)
     }
 
     // Float shell bar / exact `shell.overlay` rects (launcher, clipboard, notifications) ABOVE views.
@@ -4318,6 +4825,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         let r = ev.raw
 
         if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+            rt.syncobj_on_client_disconnect(r.client_id)
             if rt.handlers.session_lock.on_client_disconnect(r.client_id) {
                 artery.sys.log_err("session lock client exited without unlocking; session stays locked")
             }
@@ -4347,6 +4855,31 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 }
             }
             state.needs_render = true
+        }
+
+        if r.kind == vein.wl.EV_OBJ_DESTROY {
+            if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+                rt.syncobj_release_surface(r.obj_id)
+                let kept_a: Vec<(u64, u64, u64)> = []
+                let drop_tls: Vec<u64> = []
+                for ai in 0..rt.surface_pending_acquire.len() {
+                    let e = rt.surface_pending_acquire[ai]
+                    if e.0 == r.obj_id { drop_tls.push(e.1) } else { kept_a.push(e) }
+                }
+                rt.surface_pending_acquire = move kept_a
+                for di in 0..drop_tls.len() {
+                    rt.syncobj_maybe_destroy(drop_tls[di])
+                }
+            } else if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1 {
+                for ti in 0..rt.syncobj_timelines.len() {
+                    if rt.syncobj_timelines[ti].0 == r.obj_id {
+                        let t = rt.syncobj_timelines[ti]
+                        rt.syncobj_timelines[ti] = (t.0, t.1, t.2, true)
+                        break
+                    }
+                }
+                rt.syncobj_maybe_destroy(r.obj_id)
+            }
         }
 
         if r.kind == vein.wl.EV_GLOBAL_BIND {
@@ -4393,6 +4926,40 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         }
 
         if r.kind == vein.wl.EV_REQUEST {
+            if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1
+            && r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE {
+                let tl_id = r.new_obj_id
+                let fd = r.args[1].fd
+                let imported: u32 = 0u32
+                if fd >= 0i32 {
+                    if rt.drm is .Some(d) {
+                        imported = d.syncobj_import(fd)
+                    }
+                    let _ = artery.sys.ArterySys.fd_close(fd)
+                }
+                if imported == 0u32 {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE,
+                        "invalid syncobj timeline fd",
+                    )
+                } else {
+                    rt.syncobj_timelines.push((tl_id, r.client_id, imported, false))
+                    rt.compositor.syncobj.register_external_timeline(tl_id, r.client_id)
+                }
+                continue
+            }
+            if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1
+            && r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY {
+                for ti in 0..rt.syncobj_timelines.len() {
+                    if rt.syncobj_timelines[ti].0 == r.obj_id {
+                        let t = rt.syncobj_timelines[ti]
+                        rt.syncobj_timelines[ti] = (t.0, t.1, t.2, true)
+                        break
+                    }
+                }
+                rt.syncobj_maybe_destroy(r.obj_id)
+            }
             if r.iface_idx == vein.proto.IFACE_WL_POINTER && r.opcode == vein.proto.REQ_WL_POINTER_SET_CURSOR {
                 let csurf = r.args[1].obj_id
                 let hx = r.args[2].i
@@ -4498,8 +5065,27 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     cbs.push(r.new_obj_id)
                     rt.pending_cb_by_surface.insert(r.obj_id, move cbs)
                 } else if r.opcode == vein.proto.REQ_WL_SURFACE_COMMIT {
+                    let sync_acq = rt.compositor.syncobj.pending_acquire(r.obj_id)
+                    let sync_rel = rt.compositor.syncobj.pending_release(r.obj_id)
+                    if sync_acq is .Some(asp) {
+                        let old_acq_tl: u64 = 0u64
+                        let kept_a: Vec<(u64, u64, u64)> = []
+                        for ai in 0..rt.surface_pending_acquire.len() {
+                            let e = rt.surface_pending_acquire[ai]
+                            if e.0 == r.obj_id { old_acq_tl = e.1 } else { kept_a.push(e) }
+                        }
+                        kept_a.push((r.obj_id, asp.timeline_id, asp.point))
+                        rt.surface_pending_acquire = move kept_a
+                        if old_acq_tl != 0u64 {
+                            rt.syncobj_maybe_destroy(old_acq_tl)
+                        }
+                        rt.compositor.syncobj.signal_timeline(asp.timeline_id, asp.point)
+                    }
                     if rt.pending_buffer_by_surface.get_cloned(r.obj_id).is_some() {
                         if !rt.handlers.color.validate_surface_commit(r.obj_id, false) {
+                            if sync_rel is .Some(rsp) {
+                                rt.syncobj_signal_point(rsp.timeline_id, rsp.point)
+                            }
                             continue
                         }
                     }
@@ -4527,6 +5113,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     }
                     let is_lock_surf = rt.handlers.session_lock.is_any_lock_surface_id(r.obj_id)
                     let null_attach = rt.lc.surface_pending_null_attach.remove(r.obj_id) ?? false
+                    let had_buf_attach = null_attach || rt.pending_buffer_by_surface.get_cloned(r.obj_id).is_some()
                     let copied_buf_id: u64 = 0u64
                     let copied_opt: Option<vein.compositor.ShmCopyResult> = .None
                     let committed_sp = false
@@ -4537,18 +5124,25 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             rt.single_pixel_surfaces.insert(r.obj_id, (sr, sg, sb, sa))
                             rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
                             committed_sp = true
-                            vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                            if sync_rel.is_none() {
+                                vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                            }
                         } else if rt.compositor.dmabuf_buffers.get_cloned(buf_id) is .Some(dbuf) {
                             if rt.vk.is_some() || rt.gles.is_some() {
                                 let fds: Vec<i32> = []
                                 let offs: Vec<u32> = []
                                 let strs: Vec<u32> = []
                                 let mods: Vec<u64> = []
-                                for pi in 0..dbuf.planes.len() {
-                                    fds.push(dbuf.planes[pi].fd)
-                                    offs.push(dbuf.planes[pi].offset)
-                                    strs.push(dbuf.planes[pi].stride)
-                                    mods.push(dbuf.planes[pi].modifier)
+                                for target_pi in 0u32..4u32 {
+                                    for pi in 0..dbuf.planes.len() {
+                                        if dbuf.planes[pi].plane_idx == target_pi {
+                                            fds.push(dbuf.planes[pi].fd)
+                                            offs.push(dbuf.planes[pi].offset)
+                                            strs.push(dbuf.planes[pi].stride)
+                                            mods.push(dbuf.planes[pi].modifier)
+                                            break
+                                        }
+                                    }
                                 }
                                 let desc = vein.render.DmabufDesc {
                                     width: dbuf.width,
@@ -4594,7 +5188,9 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                                     }
                                 }
                             }
-                            vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                            if sync_rel.is_none() {
+                                vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                            }
                         } else {
                             let _ = rt.single_pixel_surfaces.remove(r.obj_id)
                             copied_opt = try {
@@ -4620,6 +5216,9 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                         active_lock_surf = als
                     }
                     if !allow_buf {
+                        if sync_rel is .Some(rsp) {
+                            rt.syncobj_signal_point(rsp.timeline_id, rsp.point)
+                        }
                         let _ = rt.pending_cb_by_surface.remove(r.obj_id)
                         continue
                     }
@@ -4670,7 +5269,9 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             }
                         }
                     }
+                    let committed_shm = false
                     if copied_opt is .Some(res) {
+                        committed_shm = true
                         rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
                         if rt.vk.is_some() || rt.gles.is_some() {
                             let drm_fmt = if res.meta.format == 0u32 {
@@ -4721,7 +5322,21 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             res.meta.format,
                             move res.pixels
                         )
-                        vein.wl.post_event(copied_buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                        if sync_rel.is_none() {
+                            vein.wl.post_event(copied_buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                        }
+                    }
+                    if had_buf_attach {
+                        rt.syncobj_release_surface(r.obj_id)
+                        if sync_rel is .Some(rsp) {
+                            if committed_dmabuf || committed_sp || committed_shm {
+                                rt.surface_active_release.push((r.obj_id, rsp.timeline_id, rsp.point))
+                            } else {
+                                rt.syncobj_signal_point(rsp.timeline_id, rsp.point)
+                            }
+                        }
+                    } else if sync_rel is .Some(rsp) {
+                        rt.syncobj_signal_point(rsp.timeline_id, rsp.point)
                     }
                     if rt.pending_cb_by_surface.remove(r.obj_id) is .Some(cbs) {
                         if !is_lock_surf || active_lock_surf {
@@ -4887,7 +5502,6 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
                 if resolved_surf != 0u64 && state.views.items[vidx].surface_id == 0u64 {
                     state.views.items[vidx].surface_id = resolved_surf
                 }
-                state.views.items[vidx].floating = xw.floating
                 state.views.items[vidx].min_width = xw.min_width
                 state.views.items[vidx].min_height = xw.min_height
                 state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32

@@ -85,6 +85,7 @@ void     vein_wl_client_destroy(uint64_t client_id);
 uint32_t vein_wl_global_create(uint64_t disp_id, uint32_t iface_idx, uint32_t version, uint32_t required_caps, uint32_t forbidden_caps);
 void     vein_wl_global_destroy(uint64_t disp_id, uint32_t global_id);
 void     vein_wl_set_default_output(uint64_t disp_id, int32_t width, int32_t height, int32_t refresh_mhz);
+void     vein_wl_set_dmabuf_feedback(uint64_t disp_id, int32_t table_fd, uint32_t table_size, uint64_t main_dev, uint32_t num_formats, const uint16_t *linear_indices, uint32_t linear_count);
 uint64_t vein_wl_add_output_global(uint64_t disp_id, uint64_t output_id, int32_t x, int32_t y, int32_t w, int32_t h, int32_t refresh_mhz, int32_t phys_w_mm, int32_t phys_h_mm, const char *name, const char *desc);
 uint64_t vein_wl_obj_output_id(uint64_t obj_id);
 void     vein_wl_upsert_toplevel_snap(uint64_t disp_id, uint64_t win_id, const char *app_id, const char *title);

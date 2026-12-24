@@ -16,6 +16,7 @@ pub shareable extern service VeinSys {
     fn wl_global_create(disp_id: u64, iface_idx: u32, version: u32, req_caps: u32, forbid_caps: u32) -> u32 = "vein_wl_global_create"
     fn wl_global_destroy(disp_id: u64, global_id: u32) = "vein_wl_global_destroy"
     fn wl_set_default_output(disp_id: u64, width: i32, height: i32, refresh_mhz: i32) = "vein_wl_set_default_output"
+    fn wl_set_dmabuf_feedback(disp_id: u64, table_fd: i32, table_size: u32, main_dev: u64, num_formats: u32, @ptr linear_indices: [u16], linear_count: u32) = "vein_wl_set_dmabuf_feedback"
     fn wl_add_output_global(disp_id: u64, output_id: u64, x: i32, y: i32, w: i32, h: i32, refresh_mhz: i32, phys_w_mm: i32, phys_h_mm: i32, name: std.ffi.CStr, desc: std.ffi.CStr) -> u64 = "vein_wl_add_output_global"
     fn wl_obj_output_id(obj_id: u64) -> u64 = "vein_wl_obj_output_id"
     fn wl_upsert_toplevel_snap(disp_id: u64, win_id: u64, app_id: std.ffi.CStr, title: std.ffi.CStr) = "vein_wl_upsert_toplevel_snap"

@@ -103,8 +103,21 @@ pub fn SyncobjManager.take_surface_points(mut m: SyncobjManager, surface_id: u64
     (.None, .None)
 }
 
-pub fn SyncobjManager.remove_object(mut m: SyncobjManager, obj_id: u64) {
-    let _ = m.timelines.remove(obj_id)
+pub fn SyncobjManager.register_external_timeline(mut m: SyncobjManager, obj_id: u64, client_id: u64) {
+    m.timelines.insert(obj_id, SyncobjTimeline {
+        obj_id,
+        client_id,
+        fd: -1i32,
+        signaled_point: 0u64,
+    })
+}
+
+pub fn SyncobjManager.remove_object(mut m: SyncobjManager, obj_id: u64) needs { vein.VeinSys } {
+    if m.timelines.remove(obj_id) is .Some(tl) {
+        if tl.fd >= 0i32 {
+            vein.VeinSys.wl_close_fd(tl.fd)
+        }
+    }
     if m.surfaces.remove(obj_id) is .Some(st) {
         let _ = m.surface_to_obj.remove(st.surface_id)
     }
@@ -153,7 +166,11 @@ pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent)
 
     if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1 {
         if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY {
-            let _ = m.timelines.remove(r.obj_id)
+            if m.timelines.remove(r.obj_id) is .Some(tl) {
+                if tl.fd >= 0i32 {
+                    vein.VeinSys.wl_close_fd(tl.fd)
+                }
+            }
             return true
         }
         return false

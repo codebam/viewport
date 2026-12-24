@@ -311,6 +311,10 @@ pub shareable extern service VeinBackendSys {
         mode_index: u32,
         fb_id: u32,
     ) -> i32 = "vein_drm_present_fb"
+    fn drm_syncobj_import(drm_id: u64, syncobj_fd: i32) -> u32 = "vein_drm_syncobj_import"
+    fn drm_syncobj_destroy(drm_id: u64, handle: u32) = "vein_drm_syncobj_destroy"
+    fn drm_syncobj_wait(drm_id: u64, handle: u32, point: u64, timeout_ms: i64) -> i32 = "vein_drm_syncobj_wait"
+    fn drm_syncobj_signal(drm_id: u64, handle: u32, point: u64) -> i32 = "vein_drm_syncobj_signal"
     fn drm_parse_edid(@ptr edid: [u8], len: std.ffi.CSize, mut out_info: RawDrmConnectorInfo) -> i32 = "vein_drm_parse_edid"
 
     // libgbm

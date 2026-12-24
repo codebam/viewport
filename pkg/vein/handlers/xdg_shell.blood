@@ -229,6 +229,97 @@ priv fn XdgShellState.reply_configure_if_sent(
     let _ = s.configure_toplevel(tl_obj, xdg_surf_obj, w_out, h_out, states.view_of())
 }
 
+priv fn XdgShellState.popup_work_area(
+    s: XdgShellState,
+    space: vein.desktop.Space,
+    parent_xdg_id: u64,
+) -> vein.desktop.Rect {
+    let cur_xdg = parent_xdg_id
+    let acc_x: i32 = 0i32
+    let acc_y: i32 = 0i32
+    let depth: i32 = 0i32
+    while cur_xdg != 0u64 && depth < 16i32 {
+        let found_parent = false
+        for pi in 0..s.popups.len() {
+            if s.popups[pi].xdg_surface_id == cur_xdg {
+                let pop_id = s.popups[pi].popup_id
+                for sp in 0..space.popups.popups.len() {
+                    if space.popups.popups[sp].id == pop_id {
+                        acc_x += space.popups.popups[sp].geometry.x
+                        acc_y += space.popups.popups[sp].geometry.y
+                        break
+                    }
+                }
+                cur_xdg = s.popups[pi].parent_xdg_surface_id
+                found_parent = true
+                break
+            }
+        }
+        if !found_parent {
+            break
+        }
+        depth += 1i32
+    }
+    let root_rect = vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32)
+    let has_root = false
+    if cur_xdg != 0u64 {
+        for si in 0..s.surfaces.len() {
+            if s.surfaces[si].obj_id == cur_xdg {
+                let wid = s.surfaces[si].window_id
+                let root_surf = s.surfaces[si].surface_id
+                for wi in 0..space.windows.len() {
+                    if space.windows[wi].id == wid && space.windows[wi].bbox.width > 0i32 && space.windows[wi].bbox.height > 0i32 {
+                        root_rect = space.windows[wi].bbox
+                        has_root = true
+                        break
+                    }
+                }
+                if !has_root {
+                    for lmi in 0..space.layer_maps.len() {
+                        for li in 0..space.layer_maps[lmi].layers.len() {
+                            let ls = space.layer_maps[lmi].layers[li]
+                            if ls.surface_id == root_surf && ls.configured_rect.width > 0i32 && ls.configured_rect.height > 0i32 {
+                                root_rect = ls.configured_rect
+                                has_root = true
+                                break
+                            }
+                        }
+                        if has_root { break }
+                    }
+                }
+                break
+            }
+        }
+    }
+    let out_rect = if space.outputs.len() > 0u64 {
+        space.outputs[0].usable_rect
+    } else {
+        vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
+    }
+    if has_root && space.outputs.len() > 0u64 {
+        let best_area: i64 = -1i64
+        for oi in 0..space.outputs.len() {
+            let ur = space.outputs[oi].usable_rect
+            let ix0 = std.num.max(root_rect.x, ur.x)
+            let iy0 = std.num.max(root_rect.y, ur.y)
+            let ix1 = std.num.min(root_rect.x + root_rect.width, ur.x + ur.width)
+            let iy1 = std.num.min(root_rect.y + root_rect.height, ur.y + ur.height)
+            let area: i64 = if ix1 > ix0 && iy1 > iy0 {
+                (ix1 - ix0).to_i64() * (iy1 - iy0).to_i64()
+            } else {
+                0i64
+            }
+            if area > best_area {
+                best_area = area
+                out_rect = ur
+            }
+        }
+    }
+    let parent_gx = root_rect.x + acc_x
+    let parent_gy = root_rect.y + acc_y
+    vein.desktop.Rect.new(out_rect.x - parent_gx, out_rect.y - parent_gy, out_rect.width, out_rect.height)
+}
+
 pub fn XdgShellState.handle_event(
     mut s: XdgShellState,
     ev: vein.wl.WlEvent,
@@ -367,11 +458,7 @@ pub fn XdgShellState.handle_event(
                             pos_state = p.state
                         }
                     }
-                    let work = if space.outputs.len() > 0u64 {
-                        space.outputs[0].usable_rect
-                    } else {
-                        vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
-                    }
+                    let work = s.popup_work_area(space, parent_xdg)
                     let geom = pos_state.unconstrain(work)
                     let pid = r.new_obj_id
                     s.surfaces[i].has_role = true
@@ -522,12 +609,15 @@ pub fn XdgShellState.handle_event(
                     for p in s.positioners {
                         if p.obj_id == pos_id { pos_state = p.state }
                     }
-                    let work = if space.outputs.len() > 0u64 {
-                        space.outputs[0].usable_rect
-                    } else {
-                        vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
-                    }
+                    let work = s.popup_work_area(space, s.popups[i].parent_xdg_surface_id)
                     let geom = pos_state.unconstrain(work)
+                    for p in 0..space.popups.popups.len() {
+                        if space.popups.popups[p].id == r.obj_id {
+                            space.popups.popups[p].positioner = pos_state
+                            space.popups.popups[p].geometry = geom
+                            break
+                        }
+                    }
                     vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_POPUP_REPOSITIONED, [vein.wl.RawArg.uint(token)], [])
                     vein.wl.post_event(
                         r.obj_id,
@@ -540,6 +630,16 @@ pub fn XdgShellState.handle_event(
                         ],
                         [],
                     )
+                    let xdg_sid = s.popups[i].xdg_surface_id
+                    let serial = s.next_serial
+                    s.next_serial += 1u32
+                    for si in 0..s.surfaces.len() {
+                        if s.surfaces[si].obj_id == xdg_sid {
+                            s.surfaces[si].pending_serial = serial
+                            break
+                        }
+                    }
+                    vein.wl.post_event(xdg_sid, vein.proto.EV_XDG_SURFACE_CONFIGURE, [vein.wl.RawArg.uint(serial)], [])
                 } else if r.opcode == vein.proto.REQ_XDG_POPUP_DESTROY {
                     space.popups.remove(r.obj_id)
                     s.popups.retain { p => p.obj_id != r.obj_id }

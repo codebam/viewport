@@ -382,3 +382,19 @@ pub fn DrmDevice.present_fb(
 ) -> i32 needs { VeinBackendSys } {
     VeinBackendSys.drm_present_fb(d.handle, connector_id, crtc_id, mode_index, fb_id)
 }
+
+pub fn DrmDevice.syncobj_import(d: DrmDevice, syncobj_fd: i32) -> u32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_syncobj_import(d.handle, syncobj_fd)
+}
+
+pub fn DrmDevice.syncobj_destroy(d: DrmDevice, handle: u32) needs { VeinBackendSys } {
+    VeinBackendSys.drm_syncobj_destroy(d.handle, handle)
+}
+
+pub fn DrmDevice.syncobj_wait(d: DrmDevice, handle: u32, point: u64, timeout_ms: i64) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_syncobj_wait(d.handle, handle, point, timeout_ms)
+}
+
+pub fn DrmDevice.syncobj_signal(d: DrmDevice, handle: u32, point: u64) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_syncobj_signal(d.handle, handle, point)
+}

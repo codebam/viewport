@@ -1886,6 +1886,31 @@ uint64_t vein_vk_import_dmabuf(uint64_t ctx_id, const VeinVkDmabuf *desc) {
         return 0u;
     }
 
+    // Acquire external DMA-BUF image ownership and transition GENERAL -> SHADER_READ_ONLY_OPTIMAL
+    // so GPU L2/DCC caches see the client's rendered contents cleanly before sampling.
+    if (run_oneshot_begin(c) == 0) {
+        VkImageMemoryBarrier bar;
+        memset(&bar, 0, sizeof(bar));
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        bar.dstQueueFamilyIndex = c->queue_family;
+        bar.image = img;
+        bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bar.subresourceRange.levelCount = 1;
+        bar.subresourceRange.layerCount = 1;
+        bar.srcAccessMask = 0;
+        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(
+            c->cmd_buf,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0, 0, NULL, 0, NULL, 1, &bar
+        );
+        run_oneshot_end(c);
+    }
+
     VkTexSlot *t = &c->texs[idx];
     uint32_t old_gen = t->gen;
     memset(t, 0, sizeof(*t));

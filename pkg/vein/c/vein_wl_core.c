@@ -68,6 +68,12 @@ typedef struct {
     int32_t  out_w;
     int32_t  out_h;
     int32_t  out_refresh_mhz;
+    int32_t  dmabuf_table_fd;
+    uint32_t dmabuf_table_size;
+    uint64_t dmabuf_main_dev;
+    uint32_t dmabuf_num_formats;
+    uint16_t dmabuf_linear_indices[128];
+    uint32_t dmabuf_linear_count;
     VeinOutputDesc outputs[MAX_OUTPUT_DESCS];
     ToplevelSnap snaps[MAX_DISPATCH_TL_SNAPS];
 } DispSlot;
@@ -503,6 +509,54 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
         }
     }
 
+    // Emit synchronous zwp_linux_dmabuf_feedback_v1 events on get_default_feedback /
+    // get_surface_feedback so clients pipelining with wl_display.sync (Mesa Vulkan WSI,
+    // Chromium/Electron) always receive format_table + tranches + done before roundtrip returns.
+    if (iface_idx == VEIN_IFACE_zwp_linux_dmabuf_v1 && (opcode == 2u || opcode == 3u) && ev.new_obj_id != 0u) {
+        if (d->dmabuf_table_fd >= 0 && d->dmabuf_main_dev != 0u && d->dmabuf_num_formats > 0u) {
+            ObjSlot *fos = get_obj(ev.new_obj_id);
+            if (fos && fos->wl) {
+                uint32_t nfmt = d->dmabuf_num_formats;
+                if (nfmt > 128u) nfmt = 128u;
+                uint16_t all_idx[128];
+                for (uint32_t k = 0; k < nfmt; k++) all_idx[k] = (uint16_t)k;
+                uint64_t dev = d->dmabuf_main_dev;
+                struct wl_array dev_arr;
+                dev_arr.data = &dev;
+                dev_arr.size = sizeof(dev);
+                dev_arr.alloc = sizeof(dev);
+                struct wl_array all_arr;
+                all_arr.data = all_idx;
+                all_arr.size = nfmt * sizeof(uint16_t);
+                all_arr.alloc = all_arr.size;
+                wl_resource_post_event(fos->wl, 1u, d->dmabuf_table_fd, d->dmabuf_table_size); // format_table
+                wl_resource_post_event(fos->wl, 2u, &dev_arr);                                  // main_device
+                // Tranche 1: Native scanout (flags = SCANOUT = 1)
+                wl_resource_post_event(fos->wl, 4u, &dev_arr);                                  // tranche_target_device
+                wl_resource_post_event(fos->wl, 6u, 1u);                                        // tranche_flags
+                wl_resource_post_event(fos->wl, 5u, &all_arr);                                  // tranche_formats
+                wl_resource_post_event(fos->wl, 3u);                                            // tranche_done
+                // Tranche 2: Native sampling (flags = 0)
+                wl_resource_post_event(fos->wl, 4u, &dev_arr);
+                wl_resource_post_event(fos->wl, 6u, 0u);
+                wl_resource_post_event(fos->wl, 5u, &all_arr);
+                wl_resource_post_event(fos->wl, 3u);
+                // Tranche 3: Linear portable fallback (flags = 0)
+                if (d->dmabuf_linear_count > 0u) {
+                    struct wl_array lin_arr;
+                    lin_arr.data = d->dmabuf_linear_indices;
+                    lin_arr.size = d->dmabuf_linear_count * sizeof(uint16_t);
+                    lin_arr.alloc = lin_arr.size;
+                    wl_resource_post_event(fos->wl, 4u, &dev_arr);
+                    wl_resource_post_event(fos->wl, 6u, 0u);
+                    wl_resource_post_event(fos->wl, 5u, &lin_arr);
+                    wl_resource_post_event(fos->wl, 3u);
+                }
+                wl_resource_post_event(fos->wl, 0u);                                            // done
+            }
+        }
+    }
+
     if (iface_idx == VEIN_IFACE_zwlr_foreign_toplevel_handle_v1) {
         int state_changed = 0;
         if (opcode == 0u) { os->tl_state_mask |= (1u << 0); state_changed = 1; }      // set_maximized
@@ -703,6 +757,11 @@ uint64_t vein_wl_display_create(void) {
             g_disps[i].q_head = 0;
             g_disps[i].q_tail = 0;
             g_disps[i].q_count = 0;
+            g_disps[i].dmabuf_table_fd = -1;
+            g_disps[i].dmabuf_table_size = 0;
+            g_disps[i].dmabuf_main_dev = 0;
+            g_disps[i].dmabuf_num_formats = 0;
+            g_disps[i].dmabuf_linear_count = 0;
             g_disps[i].client_created_listener.notify = on_client_created;
             wl_display_add_client_created_listener(wl, &g_disps[i].client_created_listener);
             wl_display_set_global_filter(wl, vein_global_filter, &g_disps[i]);
@@ -738,6 +797,14 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     d->queue = NULL;
     d->q_cap = 0;
     d->q_count = 0;
+    if (d->dmabuf_table_fd >= 0) {
+        close(d->dmabuf_table_fd);
+        d->dmabuf_table_fd = -1;
+    }
+    d->dmabuf_table_size = 0;
+    d->dmabuf_main_dev = 0;
+    d->dmabuf_num_formats = 0;
+    d->dmabuf_linear_count = 0;
     memset(d->outputs, 0, sizeof(d->outputs));
     d->wl = NULL;
     d->loop = NULL;
@@ -845,6 +912,35 @@ void vein_wl_set_default_output(uint64_t disp_id, int32_t width, int32_t height,
     d->out_w = width;
     d->out_h = height;
     d->out_refresh_mhz = refresh_mhz;
+}
+
+void vein_wl_set_dmabuf_feedback(uint64_t disp_id, int32_t table_fd, uint32_t table_size,
+                                 uint64_t main_dev, uint32_t num_formats,
+                                 const uint16_t *linear_indices, uint32_t linear_count) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return;
+    if (d->dmabuf_table_fd >= 0) {
+        close(d->dmabuf_table_fd);
+        d->dmabuf_table_fd = -1;
+    }
+    if (table_fd >= 0 && table_size > 0u && main_dev != 0u && num_formats > 0u) {
+        d->dmabuf_table_fd = dup(table_fd);
+        d->dmabuf_table_size = table_size;
+        d->dmabuf_main_dev = main_dev;
+        d->dmabuf_num_formats = num_formats > 128u ? 128u : num_formats;
+        uint32_t lc = linear_count > 128u ? 128u : linear_count;
+        if (linear_indices && lc > 0u) {
+            memcpy(d->dmabuf_linear_indices, linear_indices, lc * sizeof(uint16_t));
+            d->dmabuf_linear_count = lc;
+        } else {
+            d->dmabuf_linear_count = 0u;
+        }
+    } else {
+        d->dmabuf_table_size = 0u;
+        d->dmabuf_main_dev = 0u;
+        d->dmabuf_num_formats = 0u;
+        d->dmabuf_linear_count = 0u;
+    }
 }
 
 uint64_t vein_wl_add_output_global(uint64_t disp_id, uint64_t output_id,

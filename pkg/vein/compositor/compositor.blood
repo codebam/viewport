@@ -38,6 +38,7 @@ pub struct CompositorState {
     pub dmabuf_formats: Vec<(u32, u64)>
     pub dmabuf_buffers: Map<u64, DmabufBuffer>
     pub pending_dmabuf_feedbacks: Vec<u64>
+    pub dmabuf_feedback_in_c: bool
     dmabuf_pending_params: Map<u64, Vec<DmabufPlane>>
 
     // Auxiliary protocol object -> surface_id mappings
@@ -72,6 +73,7 @@ pub fn CompositorState.new(main_device: u64) -> CompositorState {
         dmabuf_formats: move dmabuf_fmts,
         dmabuf_buffers: Map.new(),
         pending_dmabuf_feedbacks: [],
+        dmabuf_feedback_in_c: false,
         dmabuf_pending_params: Map.new(),
         viewport_to_surface: Map.new(),
         surface_has_viewport: Map.new(),
@@ -194,6 +196,33 @@ pub fn CompositorState.handle_request(
 ) -> bool needs { vein.VeinSys } {
     let r = ev.raw
 
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        if r.iface_idx == vein.proto.IFACE_WL_BUFFER {
+            if c.dmabuf_buffers.remove(r.obj_id) is .Some(db) {
+                for p in db.planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
+            }
+            c.dmabuf.remove_object(r.obj_id)
+            c.single_pixel.remove_buffer(r.obj_id)
+            return true
+        }
+        if r.iface_idx == vein.proto.IFACE_ZWP_LINUX_BUFFER_PARAMS_V1 {
+            if c.dmabuf_pending_params.remove(r.obj_id) is .Some(planes) {
+                for p in planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
+            }
+            return true
+        }
+        if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1
+        || r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1 {
+            c.syncobj.remove_object(r.obj_id)
+            return true
+        }
+        return false
+    }
+
     // Delegate buffer manager / presentation / dmabuf / syncobj
     if c.single_pixel.handle_request(ev) { return true }
     if handle_dmabuf_request(mut c, ev, dmabuf_table_fd) { return true }
@@ -201,7 +230,11 @@ pub fn CompositorState.handle_request(
 
     if r.iface_idx == vein.proto.IFACE_WL_BUFFER {
         if r.opcode == vein.proto.REQ_WL_BUFFER_DESTROY {
-            let _ = c.dmabuf_buffers.remove(r.obj_id)
+            if c.dmabuf_buffers.remove(r.obj_id) is .Some(db) {
+                for p in db.planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
+            }
             c.dmabuf.remove_object(r.obj_id)
             c.single_pixel.remove_buffer(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
@@ -622,7 +655,7 @@ priv fn handle_dmabuf_request(
         } else if r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_GET_DEFAULT_FEEDBACK
                || r.opcode == vein.proto.REQ_ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK {
             let fb_obj_id = r.new_obj_id
-            if fb_obj_id != 0u64 {
+            if fb_obj_id != 0u64 && !c.dmabuf_feedback_in_c {
                 if dmabuf_table_fd >= 0i32 && c.dmabuf_main_device != 0u64 {
                     c.dmabuf.feedback.send_to(fb_obj_id, dmabuf_table_fd)
                 } else {
@@ -639,7 +672,11 @@ priv fn handle_dmabuf_request(
 
     if r.iface_idx == vein.proto.IFACE_ZWP_LINUX_BUFFER_PARAMS_V1 {
         if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_DESTROY {
-            let _ = c.dmabuf_pending_params.remove(r.obj_id)
+            if c.dmabuf_pending_params.remove(r.obj_id) is .Some(planes) {
+                for p in planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
+            }
             return true
         } else if r.opcode == vein.proto.REQ_ZWP_LINUX_BUFFER_PARAMS_V1_ADD {
             if r.arg_count < 6u32 {
@@ -653,6 +690,7 @@ priv fn handle_dmabuf_request(
             let mod_lo = r.args[5].u
             let modifier = (mod_hi.to_u64() << 32u64) | mod_lo.to_u64()
             if plane_idx.to_u64() >= vein.dmabuf.MAX_PLANES {
+                if fd >= 0i32 { vein.VeinSys.wl_close_fd(fd) }
                 vein.wl.post_error(
                     r.obj_id,
                     vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX,
@@ -668,6 +706,7 @@ priv fn handle_dmabuf_request(
                     }
                 }
                 if duplicate {
+                    if fd >= 0i32 { vein.VeinSys.wl_close_fd(fd) }
                     c.dmabuf_pending_params.insert(r.obj_id, move planes)
                     vein.wl.post_error(
                         r.obj_id,
@@ -679,6 +718,7 @@ priv fn handle_dmabuf_request(
                 planes.push(DmabufPlane { plane_idx, fd, offset, stride, modifier })
                 c.dmabuf_pending_params.insert(r.obj_id, move planes)
             } else {
+                if fd >= 0i32 { vein.VeinSys.wl_close_fd(fd) }
                 vein.wl.post_error(
                     r.obj_id,
                     vein.proto.ENUM_ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
@@ -707,6 +747,9 @@ priv fn handle_dmabuf_request(
             }
 
             if width_i <= 0i32 || height_i <= 0i32 {
+                for p in planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
                 if is_immed {
                     vein.wl.post_error(
                         r.obj_id,
@@ -719,6 +762,9 @@ priv fn handle_dmabuf_request(
                 return true
             }
             if format == 0u32 {
+                for p in planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
                 if is_immed {
                     vein.wl.post_error(
                         r.obj_id,
@@ -749,6 +795,9 @@ priv fn handle_dmabuf_request(
                 vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_WL_BUFFER, 1u32)
             }
             if buf_obj_id == 0u64 {
+                for p in planes {
+                    if p.fd >= 0i32 { vein.VeinSys.wl_close_fd(p.fd) }
+                }
                 if !is_immed {
                     vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_BUFFER_PARAMS_V1_FAILED, [], [])
                 }
