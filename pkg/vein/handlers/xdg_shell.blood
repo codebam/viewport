@@ -714,10 +714,17 @@ pub fn XdgShellState.handle_event(
 
     if r.iface_idx == vein.proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION {
         if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_REQUEST_MODE {
+            let req_mode = r.args[0].u
+            let reply_mode = if req_mode == vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT
+                             || req_mode == vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER {
+                req_mode
+            } else {
+                vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER
+            }
             vein.wl.post_event(
                 r.obj_id,
                 vein.proto.EV_ORG_KDE_KWIN_SERVER_DECORATION_MODE,
-                [vein.wl.RawArg.uint(vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)],
+                [vein.wl.RawArg.uint(reply_mode)],
                 [],
             )
         } else if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_RELEASE {
