@@ -177,6 +177,34 @@ priv fn ie_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
     a
 }
 
+pub fn InputExtState.on_obj_destroy(mut s: InputExtState, obj_id: u64, iface_idx: u32) {
+    if iface_idx == vein.proto.IFACE_WL_SURFACE {
+        s.pointer_constraints.retain { pc => pc.surface_id != obj_id }
+    } else if iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1
+           || iface_idx == vein.proto.IFACE_ZWP_CONFINED_POINTER_V1 {
+        s.pointer_constraints.retain { pc => pc.obj_id != obj_id }
+    } else if iface_idx == vein.proto.IFACE_ZWP_RELATIVE_POINTER_V1 {
+        s.relative_pointers.retain { id => id != obj_id }
+        let _ = s.relative_pointer_clients.remove(obj_id)
+    }
+}
+
+pub fn InputExtState.on_client_disconnect(mut s: InputExtState, client_id: u64) needs { vein.VeinSys } {
+    s.pointer_constraints.retain { pc =>
+        let c = vein.VeinSys.wl_obj_client(pc.obj_id)
+        c != 0u64 && c != client_id
+    }
+    let keep_rp: Vec<u64> = []
+    for rp in s.relative_pointers {
+        if s.relative_pointer_clients.get_cloned(rp) == .Some(client_id) {
+            let _ = s.relative_pointer_clients.remove(rp)
+        } else {
+            keep_rp.push(rp)
+        }
+    }
+    s.relative_pointers = move keep_rp
+}
+
 pub fn InputExtState.send_tablet_motion(
     s: InputExtState,
     client_id: u64,

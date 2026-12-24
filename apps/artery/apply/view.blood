@@ -144,13 +144,13 @@ pub fn dispatch(
                     "{\"type\":\"view.added\",\"id\":${v.id},\"app_id\":\"${v.app_id}\",\"title\":\"${v.title}\",\"output\":\"$out_name\",\"visible\":$vis,\"minimized\":$min,\"focused\":$foc,\"replay\":true,\"capture\":$cap,\"xwayland\":$xw,\"floating\":$fl,\"width\":${v.box_rect.width},\"height\":${v.box_rect.height},\"min_width\":${v.min_width},\"min_height\":${v.min_height}$extra}"
                 )
                 if v.fullscreen {
-                    state.ipc.send_to(client_id, "{\"type\":\"window.fullscreen.set\",\"id\":${v.id},\"fullscreen\":true}")
+                    state.ipc.send_to(client_id, "{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"${v.id}\",\"1\"]}")
                 }
                 if v.maximized {
-                    state.ipc.send_to(client_id, "{\"type\":\"window.maximized.set\",\"id\":${v.id},\"maximized\":true}")
+                    state.ipc.send_to(client_id, "{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"${v.id}\",\"1\"]}")
                 }
                 if v.minimized {
-                    state.ipc.send_to(client_id, "{\"type\":\"window.minimized.set\",\"id\":${v.id},\"minimized\":true}")
+                    state.ipc.send_to(client_id, "{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"${v.id}\",\"1\"]}")
                 }
             }
             state.ipc.send_to(client_id, "{\"type\":\"artery.snapshot.complete\"}")

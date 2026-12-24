@@ -505,6 +505,28 @@ pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs
     if rt.focused_wl_surface == surf_id {
         return
     }
+    if rt.xw.locked_pointer_active && rt.xw.locked_pointer_obj != 0u64 && surf_id != rt.xw.locked_pointer_surface {
+        vein.wl.post_event(rt.xw.locked_pointer_obj, vein.proto.EV_ZWP_LOCKED_POINTER_V1_UNLOCKED, [], [])
+        rt.xw.locked_pointer_active = false
+        if rt.xw.locked_pointer_lifetime != 2u32 {
+            rt.xw.locked_pointer_obj = 0u64
+            rt.xw.locked_pointer_surface = 0u64
+        }
+    } else if !rt.xw.locked_pointer_active && rt.xw.locked_pointer_obj != 0u64 && rt.xw.locked_pointer_lifetime == 2u32 && surf_id == rt.xw.locked_pointer_surface {
+        rt.xw.locked_pointer_active = true
+        vein.wl.post_event(rt.xw.locked_pointer_obj, vein.proto.EV_ZWP_LOCKED_POINTER_V1_LOCKED, [], [])
+    }
+    if rt.xw.confined_pointer_active && rt.xw.confined_pointer_obj != 0u64 && surf_id != rt.xw.confined_pointer_surface {
+        vein.wl.post_event(rt.xw.confined_pointer_obj, vein.proto.EV_ZWP_CONFINED_POINTER_V1_UNCONFINED, [], [])
+        rt.xw.confined_pointer_active = false
+        if rt.xw.confined_pointer_lifetime != 2u32 {
+            rt.xw.confined_pointer_obj = 0u64
+            rt.xw.confined_pointer_surface = 0u64
+        }
+    } else if !rt.xw.confined_pointer_active && rt.xw.confined_pointer_obj != 0u64 && rt.xw.confined_pointer_lifetime == 2u32 && surf_id == rt.xw.confined_pointer_surface {
+        rt.xw.confined_pointer_active = true
+        vein.wl.post_event(rt.xw.confined_pointer_obj, vein.proto.EV_ZWP_CONFINED_POINTER_V1_CONFINED, [], [])
+    }
     if rt.focused_wl_surface != 0u64 {
         let old_cid = rt.surface_client_id(rt.focused_wl_surface)
         let ser_l = rt.next_wl_serial
@@ -560,17 +582,27 @@ pub fn ArteryRuntime.configure_toplevel(mut rt: ArteryRuntime, toplevel_obj: u64
             []
         )
     }
-    // State array: ACTIVATED (4), plus TILED_LEFT/RIGHT/TOP/BOTTOM (5..8) on v2+.
-    let states: Vec<u8> = if ver >= 2u32 {
-        [
-            4u8, 0u8, 0u8, 0u8,
-            5u8, 0u8, 0u8, 0u8,
-            6u8, 0u8, 0u8, 0u8,
-            7u8, 0u8, 0u8, 0u8,
-            8u8, 0u8, 0u8, 0u8,
-        ]
-    } else {
-        [4u8, 0u8, 0u8, 0u8]
+    // State array: ACTIVATED (4), plus FULLSCREEN (2) / MAXIMIZED (1) / TILED (5..8 on v2+).
+    let is_fs = false
+    let is_max = false
+    for ti in 0..rt.handlers.xdg.toplevels.len() {
+        if rt.handlers.xdg.toplevels[ti].obj_id == toplevel_obj {
+            is_fs = rt.handlers.xdg.toplevels[ti].fullscreen
+            is_max = rt.handlers.xdg.toplevels[ti].maximized
+            break
+        }
+    }
+    let states: Vec<u8> = [4u8, 0u8, 0u8, 0u8]
+    if is_max {
+        states.push(1u8); states.push(0u8); states.push(0u8); states.push(0u8)
+    }
+    if is_fs {
+        states.push(2u8); states.push(0u8); states.push(0u8); states.push(0u8)
+    } else if ver >= 2u32 {
+        states.push(5u8); states.push(0u8); states.push(0u8); states.push(0u8)
+        states.push(6u8); states.push(0u8); states.push(0u8); states.push(0u8)
+        states.push(7u8); states.push(0u8); states.push(0u8); states.push(0u8)
+        states.push(8u8); states.push(0u8); states.push(0u8); states.push(0u8)
     }
     let arr_arg = vein.wl.RawArg.empty()
     arr_arg.kind = vein.wl.ARG_ARRAY
@@ -1443,6 +1475,53 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         let clicked_ly: f64 = py
         let hit_layer = false
         let builtin_locked = state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked
+        let has_interactive_overlay = false
+        for oi in 0..state.overlays.len() {
+            if !state.overlays[oi].passthrough {
+                has_interactive_overlay = true
+                break
+            }
+        }
+        // When pointer lock is active on a game window, keep clicks routed directly to
+        // the locked surface without re-hit-testing another monitor or desktop window.
+        if !builtin_locked && !has_interactive_overlay && rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 {
+            let lsurf = rt.xw.locked_pointer_surface
+            rt.pointer_wl_surface = lsurf
+            let lcid = rt.surface_client_id(lsurf)
+            if lcid != 0u64 {
+                for pi in 0..rt.wl_pointers.len() {
+                    let p = rt.wl_pointers[pi]
+                    if rt.ptr_clients.get_cloned(p) == .Some(lcid) && rt.entered_pointers.get_cloned(p) != .Some(lsurf) {
+                        let ser_e = rt.next_wl_serial
+                        rt.next_wl_serial += 1u32
+                        vein.wl.post_event(
+                            p,
+                            vein.proto.EV_WL_POINTER_ENTER,
+                            [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(lsurf), vein.wl.RawArg.fixed_raw(0i32), vein.wl.RawArg.fixed_raw(0i32)],
+                            []
+                        )
+                        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                        rt.entered_pointers.insert(p, lsurf)
+                    }
+                }
+            }
+            let ser_l = rt.next_wl_serial
+            rt.next_wl_serial += 1u32
+            for pi in 0..rt.wl_pointers.len() {
+                let p = rt.wl_pointers[pi]
+                if lcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(lcid) && rt.entered_pointers.get_cloned(p) == .Some(lsurf) {
+                    vein.wl.post_event(
+                        p,
+                        vein.proto.EV_WL_POINTER_BUTTON,
+                        [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.uint(button), vein.wl.RawArg.uint(btn_state)],
+                        []
+                    )
+                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                }
+            }
+            rt.display.flush()
+            return
+        }
         if !builtin_locked {
             for lmi in 0..rt.space.layer_maps.len() {
                 for li in 0..rt.space.layer_maps[lmi].layers.len() {
@@ -2309,18 +2388,49 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 }
                 rt.dispatch_key_press(mut state, ev.code, pressed, tms, now_ms)
             } else if ev.kind == vein.backend.IN_POINTER_MOTION {
-                let fcid = rt.surface_client_id(rt.pointer_wl_surface)
-                if fcid != 0u64 {
-                    rt.handlers.input_ext.send_relative_motion(fcid, ev.time_usec, ev.dx, ev.dy, ev.unaccel_dx, ev.unaccel_dy)
+                let lock_screen = state.lock_power.locked || rt.handlers.session_lock.locked
+                let has_overlay = !state.overlays.is_empty()
+                if rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 && !lock_screen && !has_overlay && rt.interactive_grab_kind == 0u32 {
+                    let lsurf = rt.xw.locked_pointer_surface
+                    let lcid = rt.surface_client_id(lsurf)
+                    if lcid != 0u64 {
+                        rt.handlers.input_ext.send_relative_motion(lcid, ev.time_usec, ev.dx, ev.dy, ev.unaccel_dx, ev.unaccel_dy)
+                        for pi in 0..rt.wl_pointers.len() {
+                            let p = rt.wl_pointers[pi]
+                            if rt.ptr_clients.get_cloned(p) == .Some(lcid) {
+                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                            }
+                        }
+                        rt.display.flush()
+                    }
+                } else {
+                    let fcid = rt.surface_client_id(rt.pointer_wl_surface)
+                    if fcid != 0u64 {
+                        rt.handlers.input_ext.send_relative_motion(fcid, ev.time_usec, ev.dx, ev.dy, ev.unaccel_dx, ev.unaccel_dy)
+                    }
+                    let nx = state.input.pointer_x + ev.dx
+                    let ny = state.input.pointer_y + ev.dy
+                    let min_x: f64 = 0.0
+                    let min_y: f64 = 0.0
+                    let max_x: f64 = (rt.fb_width.to_f64() - 1.0)
+                    let max_y: f64 = (rt.fb_height.to_f64() - 1.0)
+                    if rt.xw.confined_pointer_active && rt.xw.confined_pointer_surface != 0u64 && !lock_screen && !has_overlay && rt.interactive_grab_kind == 0u32 {
+                        for vi in 0..state.views.items.len() {
+                            let cv = state.views.items[vi]
+                            if cv.surface_id == rt.xw.confined_pointer_surface && cv.mapped && cv.visible && !cv.minimized && cv.box_rect.width > 0i32 && cv.box_rect.height > 0i32 {
+                                min_x = cv.box_rect.x.to_f64()
+                                min_y = cv.box_rect.y.to_f64()
+                                max_x = (cv.box_rect.x + cv.box_rect.width - 1i32).to_f64()
+                                max_y = (cv.box_rect.y + cv.box_rect.height - 1i32).to_f64()
+                                break
+                            }
+                        }
+                    }
+                    state.input.pointer_x = if nx < min_x { min_x } else if nx > max_x { max_x } else { nx }
+                    state.input.pointer_y = if ny < min_y { min_y } else if ny > max_y { max_y } else { ny }
+                    moved_ptr = true
+                    last_ptr_tms = tms
                 }
-                let nx = state.input.pointer_x + ev.dx
-                let ny = state.input.pointer_y + ev.dy
-                let max_x = (rt.fb_width.to_f64() - 1.0)
-                let max_y = (rt.fb_height.to_f64() - 1.0)
-                state.input.pointer_x = if nx < 0.0 { 0.0 } else if nx > max_x { max_x } else { nx }
-                state.input.pointer_y = if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
-                moved_ptr = true
-                last_ptr_tms = tms
             } else if ev.kind == vein.backend.IN_POINTER_BUTTON {
                 rt.dispatch_pointer_button(mut state, ev.code, ev.state, tms, now_ms)
             } else if ev.kind == vein.backend.IN_POINTER_AXIS_WHEEL || ev.kind == vein.backend.IN_POINTER_AXIS_FINGER || ev.kind == vein.backend.IN_POINTER_AXIS_CONT {
@@ -2412,10 +2522,13 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 rt.handlers.input_ext.send_tablet_button(pcid, ser, ev.code, ev.state != 0u32, tms)
             }
         }
-        if moved_ptr {
+        if moved_ptr || rt.xw.cursor_pos_dirty {
             let cx = state.input.pointer_x
             let cy = state.input.pointer_y
-            rt.dispatch_pointer_motion(mut state, cx, cy, last_ptr_tms, now_ms)
+            rt.xw.cursor_pos_dirty = false
+            if moved_ptr {
+                rt.dispatch_pointer_motion(mut state, cx, cy, last_ptr_tms, now_ms)
+            }
             let hw_ok = false
             let last_err: i32 = 0i32
             if rt.drm is .Some(d) {
@@ -4072,8 +4185,8 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                     rt.links[li_s].last_wl_fullscreen = tl.fullscreen
                     state.views.items[vidx].fullscreen = tl.fullscreen
                     if rt.links[li_s].logged_map {
-                        let fs_s = if tl.fullscreen { "true" } else { "false" }
-                        state.ipc.broadcast("{\"type\":\"window.fullscreen.set\",\"id\":$vid,\"fullscreen\":$fs_s}", false)
+                        let fs_s = if tl.fullscreen { "1" } else { "0" }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$vid\",\"$fs_s\"]}", false)
                     }
                     state.needs_render = true
                 }
@@ -4081,8 +4194,8 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                     rt.links[li_s].last_wl_maximized = tl.maximized
                     state.views.items[vidx].maximized = tl.maximized
                     if rt.links[li_s].logged_map {
-                        let mx_s = if tl.maximized { "true" } else { "false" }
-                        state.ipc.broadcast("{\"type\":\"window.maximized.set\",\"id\":$vid,\"maximized\":$mx_s}", false)
+                        let mx_s = if tl.maximized { "1" } else { "0" }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"$mx_s\"]}", false)
                     }
                     state.needs_render = true
                 }
@@ -4090,8 +4203,8 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                     rt.links[li_s].last_wl_minimized = tl.minimized
                     state.views.items[vidx].minimized = tl.minimized
                     if rt.links[li_s].logged_map {
-                        let mn_s = if tl.minimized { "true" } else { "false" }
-                        state.ipc.broadcast("{\"type\":\"window.minimized.set\",\"id\":$vid,\"minimized\":$mn_s}", false)
+                        let mn_s = if tl.minimized { "1" } else { "0" }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"$mn_s\"]}", false)
                     }
                     state.needs_render = true
                 }
@@ -4170,13 +4283,13 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             false
                         )
                         if state.views.items[vidx].fullscreen {
-                            state.ipc.broadcast("{\"type\":\"window.fullscreen.set\",\"id\":$vid,\"fullscreen\":true}", false)
+                            state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$vid\",\"1\"]}", false)
                         }
                         if state.views.items[vidx].maximized {
-                            state.ipc.broadcast("{\"type\":\"window.maximized.set\",\"id\":$vid,\"maximized\":true}", false)
+                            state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"1\"]}", false)
                         }
                         if state.views.items[vidx].minimized {
-                            state.ipc.broadcast("{\"type\":\"window.minimized.set\",\"id\":$vid,\"minimized\":true}", false)
+                            state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"1\"]}", false)
                         }
                         state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
                         rt.focus_wl_surface(surf_id)
@@ -4236,24 +4349,34 @@ pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.s
     for li in 0..rt.links.len() {
         let vid = rt.links[li].view_id
         if state.views.find_index(vid) is .Some(vidx) {
-            if state.views.items[vidx].placed {
-                let r = state.views.items[vidx].box_rect
-                if r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height) {
-                    let wl_wid = rt.links[li].wl_win_id
-                    for ti in 0..rt.handlers.xdg.toplevels.len() {
-                        let tl = rt.handlers.xdg.toplevels[ti]
-                        if tl.window_id == wl_wid {
-                            rt.links[li].last_cfg_w = r.width
-                            rt.links[li].last_cfg_h = r.height
-                            rt.configure_toplevel(tl.obj_id, tl.xdg_surface_id, r.width, r.height)
-                            break
+            let v = state.views.items[vidx]
+            if v.placed {
+                let r = v.box_rect
+                let wl_wid = rt.links[li].wl_win_id
+                for ti in 0..rt.handlers.xdg.toplevels.len() {
+                    let tl = rt.handlers.xdg.toplevels[ti].clone()
+                    if tl.window_id == wl_wid {
+                        let fs_changed = tl.fullscreen != v.fullscreen
+                        let mx_changed = tl.maximized != v.maximized
+                        let size_changed = r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height)
+                        if fs_changed || mx_changed || size_changed {
+                            rt.handlers.xdg.toplevels[ti].fullscreen = v.fullscreen
+                            rt.handlers.xdg.toplevels[ti].maximized = v.maximized
+                            rt.links[li].last_wl_fullscreen = v.fullscreen
+                            rt.links[li].last_wl_maximized = v.maximized
+                            let cw = if r.width > 0 { r.width } else { rt.links[li].last_cfg_w }
+                            let ch = if r.height > 0 { r.height } else { rt.links[li].last_cfg_h }
+                            rt.links[li].last_cfg_w = cw
+                            rt.links[li].last_cfg_h = ch
+                            rt.configure_toplevel(tl.obj_id, tl.xdg_surface_id, cw, ch)
                         }
+                        break
                     }
                 }
             }
         }
     }
-    // Configure XWayland X11 windows when layout places/resizes them (fixes X11 Chromium/Electron resize).
+    // Configure XWayland X11 windows when layout places/resizes them or shell toggles fullscreen/maximized.
     if rt.x11wm.is_some() && !rt.x11_links.is_empty() {
         let taken = rt.x11wm.clone()
         rt.x11wm = .None
@@ -4262,8 +4385,33 @@ pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.s
             for li in 0..rt.x11_links.len() {
                 let vid = rt.x11_links[li].view_id
                 if state.views.find_index(vid) is .Some(vidx) {
-                    if state.views.items[vidx].placed {
-                        let r = state.views.items[vidx].box_rect
+                    let v = state.views.items[vidx]
+                    let xwin = rt.x11_links[li].x11_win
+                    let cur_flags = rt.x11_links[li].last_state_flags
+                    let want_flags = cur_flags
+                    if v.fullscreen {
+                        want_flags |= vein.xwayland.X11_STATE_FULLSCREEN
+                    } else {
+                        want_flags &= (~vein.xwayland.X11_STATE_FULLSCREEN)
+                    }
+                    let max_mask = vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ
+                    if v.maximized {
+                        want_flags |= max_mask
+                    } else {
+                        want_flags &= (~max_mask)
+                    }
+                    if want_flags != cur_flags {
+                        rt.x11_links[li].last_state_flags = want_flags
+                        for wi in 0..wm.windows.len() {
+                            if wm.windows[wi].x11_win == xwin {
+                                wm.windows[wi].state_flags = want_flags
+                                break
+                            }
+                        }
+                        let _ = vein.xwayland.VeinXwaylandSys.wm_set_net_wm_state(wm.handle, xwin, want_flags)
+                    }
+                    if v.placed {
+                        let r = v.box_rect
                         if r.width > 0 && r.height > 0 && (
                             rt.x11_links[li].last_cfg_x != r.x
                             || rt.x11_links[li].last_cfg_y != r.y
@@ -4274,7 +4422,7 @@ pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.s
                             rt.x11_links[li].last_cfg_y = r.y
                             rt.x11_links[li].last_cfg_w = r.width
                             rt.x11_links[li].last_cfg_h = r.height
-                            wm.configure_window(rt.x11_links[li].x11_win, r.x, r.y, r.width, r.height)
+                            wm.configure_window(xwin, r.x, r.y, r.width, r.height)
                         }
                     }
                 }
@@ -4816,6 +4964,17 @@ pub fn ArteryRuntime.dispatch_wayland_events(
 
         if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
             rt.syncobj_on_client_disconnect(r.client_id)
+            rt.handlers.input_ext.on_client_disconnect(r.client_id)
+            if rt.xw.locked_pointer_active && rt.surface_client_id(rt.xw.locked_pointer_surface) == r.client_id {
+                rt.xw.locked_pointer_active = false
+                rt.xw.locked_pointer_obj = 0u64
+                rt.xw.locked_pointer_surface = 0u64
+            }
+            if rt.xw.confined_pointer_active && rt.surface_client_id(rt.xw.confined_pointer_surface) == r.client_id {
+                rt.xw.confined_pointer_active = false
+                rt.xw.confined_pointer_obj = 0u64
+                rt.xw.confined_pointer_surface = 0u64
+            }
             if rt.handlers.session_lock.on_client_disconnect(r.client_id) {
                 artery.sys.log_err("session lock client exited without unlocking; session stays locked")
             }
@@ -4848,6 +5007,17 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         }
 
         if r.kind == vein.wl.EV_OBJ_DESTROY {
+            rt.handlers.input_ext.on_obj_destroy(r.obj_id, r.iface_idx)
+            if rt.xw.locked_pointer_obj == r.obj_id || (r.iface_idx == vein.proto.IFACE_WL_SURFACE && rt.xw.locked_pointer_surface == r.obj_id) {
+                rt.xw.locked_pointer_active = false
+                rt.xw.locked_pointer_obj = 0u64
+                rt.xw.locked_pointer_surface = 0u64
+            }
+            if rt.xw.confined_pointer_obj == r.obj_id || (r.iface_idx == vein.proto.IFACE_WL_SURFACE && rt.xw.confined_pointer_surface == r.obj_id) {
+                rt.xw.confined_pointer_active = false
+                rt.xw.confined_pointer_obj = 0u64
+                rt.xw.confined_pointer_surface = 0u64
+            }
             if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
                 if rt.pointer_wl_surface == r.obj_id {
                     rt.pointer_wl_surface = 0u64
@@ -5504,9 +5674,11 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
                 }
                 state.views.items[vidx].min_width = xw.min_width
                 state.views.items[vidx].min_height = xw.min_height
-                state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
-                state.views.items[vidx].maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
-                state.views.items[vidx].minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                if rt.x11_links[li].last_state_flags != xw.state_flags {
+                    state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                    state.views.items[vidx].maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
+                    state.views.items[vidx].minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                }
             }
         } else {
             let allow_focus = x11_rule_allows_focus(state.config.rules.view_of(), xw.app_id, xw.wm_class, xw.title)
@@ -5556,6 +5728,15 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
                 "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(xw.app_id)}\",\"title\":\"${escape_json(xw.title)}\",\"visible\":true,\"minimized\":false,\"capture\":true,\"xwayland\":true,\"floating\":$fl_str,\"width\":${xw.width},\"height\":${xw.height},\"min_width\":${xw.min_width},\"min_height\":${xw.min_height}}",
                 false
             )
+            if (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32 {
+                state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$vid\",\"1\"]}", false)
+            }
+            if (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32 {
+                state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"1\"]}", false)
+            }
+            if (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32 {
+                state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"1\"]}", false)
+            }
             if allow_focus {
                 state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
             }
@@ -5591,6 +5772,29 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
                 state.input.keyboard_focus = .X11 { window_id: xw.x11_win, view_id: vid }
             }
             if props_changed || state_changed || was_restored {
+                if state_changed {
+                    let prev_flags = rt.x11_links[li].last_state_flags
+                    let prev_fs = (prev_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                    let cur_fs = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                    if prev_fs != cur_fs {
+                        let fs_s = if cur_fs { "1" } else { "0" }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.fullscreen.set\",\"args\":[\"$vid\",\"$fs_s\"]}", false)
+                    }
+                    let max_mask = vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ
+                    let prev_mx = (prev_flags & max_mask) != 0u32
+                    let cur_mx = (xw.state_flags & max_mask) != 0u32
+                    if prev_mx != cur_mx {
+                        let mx_s = if cur_mx { "1" } else { "0" }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.maximized.set\",\"args\":[\"$vid\",\"$mx_s\"]}", false)
+                    }
+                    let prev_mn = (prev_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                    let cur_mn = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                    if prev_mn != cur_mn {
+                        let mn_s = if cur_mn { "1" } else { "0" }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"window.minimized.set\",\"args\":[\"$vid\",\"$mn_s\"]}", false)
+                    }
+                    state.needs_render = true
+                }
                 rt.x11_links[li].last_state_flags = xw.state_flags
                 let xw_sync = xw.clone()
                 xw_sync.wl_surface_id = resolved_surf

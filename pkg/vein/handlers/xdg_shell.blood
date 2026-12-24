@@ -226,6 +226,38 @@ priv fn XdgShellState.reply_configure_if_sent(
     }
     let w_out = if gw > 0i32 { gw } else { 0i32 }
     let h_out = if gh > 0i32 { gh } else { 0i32 }
+    if s.toplevels[tl_idx].fullscreen && space.outputs.len() > 0u64 {
+        let best_oi: u64 = 0u64
+        for w in space.windows {
+            if w.id == wid && w.bbox.width > 0i32 && w.bbox.height > 0i32 {
+                let best_area: i64 = -1i64
+                for oi in 0..space.outputs.len() {
+                    let (lw, lh) = space.outputs[oi].logical_size()
+                    let ox = space.outputs[oi].x
+                    let oy = space.outputs[oi].y
+                    let ix0 = std.num.max(w.bbox.x, ox)
+                    let iy0 = std.num.max(w.bbox.y, oy)
+                    let ix1 = std.num.min(w.bbox.x + w.bbox.width, ox + lw)
+                    let iy1 = std.num.min(w.bbox.y + w.bbox.height, oy + lh)
+                    let area: i64 = if ix1 > ix0 && iy1 > iy0 {
+                        (ix1 - ix0).to_i64() * (iy1 - iy0).to_i64()
+                    } else {
+                        0i64
+                    }
+                    if area > best_area {
+                        best_area = area
+                        best_oi = oi
+                    }
+                }
+                break
+            }
+        }
+        let (ow, oh) = space.outputs[best_oi].logical_size()
+        if ow > 0i32 && oh > 0i32 {
+            w_out = ow
+            h_out = oh
+        }
+    }
     let _ = s.configure_toplevel(tl_obj, xdg_surf_obj, w_out, h_out, states.view_of())
 }
 
