@@ -297,6 +297,54 @@ pub fn TlvEncoder.push_str_array(mut e: TlvEncoder, items: [str]) {
     e.arg_count += 1
 }
 
+pub fn TlvEncoder.push_raw(mut e: TlvEncoder, bytes: [u8]) {
+    e.buf.push_bytes(bytes)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_variant(mut e: TlvEncoder, sig: str, inner: TlvEncoder) {
+    e.buf.push_byte(TAG_VARIANT)
+    e.buf.push_u32_le(sig.len().to_u32())
+    e.buf.push_str(sig)
+    e.buf.push_bytes(inner.buf.view_of())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_array(mut e: TlvEncoder, elem_sig: str, inner: TlvEncoder) {
+    e.buf.push_byte(TAG_ARRAY)
+    e.buf.push_u32_le(elem_sig.len().to_u32())
+    e.buf.push_str(elem_sig)
+    e.buf.push_u32_le(inner.arg_count)
+    e.buf.push_bytes(inner.buf.view_of())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_struct(mut e: TlvEncoder, inner: TlvEncoder) {
+    e.buf.push_byte(TAG_STRUCT)
+    e.buf.push_u32_le(inner.arg_count)
+    e.buf.push_bytes(inner.buf.view_of())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_dict_entry(mut e: TlvEncoder, key: TlvEncoder, val: TlvEncoder) {
+    e.buf.push_byte(TAG_DICT)
+    e.buf.push_bytes(key.buf.view_of())
+    e.buf.push_bytes(val.buf.view_of())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_byte_array(mut e: TlvEncoder, data: [u8]) {
+    e.buf.push_byte(TAG_ARRAY)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("y")
+    e.buf.push_u32_le(data.len().to_u32())
+    for i in 0..data.len() {
+        e.buf.push_byte(TAG_BYTE)
+        e.buf.push_byte(data[i])
+    }
+    e.arg_count += 1
+}
+
 /// Cursor-based TLV decoder matching `apps/artery/c/artery_dbus.h`.
 pub struct TlvDecoder {
     pub data: Vec<u8>
@@ -412,6 +460,62 @@ pub fn TlvDecoder.enter_dict(mut d: TlvDecoder) fails { std.Malformed } {
     if tag != TAG_DICT { fail std.Malformed { at: d.pos } }
 }
 
+pub fn TlvDecoder.read_byte(mut d: TlvDecoder) -> u8 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_BYTE { fail std.Malformed { at: d.pos } }
+    d.read_u8()?
+}
+
+pub fn TlvDecoder.read_u64(mut d: TlvDecoder) -> u64 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_U64 && tag != TAG_I64 { fail std.Malformed { at: d.pos } }
+    d.read_u64_le()?
+}
+
+pub fn TlvDecoder.read_u16(mut d: TlvDecoder) -> u16 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_U16 && tag != TAG_I16 { fail std.Malformed { at: d.pos } }
+    d.read_u16_le()?
+}
+
+pub fn TlvDecoder.skip_one(mut d: TlvDecoder) fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag == TAG_INVALID { return }
+    if tag == TAG_BYTE || tag == TAG_BOOL { let _ = d.read_u8()?; return }
+    if tag == TAG_I16 || tag == TAG_U16 { let _ = d.read_u16_le()?; return }
+    if tag == TAG_I32 || tag == TAG_U32 || tag == TAG_UNIX_FD { let _ = d.read_u32_le()?; return }
+    if tag == TAG_I64 || tag == TAG_U64 || tag == TAG_F64 { let _ = d.read_u64_le()?; return }
+    if tag == TAG_STR || tag == TAG_PATH || tag == TAG_SIG { let _ = d.read_raw_str()?; return }
+    if tag == TAG_VARIANT {
+        let _ = d.read_raw_str()?
+        d.skip_one()?
+        return
+    }
+    if tag == TAG_ARRAY {
+        let _ = d.read_raw_str()?
+        let count = d.read_u32_le()?
+        for _ in 0..count.to_u64() { d.skip_one()? }
+        return
+    }
+    if tag == TAG_STRUCT {
+        let count = d.read_u32_le()?
+        for _ in 0..count.to_u64() { d.skip_one()? }
+        return
+    }
+    if tag == TAG_DICT {
+        d.skip_one()?
+        d.skip_one()?
+        return
+    }
+    fail std.Malformed { at: d.pos }
+}
+
+pub fn TlvDecoder.capture_one(mut d: TlvDecoder) -> Vec<u8> fails { std.Malformed } {
+    let start = d.pos
+    d.skip_one()?
+    d.data.view_of()[start..d.pos].to_vec()
+}
+
 /// D-Bus connection wrapper over `ArteryDbusSys`.
 pub struct DbusConn {
     pub handle: DbusHandle
@@ -457,6 +561,10 @@ pub fn DbusConn.close(mut c: DbusConn) needs { ArteryDbusSys } {
 
 pub fn DbusConn.event_fd(c: DbusConn) -> i32 needs { ArteryDbusSys } {
     ArteryDbusSys.event_fd(c.handle)
+}
+
+pub fn DbusConn.unix_fd(c: DbusConn) -> i32 needs { ArteryDbusSys } {
+    ArteryDbusSys.unix_fd(c.handle)
 }
 
 pub fn DbusConn.unique_name(c: DbusConn) -> str needs { ArteryDbusSys } {

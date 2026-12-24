@@ -1,0 +1,777 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Multi-call Blood binary implementing all 5 D-Bus integration test helpers:
+///   - `portal-frontend`
+///   - `tray-item`
+///   - `mpris-player`
+///   - `inhibit-holder`
+///   - `notification-sender`
+/// Dispatches by `--helper <name>` or `argv[0]` basename from `/proc/self/cmdline`.
+namespace artery.test_helpers
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())
+}
+
+priv fn eprint(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn read_self_pid() -> u64 needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/self/stat") catch {
+        std.sys.IoError { .. } => return 1
+        std.Malformed { .. } => return 1
+    }
+    let sp = raw.find(" ") catch { NotFound => raw.len() }
+    std.num.parse_u64(raw[..sp]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 1
+    }
+}
+
+priv fn read_argv0_basename() -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("/proc/self/cmdline") catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != 0 {
+        end += 1
+    }
+    let full = std.text.from_utf8_lossy(bytes.view_of()[..end])
+    let slash = full.rfind("/") catch { NotFound => return full }
+    full[slash + 1..].clone()
+}
+
+// ---------------------------------------------------------------------------
+// 1. portal-frontend
+// ---------------------------------------------------------------------------
+priv fn forge_restore_vendor(move raw_tlv: Vec<u8>, new_vendor: str) -> Result<Vec<u8>, str> {
+    // Expects VARIANT("(suv)", STRUCT(STR old_vendor, U32 version, inner_tlv))
+    let d = TlvDecoder.new(move raw_tlv)
+    let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => return .Err("restore token is not a variant") }
+    let sc = try { d.enter_struct()? } catch { std.Malformed { .. } => return .Err("restore token does not hold a (suv)") }
+    if sc != 3 {
+        return .Err("restore token does not hold three fields")
+    }
+    let _old_vendor = try { d.read_str()? } catch { std.Malformed { .. } => return .Err("bad vendor field") }
+    let ver = try { d.read_u32()? } catch { std.Malformed { .. } => return .Err("bad version field") }
+    let inner_raw = try { d.capture_one()? } catch { std.Malformed { .. } => return .Err("bad inner field") }
+
+    let st = TlvEncoder.new()
+    st.push_str(new_vendor)
+    st.push_u32(ver)
+    st.push_raw(inner_raw.view_of())
+
+    let outer_in = TlvEncoder.new()
+    outer_in.push_struct(st)
+    let out = TlvEncoder.new()
+    out.push_variant(vsig, outer_in)
+    .Ok(out.buf.view_of().to_vec())
+}
+
+priv fn run_portal_frontend(args: [str]) -> i32 needs { HelperDbusSys, std.sys.Stdio, std.sys.Fs } {
+    let types: u32 = 1
+    let persist: u32 = 2
+    let restore_path: Option<str> = .None
+    let save_path: Option<str> = .None
+    let forge_vendor: Option<str> = .None
+
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--types" && i + 1 < args.len() {
+            types = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }).to_u32()
+            continue(i + 2)
+        } else if a == "--persist" && i + 1 < args.len() {
+            persist = (std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }).to_u32()
+            continue(i + 2)
+        } else if a == "--restore" && i + 1 < args.len() {
+            restore_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        } else if a == "--save" && i + 1 < args.len() {
+            save_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        } else if a == "--forge-vendor" && i + 1 < args.len() {
+            forge_vendor = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        eprint("portal-frontend: unknown argument $a")
+        return 1
+    }
+
+    let conn = DbusConn.open_session() catch {
+        DbusError { message } => { eprint("portal-frontend: $message"); return 1 }
+    }
+    provide { std.mem.Arena } {
+        let rc = try { conn.request_name("org.freedesktop.portal.Desktop", 0)? } catch { std.Malformed { .. } => -1 }
+        if rc < 0 {
+            eprint("portal-frontend: failed to claim org.freedesktop.portal.Desktop")
+            conn.close()
+            return 1
+        }
+        let bus = "org.freedesktop.impl.portal.desktop.viewport"
+        let obj = "/org/freedesktop/portal/desktop"
+        let iface = "org.freedesktop.impl.portal.ScreenCast"
+        let req = "/org/freedesktop/portal/desktop/request/frontend/1"
+        let sess = "/org/freedesktop/portal/desktop/session/frontend/1"
+        let app_id = "org.example.recorder"
+
+        // Retry CreateSession until compositor observes NameOwnerChanged.
+        let response: u32 = 2
+        for _ in 0..100 {
+            let cs_args = TlvEncoder.new()
+            cs_args.push_path(req)
+            cs_args.push_path(sess)
+            cs_args.push_str(app_id)
+            cs_args.push_empty_array("{sv}")
+            let reply = conn.call(bus, obj, iface, "CreateSession", cs_args, 5000) catch {
+                DbusError { message } => { eprint("portal-frontend: CreateSession: $message"); conn.close(); return 1 }
+                std.Malformed { .. } => { conn.close(); return 1 }
+            }
+            let d = TlvDecoder.new(reply.body)
+            response = try { d.read_u32()? } catch { std.Malformed { .. } => 2 }
+            if response == 0 { break }
+            let _ = conn.dispatch(20)
+        }
+        if response != 0 {
+            eprint("portal-frontend: CreateSession refused with $response")
+            conn.close()
+            return 1
+        }
+
+        // SelectSources
+        let opts = TlvEncoder.new()
+        let k1 = TlvEncoder.new(); k1.push_str("types")
+        let v1 = TlvEncoder.new(); v1.push_variant_u32(types)
+        opts.push_dict_entry(k1, v1)
+        let k2 = TlvEncoder.new(); k2.push_str("cursor_mode")
+        let v2 = TlvEncoder.new(); v2.push_variant_u32(2)
+        opts.push_dict_entry(k2, v2)
+        let k3 = TlvEncoder.new(); k3.push_str("persist_mode")
+        let v3 = TlvEncoder.new(); v3.push_variant_u32(persist)
+        opts.push_dict_entry(k3, v3)
+
+        if restore_path is .Some(rp) {
+            let file_bytes = std.sys.Fs.read(rp) catch {
+                std.sys.IoError { .. } => { eprint("portal-frontend: cannot read $rp"); conn.close(); return 1 }
+            }
+            let tok_bytes = if forge_vendor is .Some(fv) {
+                match forge_restore_vendor(move file_bytes, fv) {
+                    .Ok(b) => b
+                    .Err(e) => { eprint("portal-frontend: $e"); conn.close(); return 1 }
+                }
+            } else {
+                file_bytes
+            }
+            say("sent_restore_data=yes")
+            let k4 = TlvEncoder.new(); k4.push_str("restore_data")
+            let v4 = TlvEncoder.new(); v4.push_raw(tok_bytes.view_of())
+            opts.push_dict_entry(k4, v4)
+        } else {
+            say("sent_restore_data=no")
+        }
+
+        let ss_args = TlvEncoder.new()
+        ss_args.push_path(req)
+        ss_args.push_path(sess)
+        ss_args.push_str(app_id)
+        ss_args.push_array("{sv}", opts)
+        let ss_rep = conn.call(bus, obj, iface, "SelectSources", ss_args, 5000) catch {
+            DbusError { message } => { eprint("portal-frontend: SelectSources: $message"); conn.close(); return 1 }
+            std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        let ssd = TlvDecoder.new(ss_rep.body)
+        let ss_resp = try { ssd.read_u32()? } catch { std.Malformed { .. } => 2 }
+        if ss_resp != 0 {
+            eprint("portal-frontend: SelectSources refused with $ss_resp")
+            conn.close()
+            return 1
+        }
+
+        // Start
+        let st_args = TlvEncoder.new()
+        st_args.push_path(req)
+        st_args.push_path(sess)
+        st_args.push_str(app_id)
+        st_args.push_str("")
+        st_args.push_empty_array("{sv}")
+        let st_rep = conn.call(bus, obj, iface, "Start", st_args, 10000) catch {
+            DbusError { message } => { eprint("portal-frontend: Start: $message"); conn.close(); return 1 }
+            std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        let std_d = TlvDecoder.new(st_rep.body)
+        let st_resp = try { std_d.read_u32()? } catch { std.Malformed { .. } => 2 }
+        say("response=$st_resp")
+        if st_resp != 0 {
+            conn.close()
+            return 1
+        }
+
+        let persist_out: Option<u32> = .None
+        let saved_rd: Option<Vec<u8>> = .None
+        let rc_cnt = try { std_d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+        for _ in 0..rc_cnt.to_u64() {
+            let _ = try { std_d.enter_dict()? } catch { std.Malformed { .. } => break }
+            let key = try { std_d.read_str()? } catch { std.Malformed { .. } => break }
+            if key == "restore_data" {
+                let raw_rd = try { std_d.capture_one()? } catch { std.Malformed { .. } => break }
+                saved_rd = .Some(raw_rd)
+            } else if key == "persist_mode" {
+                let _vs = try { std_d.enter_variant()? } catch { std.Malformed { .. } => break }
+                let pm = try { std_d.read_u32()? } catch { std.Malformed { .. } => 0 }
+                persist_out = .Some(pm)
+            } else if key == "streams" {
+                let _vs = try { std_d.enter_variant()? } catch { std.Malformed { .. } => break }
+                let sc = try { std_d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+                for _ in 0..sc.to_u64() {
+                    let _fc = try { std_d.enter_struct()? } catch { std.Malformed { .. } => break }
+                    let node_id = try { std_d.read_u32()? } catch { std.Malformed { .. } => 0 }
+                    say("node=$node_id")
+                    let pc = try { std_d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+                    for _ in 0..pc.to_u64() {
+                        let _ = try { std_d.enter_dict()? } catch { std.Malformed { .. } => break }
+                        let pk = try { std_d.read_str()? } catch { std.Malformed { .. } => break }
+                        let _pvs = try { std_d.enter_variant()? } catch { std.Malformed { .. } => break }
+                        if pk == "source_type" {
+                            let st_kind = try { std_d.read_u32()? } catch { std.Malformed { .. } => 0 }
+                            say("source_type=$st_kind")
+                        } else if pk == "size" {
+                            let _szc = try { std_d.enter_struct()? } catch { std.Malformed { .. } => 0 }
+                            let w = try { std_d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                            let h = try { std_d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                            say("size=${w}x${h}")
+                        } else {
+                            let _ = try { std_d.skip_one()? } catch { std.Malformed { .. } => break }
+                        }
+                    }
+                }
+            } else {
+                let _ = try { std_d.skip_one()? } catch { std.Malformed { .. } => break }
+            }
+        }
+
+        if persist_out is .Some(pm) {
+            say("persist_mode=$pm")
+        } else {
+            say("persist_mode=absent")
+        }
+        if saved_rd is .Some(rd_bytes) {
+            say("got_restore_data=yes")
+            if save_path is .Some(sp) {
+                let _ = try { std.sys.Fs.write(sp, rd_bytes)? } catch { std.sys.IoError { .. } => { eprint("portal-frontend: cannot write $sp"); conn.close(); return 1 } }
+                say("saved=$sp")
+            }
+        } else {
+            say("got_restore_data=no")
+        }
+        conn.close()
+        return 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. tray-item
+// ---------------------------------------------------------------------------
+priv fn menu_row(id: i32, label: str, props: TlvEncoder) -> TlvEncoder {
+    let p = TlvEncoder.new()
+    if !label.is_empty() {
+        let k = TlvEncoder.new(); k.push_str("label")
+        let v = TlvEncoder.new(); v.push_variant_str(label)
+        p.push_dict_entry(k, v)
+    }
+    if props.arg_count > 0 {
+        p.buf.push_bytes(props.buf.view_of())
+        p.arg_count += props.arg_count
+    }
+    let st = TlvEncoder.new()
+    st.push_i32(id)
+    st.push_array("{sv}", p)
+    st.push_empty_array("v")
+    let out = TlvEncoder.new()
+    out.push_struct(st)
+    out
+}
+
+priv fn build_tray_menu_reply() -> TlvEncoder {
+    let children = TlvEncoder.new()
+    let c1 = TlvEncoder.new(); c1.push_variant("(ia{sv}av)", menu_row(1, "_Open", TlvEncoder.new())); children.buf.push_bytes(c1.buf.view_of()); children.arg_count += 1
+
+    let p2 = TlvEncoder.new()
+    let k2 = TlvEncoder.new(); k2.push_str("type")
+    let v2 = TlvEncoder.new(); v2.push_variant_str("separator")
+    p2.push_dict_entry(k2, v2)
+    let c2 = TlvEncoder.new(); c2.push_variant("(ia{sv}av)", menu_row(2, "", p2)); children.buf.push_bytes(c2.buf.view_of()); children.arg_count += 1
+
+    let p3 = TlvEncoder.new()
+    let k3 = TlvEncoder.new(); k3.push_str("enabled")
+    let v3 = TlvEncoder.new(); v3.push_variant_bool(false)
+    p3.push_dict_entry(k3, v3)
+    let c3 = TlvEncoder.new(); c3.push_variant("(ia{sv}av)", menu_row(3, "Sync now", p3)); children.buf.push_bytes(c3.buf.view_of()); children.arg_count += 1
+
+    let p4 = TlvEncoder.new()
+    let k4a = TlvEncoder.new(); k4a.push_str("toggle-type")
+    let v4a = TlvEncoder.new(); v4a.push_variant_str("checkmark")
+    p4.push_dict_entry(k4a, v4a)
+    let k4b = TlvEncoder.new(); k4b.push_str("toggle-state")
+    let v4b = TlvEncoder.new(); v4b.push_variant_i32(1)
+    p4.push_dict_entry(k4b, v4b)
+    let c4 = TlvEncoder.new(); c4.push_variant("(ia{sv}av)", menu_row(4, "Automatic", p4)); children.buf.push_bytes(c4.buf.view_of()); children.arg_count += 1
+
+    let p7 = TlvEncoder.new()
+    let k7 = TlvEncoder.new(); k7.push_str("visible")
+    let v7 = TlvEncoder.new(); v7.push_variant_bool(false)
+    p7.push_dict_entry(k7, v7)
+    let c7 = TlvEncoder.new(); c7.push_variant("(ia{sv}av)", menu_row(7, "Hidden", p7)); children.buf.push_bytes(c7.buf.view_of()); children.arg_count += 1
+
+    // Submenu 5: Recent -> [6: notes.md]
+    let sub_props = TlvEncoder.new()
+    let sk1 = TlvEncoder.new(); sk1.push_str("label")
+    let sv1 = TlvEncoder.new(); sv1.push_variant_str("Recent")
+    sub_props.push_dict_entry(sk1, sv1)
+    let sk2 = TlvEncoder.new(); sk2.push_str("children-display")
+    let sv2 = TlvEncoder.new(); sv2.push_variant_str("submenu")
+    sub_props.push_dict_entry(sk2, sv2)
+
+    let sub_children = TlvEncoder.new()
+    let sc6 = TlvEncoder.new(); sc6.push_variant("(ia{sv}av)", menu_row(6, "notes.md", TlvEncoder.new()))
+    sub_children.buf.push_bytes(sc6.buf.view_of()); sub_children.arg_count += 1
+
+    let sub_st = TlvEncoder.new()
+    sub_st.push_i32(5)
+    sub_st.push_array("{sv}", sub_props)
+    sub_st.push_array("v", sub_children)
+    let sub_wrap = TlvEncoder.new()
+    sub_wrap.push_struct(sub_st)
+    let c5 = TlvEncoder.new(); c5.push_variant("(ia{sv}av)", sub_wrap); children.buf.push_bytes(c5.buf.view_of()); children.arg_count += 1
+
+    let root = TlvEncoder.new()
+    root.push_i32(0)
+    root.push_empty_array("{sv}")
+    root.push_array("v", children)
+
+    let reply = TlvEncoder.new()
+    reply.push_u32(1)
+    reply.push_struct(root)
+    reply
+}
+
+priv fn build_sni_props(title: str, has_menu: bool) -> TlvEncoder {
+    let entries = TlvEncoder.new()
+    let k1 = TlvEncoder.new(); k1.push_str("Category")
+    let v1 = TlvEncoder.new(); v1.push_variant_str("ApplicationStatus")
+    entries.push_dict_entry(k1, v1)
+
+    let k2 = TlvEncoder.new(); k2.push_str("Id")
+    let v2 = TlvEncoder.new(); v2.push_variant_str("viewport-tray-item")
+    entries.push_dict_entry(k2, v2)
+
+    let k3 = TlvEncoder.new(); k3.push_str("Title")
+    let v3 = TlvEncoder.new(); v3.push_variant_str(title)
+    entries.push_dict_entry(k3, v3)
+
+    let k4 = TlvEncoder.new(); k4.push_str("Status")
+    let v4 = TlvEncoder.new(); v4.push_variant_str("Active")
+    entries.push_dict_entry(k4, v4)
+
+    let k5 = TlvEncoder.new(); k5.push_str("ItemIsMenu")
+    let v5 = TlvEncoder.new(); v5.push_variant_bool(false)
+    entries.push_dict_entry(k5, v5)
+
+    let k6 = TlvEncoder.new(); k6.push_str("Menu")
+    let v6 = TlvEncoder.new(); v6.push_variant_path(if has_menu { "/MenuBar" } else { "/" })
+    entries.push_dict_entry(k6, v6)
+
+    // IconPixmap: a(iiay) — 2x2 solid red ARGB32
+    let pix: [u8; 16] = [
+        0xff, 0xff, 0x00, 0x00,
+        0xff, 0xff, 0x00, 0x00,
+        0xff, 0xff, 0x00, 0x00,
+        0xff, 0xff, 0x00, 0x00,
+    ]
+    let p_st = TlvEncoder.new()
+    p_st.push_i32(2)
+    p_st.push_i32(2)
+    p_st.push_byte_array(pix)
+    let p_arr_in = TlvEncoder.new()
+    p_arr_in.push_struct(p_st)
+    let p_arr = TlvEncoder.new()
+    p_arr.push_array("(iiay)", p_arr_in)
+    let k7 = TlvEncoder.new(); k7.push_str("IconPixmap")
+    let v7 = TlvEncoder.new(); v7.push_variant("a(iiay)", p_arr)
+    entries.push_dict_entry(k7, v7)
+
+    // ToolTip: (sa(iiay)ss)
+    let tt_st = TlvEncoder.new()
+    tt_st.push_str("")
+    tt_st.push_empty_array("(iiay)")
+    tt_st.push_str("Test item")
+    tt_st.push_str("with a body")
+    let tt_wrap = TlvEncoder.new()
+    tt_wrap.push_struct(tt_st)
+    let k8 = TlvEncoder.new(); k8.push_str("ToolTip")
+    let v8 = TlvEncoder.new(); v8.push_variant("(sa(iiay)ss)", tt_wrap)
+    entries.push_dict_entry(k8, v8)
+
+    let out = TlvEncoder.new()
+    out.push_array("{sv}", entries)
+    out
+}
+
+priv fn run_tray_item(args: [str]) -> i32 needs { HelperDbusSys, std.sys.Stdio, std.sys.Fs } {
+    let has_menu = true
+    let title = "Test"
+    for i in 0..args.len() {
+        if args[i] == "--no-menu" {
+            has_menu = false
+        } else if !args[i].starts_with("--") {
+            title = args[i].clone()
+        }
+    }
+    let conn = DbusConn.open_session() catch {
+        DbusError { message } => { eprint("tray-item: $message"); return 1 }
+    }
+    provide { std.mem.Arena } {
+        let pid = read_self_pid()
+        let well_known = "org.kde.StatusNotifierItem-$pid-1"
+        let _ = try { conn.request_name(well_known, 0)? } catch { std.Malformed { .. } => -1 }
+        let unique = conn.unique_name()
+
+        let reg_args = TlvEncoder.new()
+        reg_args.push_str(unique)
+        let _ = conn.call(
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+            "RegisterStatusNotifierItem",
+            reg_args,
+            5000,
+        ) catch {
+            DbusError { message } => { eprint("tray-item: RegisterStatusNotifierItem: $message"); conn.close(); return 1 }
+            std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        say("registered $unique")
+
+        loop {
+            if conn.dispatch(100) < 0 { break }
+            loop {
+                let msg = match conn.poll_event() {
+                    .Some(m) => m
+                    .None => break
+                }
+                if msg.kind == EVENT_DISCONNECT {
+                    conn.close()
+                    return 0
+                }
+                if msg.kind != EVENT_METHOD_CALL { continue }
+                if msg.iface == "org.freedesktop.DBus.Properties" && msg.member == "GetAll" {
+                    let reply = build_sni_props(title, has_menu)
+                    let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+                } else if msg.iface == "org.kde.StatusNotifierItem" {
+                    let d = TlvDecoder.new(msg.body)
+                    if msg.member == "Activate" {
+                        let x = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        let y = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        say("activate $x $y")
+                    } else if msg.member == "SecondaryActivate" {
+                        let x = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        let y = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        say("secondary $x $y")
+                    } else if msg.member == "ContextMenu" {
+                        let x = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        let y = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        say("menu $x $y")
+                    } else if msg.member == "Scroll" {
+                        let delta = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        let orient = try { d.read_str()? } catch { std.Malformed { .. } => "vertical" }
+                        say("scroll $delta $orient")
+                    }
+                    let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                } else if has_menu && msg.iface == "com.canonical.dbusmenu" && msg.path == "/MenuBar" {
+                    if msg.member == "GetLayout" {
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, build_tray_menu_reply())?; } catch { std.Malformed { .. } => {} }
+                    } else if msg.member == "AboutToShow" {
+                        say("menu about to show")
+                        let r = TlvEncoder.new()
+                        r.push_bool(false)
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+                    } else if msg.member == "Event" {
+                        let d = TlvDecoder.new(msg.body)
+                        let id = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        let ev_id = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                        say("menu event $id $ev_id")
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                    } else {
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                    }
+                } else {
+                    let _ = try { let _r = conn.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.UnknownMethod", "unknown")?; } catch { std.Malformed { .. } => {} }
+                }
+            }
+        }
+        conn.close()
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. mpris-player
+// ---------------------------------------------------------------------------
+priv fn build_mpris_props(title: str, playing: bool) -> TlvEncoder {
+    let entries = TlvEncoder.new()
+
+    let k1 = TlvEncoder.new(); k1.push_str("PlaybackStatus")
+    let v1 = TlvEncoder.new(); v1.push_variant_str(if playing { "Playing" } else { "Paused" })
+    entries.push_dict_entry(k1, v1)
+
+    let meta = TlvEncoder.new()
+    let mk1 = TlvEncoder.new(); mk1.push_str("mpris:trackid")
+    let mv1 = TlvEncoder.new(); mv1.push_variant_str("/org/viewport/track/1")
+    meta.push_dict_entry(mk1, mv1)
+
+    let mk2 = TlvEncoder.new(); mk2.push_str("xesam:title")
+    let mv2 = TlvEncoder.new(); mv2.push_variant_str(title)
+    meta.push_dict_entry(mk2, mv2)
+
+    let artist_arr = TlvEncoder.new()
+    let artists: [str; 1] = ["Aphex Twin"]
+    artist_arr.push_str_array(artists)
+    let mk3 = TlvEncoder.new(); mk3.push_str("xesam:artist")
+    let mv3 = TlvEncoder.new(); mv3.push_variant("as", artist_arr)
+    meta.push_dict_entry(mk3, mv3)
+
+    let mk4 = TlvEncoder.new(); mk4.push_str("xesam:album")
+    let mv4 = TlvEncoder.new(); mv4.push_variant_str("Selected Ambient Works")
+    meta.push_dict_entry(mk4, mv4)
+
+    let meta_arr = TlvEncoder.new()
+    meta_arr.push_array("{sv}", meta)
+    let k2 = TlvEncoder.new(); k2.push_str("Metadata")
+    let v2 = TlvEncoder.new(); v2.push_variant("a{sv}", meta_arr)
+    entries.push_dict_entry(k2, v2)
+
+    let k3 = TlvEncoder.new(); k3.push_str("CanGoNext")
+    let v3 = TlvEncoder.new(); v3.push_variant_bool(true)
+    entries.push_dict_entry(k3, v3)
+
+    let k4 = TlvEncoder.new(); k4.push_str("CanGoPrevious")
+    let v4 = TlvEncoder.new(); v4.push_variant_bool(false)
+    entries.push_dict_entry(k4, v4)
+
+    let k5 = TlvEncoder.new(); k5.push_str("CanPlay")
+    let v5 = TlvEncoder.new(); v5.push_variant_bool(true)
+    entries.push_dict_entry(k5, v5)
+
+    let k6 = TlvEncoder.new(); k6.push_str("CanPause")
+    let v6 = TlvEncoder.new(); v6.push_variant_bool(true)
+    entries.push_dict_entry(k6, v6)
+
+    let out = TlvEncoder.new()
+    out.push_array("{sv}", entries)
+    out
+}
+
+priv fn run_mpris_player(args: [str]) -> i32 needs { HelperDbusSys, std.sys.Stdio, std.sys.Fs } {
+    let title = if args.len() > 0 { args[0].clone() } else { "Rhubarb" }
+    let playing = true
+    let conn = DbusConn.open_session() catch {
+        DbusError { message } => { eprint("mpris-player: $message"); return 1 }
+    }
+    provide { std.mem.Arena } {
+        let pid = read_self_pid()
+        let bus_name = "org.mpris.MediaPlayer2.viewporttest$pid"
+        let _ = try { conn.request_name(bus_name, 0)? } catch { std.Malformed { .. } => -1 }
+        say("registered $bus_name")
+
+        loop {
+            if conn.dispatch(100) < 0 { break }
+            loop {
+                let msg = match conn.poll_event() {
+                    .Some(m) => m
+                    .None => break
+                }
+                if msg.kind == EVENT_DISCONNECT {
+                    conn.close()
+                    return 0
+                }
+                if msg.kind != EVENT_METHOD_CALL { continue }
+                if msg.iface == "org.freedesktop.DBus.Properties" && msg.member == "GetAll" {
+                    let d = TlvDecoder.new(msg.body)
+                    let iface = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                    if iface == "org.mpris.MediaPlayer2.Player" {
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, build_mpris_props(title, playing))?; } catch { std.Malformed { .. } => {} }
+                    } else {
+                        let entries = TlvEncoder.new()
+                        let k1 = TlvEncoder.new(); k1.push_str("Identity")
+                        let v1 = TlvEncoder.new(); v1.push_variant_str("Viewport test player")
+                        entries.push_dict_entry(k1, v1)
+                        let r = TlvEncoder.new(); r.push_array("{sv}", entries)
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+                    }
+                } else if msg.iface == "org.mpris.MediaPlayer2.Player" {
+                    if msg.member == "PlayPause" {
+                        playing = !playing
+                        say("play-pause")
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                        // Emit PropertiesChanged so compositor refreshes live state.
+                        let ch = TlvEncoder.new()
+                        let ck = TlvEncoder.new(); ck.push_str("PlaybackStatus")
+                        let cv = TlvEncoder.new(); cv.push_variant_str(if playing { "Playing" } else { "Paused" })
+                        ch.push_dict_entry(ck, cv)
+                        let sig = TlvEncoder.new()
+                        sig.push_str("org.mpris.MediaPlayer2.Player")
+                        sig.push_array("{sv}", ch)
+                        sig.push_empty_array("s")
+                        let _ = try { let _s = conn.emit_signal("", "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "PropertiesChanged", sig)?; } catch { std.Malformed { .. } => {} }
+                    } else if msg.member == "Next" {
+                        say("next")
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                    } else if msg.member == "Previous" {
+                        say("previous")
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                    } else if msg.member == "Stop" {
+                        say("stop")
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
+                    } else {
+                        let _ = try { let _r = conn.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.UnknownMethod", "unknown")?; } catch { std.Malformed { .. } => {} }
+                    }
+                } else {
+                    let _ = try { let _r = conn.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.UnknownMethod", "unknown")?; } catch { std.Malformed { .. } => {} }
+                }
+            }
+        }
+        conn.close()
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. inhibit-holder
+// ---------------------------------------------------------------------------
+priv fn run_inhibit_holder(args: [str]) -> i32 needs { HelperDbusSys, std.sys.Stdio } {
+    let name = if args.len() > 0 { args[0].clone() } else { "test-holder" }
+    let reason = if args.len() > 1 { args[1].clone() } else { "playing video" }
+    let conn = DbusConn.open_session() catch {
+        DbusError { message } => { eprint("inhibit-holder: $message"); return 1 }
+    }
+    provide { std.mem.Arena } {
+        let a = TlvEncoder.new()
+        a.push_str(name)
+        a.push_str(reason)
+        let reply = conn.call(
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "Inhibit",
+            a,
+            5000,
+        ) catch {
+            DbusError { message } => { eprint("inhibit-holder: Inhibit: $message"); conn.close(); return 1 }
+            std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        let d = TlvDecoder.new(reply.body)
+        let cookie = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+        say("held $cookie")
+        loop {
+            if conn.dispatch(1000) < 0 { break }
+        }
+        conn.close()
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. notification-sender
+// ---------------------------------------------------------------------------
+priv fn send_notify(conn: DbusConn, replaces: u32, summary: str, body: str) -> u32 needs { HelperDbusSys, std.mem.Arena } fails { DbusError, std.Malformed } {
+    let a = TlvEncoder.new()
+    a.push_str("viewport-notification-test")
+    a.push_u32(replaces)
+    a.push_str("")
+    a.push_str(summary)
+    a.push_str(body)
+    a.push_empty_array("s")
+    a.push_empty_array("{sv}")
+    a.push_i32(5000)
+    let rep = conn.call(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        a,
+        5000,
+    )?
+    let d = TlvDecoder.new(rep.body)
+    d.read_u32()?
+}
+
+priv fn run_notification_sender(args: [str]) -> i32 needs { HelperDbusSys, std.sys.Stdio } {
+    let conn = DbusConn.open_session() catch {
+        DbusError { message } => { eprint("notification-sender: $message"); return 1 }
+    }
+    provide { std.mem.Arena } {
+        if args.len() == 2 && args[0] == "withdraw" {
+            let id = send_notify(conn, 0, args[1], "") catch {
+                DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
+                std.Malformed { .. } => { conn.close(); return 1 }
+            }
+            say("id=$id")
+            let ca = TlvEncoder.new()
+            ca.push_u32(id)
+            let _ = conn.call(
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "CloseNotification",
+                ca,
+                5000,
+            ) catch {
+                DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
+                std.Malformed { .. } => { conn.close(); return 1 }
+            }
+            conn.close()
+            return 0
+        }
+        if args.len() != 0 {
+            eprint("usage: notification-sender [withdraw <summary>]")
+            conn.close()
+            return 1
+        }
+        let first = send_notify(conn, 0, "counting", "1 of 10") catch {
+            DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
+            std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        let second = send_notify(conn, first, "counting", "10 of 10") catch {
+            DbusError { message } => { eprint("notification-sender: $message"); conn.close(); return 1 }
+            std.Malformed { .. } => { conn.close(); return 1 }
+        }
+        say("first=$first")
+        say("second=$second")
+        conn.close()
+        0
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    provide { HelperDbusSys } {
+        let args = std.os.args()
+        let helper = ""
+        let rest: Vec<str> = []
+        if args.len() >= 2 && args[0] == "--helper" {
+            helper = args[1].clone()
+            for i in 2..args.len() { rest.push(args[i].clone()) }
+        } else {
+            helper = read_argv0_basename()
+            for i in 0..args.len() { rest.push(args[i].clone()) }
+        }
+        let code = match helper {
+            "portal-frontend" => run_portal_frontend(rest.view_of())
+            "tray-item" => run_tray_item(rest.view_of())
+            "mpris-player" => run_mpris_player(rest.view_of())
+            "inhibit-holder" => run_inhibit_holder(rest.view_of())
+            "notification-sender" => run_notification_sender(rest.view_of())
+            _ => {
+                eprint("artery-test-helpers: unknown helper '$helper' (use --helper portal-frontend|tray-item|mpris-player|inhibit-holder|notification-sender)")
+                2
+            }
+        }
+        code.to_u8()
+    }
+}

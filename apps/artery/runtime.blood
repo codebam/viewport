@@ -74,6 +74,7 @@ pub struct ArteryRuntime {
     pub shell_watch_pending_ms: Option<u64> = .None
     pub shell_url: Option<str> = .None
     pub dbus_session: Option<artery.services.DbusConn> = .None
+    pub dbus_state: artery.runtime_dbus.DbusRuntimeState = artery.runtime_dbus.DbusRuntimeState.new()
     pub notifications: artery.services.NotificationService = artery.services.NotificationService.new(50)
     pub tray: artery.services.TrayWatcher = artery.services.TrayWatcher.new("hicolor")
     pub appearance: artery.services.AppearanceSettings = artery.services.AppearanceSettings.default()
@@ -452,7 +453,7 @@ pub fn ArteryRuntime.try_connect_dbus(mut rt: ArteryRuntime) needs { artery.serv
     let conn = artery.services.DbusConn.open_session() catch {
         _ => return
     }
-    let dfd = conn.event_fd()
+    let dfd = conn.unix_fd()
     if dfd >= 0 {
         rt.dbus_tok = rt.event_loop.register_fd(dfd, vein.loop.MASK_IN) catch {
             _ => 0u64
@@ -1402,7 +1403,7 @@ pub fn ArteryRuntime.poll_shell_watch(mut rt: ArteryRuntime, mut state: artery.s
 
 /// Ordered shutdown ensuring out-of-process shells see their control socket close
 /// BEFORE the Wayland display disappears (contract tested by `tests/shell-stop.test.sh`).
-pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys } {
+pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     // 1. Close IPC control socket and all client connections FIRST while Wayland display is still up.
     state.ipc.shutdown()
 
@@ -1438,17 +1439,18 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
 
     // 3. Stop XWayland cleanly.
     if rt.x11wm is .Some(wm_copy) {
-        let wm = wm_copy
+        let wm = wm_copy.clone()
         wm.disconnect()
     }
     if rt.xwayland is .Some(xw_copy) {
-        let xw = xw_copy
+        let xw = xw_copy.clone()
         xw.terminate()
     }
 
-    // 4. Close D-Bus connection if active.
+    // 4. Close PipeWire streams and D-Bus connection if active.
+    artery.runtime_dbus.cleanup_streams(mut rt)
     if rt.dbus_session is .Some(dc_copy) {
-        let dc = dc_copy
+        let dc = dc_copy.clone()
         dc.close()
     }
 

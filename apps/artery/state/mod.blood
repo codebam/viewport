@@ -170,6 +170,9 @@ pub fn ArteryState.tick_housekeeping(mut r#self: ArteryState, now_ms: u64) needs
             }
             r#self.needs_render = true
         } else if idle_act is .Blank {
+            if !r#self.lock_power.outputs_blanked {
+                artery.sys.log_err("idle: blanking outputs")
+            }
             r#self.lock_power.outputs_blanked = true
             r#self.needs_render = true
         }

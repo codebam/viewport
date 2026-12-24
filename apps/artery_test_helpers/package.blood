@@ -1,0 +1,27 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// `artery_test_helpers`: multi-call Blood D-Bus test helpers replacing the
+/// 5 Rust examples (`portal-frontend`, `tray-item`, `mpris-player`,
+/// `inhibit-holder`, `notification-sender`). Reuses `apps/artery/c/artery_dbus.c`.
+Package {
+    name: "artery_test_helpers"
+    version: "0.13.0"
+    src: "."
+    entry: "artery.test_helpers.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi {
+        symbols: ["artery_dbus_*"]
+        common: Link { include_dirs: ["c"] }
+        linux: Link {
+            c_sources: ["c/artery_dbus.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["dl"]
+        }
+    }
+    batches: [
+        Batch {
+            name: "artery_test_helpers"
+            include: ["apps/artery_test_helpers/*.blood"]
+        }
+    ]
+}

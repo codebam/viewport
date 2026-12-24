@@ -476,14 +476,15 @@ static void decode_iter_one(
         break;
     }
     case DBUS_TYPE_ARRAY: {
+        char *outer_sig = g_lib.message_iter_get_signature(it);
+        const char *elem_sig = (outer_sig && outer_sig[0] == 'a') ? (outer_sig + 1) : "";
         DBusMessageIter sub;
         g_lib.message_iter_recurse(it, &sub);
-        char *sig = g_lib.message_iter_get_signature(&sub);
         tlv_u8(out, ARTERY_DBUS_TAG_ARRAY);
-        size_t slen = sig ? strlen(sig) : 0;
+        size_t slen = strlen(elem_sig);
         tlv_u32(out, (uint32_t)slen);
-        if (slen > 0) tlv_write(out, sig, slen);
-        if (sig) g_lib.free(sig);
+        if (slen > 0) tlv_write(out, elem_sig, slen);
+        if (outer_sig) g_lib.free(outer_sig);
         size_t count_pos = out->len;
         tlv_u32(out, 0);
         uint32_t count = 0;
@@ -1024,6 +1025,16 @@ int32_t artery_dbus_remove_match(ArteryDbus *bus, const char *rule) {
     return failed ? -1 : 0;
 }
 
+static void drain_queued(ArteryDbus *bus) {
+    if (!bus || !bus->conn) return;
+    for (;;) {
+        DBusMessage *m = g_lib.connection_pop_message(bus->conn);
+        if (!m) break;
+        enqueue_message(bus, m);
+        g_lib.message_unref(m);
+    }
+}
+
 int32_t artery_dbus_dispatch(ArteryDbus *bus, int32_t timeout_ms) {
     if (!bus || !bus->conn) return -1;
     if (!g_lib.connection_read_write(bus->conn, timeout_ms)) {
@@ -1120,6 +1131,7 @@ int32_t artery_dbus_call(
     }
     int is_err = g_lib.message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR;
     g_lib.message_unref(reply);
+    drain_queued(bus);
     return is_err ? 1 : 0;
 }
 

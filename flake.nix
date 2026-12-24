@@ -349,6 +349,7 @@
             blood build artery.shell.chromium.main -o out-bin/artery-shell-chromium
             blood build artery.shell.cef.main -o out-bin/artery-shell-cef
             blood build artery.shell.servoshell.main -o out-bin/artery-shell-servoshell
+            blood build artery.test_helpers.main -o out-bin/artery-test-helpers
             runHook postBuild
           '';
 
@@ -361,6 +362,13 @@
             ln -sf artery "$out/bin/viewport"
             for s in gtk chromium cef servoshell; do
               ln -sf "artery-shell-$s" "$out/bin/viewport-shell-$s"
+            done
+            for h in portal-frontend tray-item mpris-player inhibit-holder notification-sender; do
+              cat > "$out/bin/$h" <<EOF
+#!/bin/sh
+exec "\$(dirname "\$0")/artery-test-helpers" --helper $h "\$@"
+EOF
+              chmod 755 "$out/bin/$h"
             done
             runHook postInstall
           '';

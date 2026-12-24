@@ -11,6 +11,7 @@ Workspace {
         "apps/artery_shell_gtk",
         "apps/artery_shell_cef",
         "apps/artery_shell_servoshell",
+        "apps/artery_test_helpers",
         "apps/artery",
     ]
     grants: [

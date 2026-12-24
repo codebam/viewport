@@ -79,6 +79,9 @@ pub struct ConfigFile {
     pub shell_backend: Option<str> = .None
     pub lid_action: Option<str> = .None
     pub corner_radius: Option<i32> = .None
+    pub dark_mode: Option<bool> = .None
+    pub tray: Option<bool> = .None
+    pub bar_has_mpris: bool = false
     pub keyboard: KeyboardConfig = KeyboardConfig {}
     pub idle: IdleConfig = IdleConfig {}
     pub motion: MotionConfig = MotionConfig {}
@@ -179,6 +182,17 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     cfg.lid_action = read_opt_str(root, "lid_action")
     if read_opt_i64(root, "corner_radius") is .Some(cr) {
         cfg.corner_radius = .Some(cr.to_i32())
+    }
+    cfg.dark_mode = read_opt_bool(root, "dark_mode")
+    cfg.tray = read_opt_bool(root, "tray")
+    let bw_key = text.find("\"bar_widgets\"") catch { NotFound => text.len() }
+    if bw_key < text.len() {
+        let bw_tail = text[bw_key..]
+        let bw_end = bw_tail.find("]") catch { NotFound => bw_tail.len() }
+        let bw_slice = bw_tail[..bw_end]
+        if bw_slice.contains("\"mpris\"") {
+            cfg.bar_has_mpris = true
+        }
     }
     if (try { Option<std.json.Cursor>.Some(root.field("keyboard")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(kb) {
         cfg.keyboard.layout = read_opt_str(kb, "layout")

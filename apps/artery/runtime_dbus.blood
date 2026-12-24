@@ -1,0 +1,1836 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Live session D-Bus dispatch, portal/service serving, and service IPC handlers.
+/// Handles:
+///   - `org.freedesktop.impl.portal.Settings` (`Read`, `ReadAll`, `SettingChanged`)
+///   - `org.freedesktop.impl.portal.Inhibit` (`version` = 1)
+///   - `org.freedesktop.impl.portal.ScreenCast` (`CreateSession`, `SelectSources`, `Start`, restore tokens)
+///   - `org.freedesktop.Notifications` (`Notify`, `CloseNotification`, `GetCapabilities`, `GetServerInformation`)
+///   - `org.kde.StatusNotifierWatcher` + `StatusNotifierItem` + `com.canonical.dbusmenu`
+///   - `org.mpris.MediaPlayer2` discovery, `PropertiesChanged`, and allowlisted control
+///   - `org.freedesktop.ScreenSaver` (`/org/freedesktop/ScreenSaver` and `/ScreenSaver`) idle inhibit holds
+///   - `org.freedesktop.DBus` (`NameOwnerChanged`) cleanup & tracking
+///   - Service IPC verbs (`config.dark_mode`, `notification.*`, `tray.*`, `mpris.*`, `network.*`,
+///     `bluetooth.*`, `power.*`, `osk.*`, `ai.login`)
+namespace artery.runtime_dbus
+
+pub struct InhibitHold {
+    pub cookie: u32
+    pub owner: str
+    pub app: str
+    pub reason: str
+}
+
+pub struct RestoreEntry {
+    pub token: str
+    pub app_id: str
+    pub source_type: u32
+    pub target_name: str
+    pub width: u32
+    pub height: u32
+}
+
+pub struct CastSession {
+    pub path: str
+    pub app_id: str
+    pub owner: str
+    pub source_types: u32 = 1
+    pub persist_mode: u32 = 0
+    pub has_restore: bool = false
+    pub restore_vendor: str = ""
+    pub restore_version: u32 = 0
+    pub restore_token: str = ""
+    pub started: bool = false
+}
+
+pub struct DbusRuntimeState {
+    pub connected: bool = false
+    pub tray_enabled: bool = true
+    pub mpris_enabled: bool = false
+    pub unsafe_no_consent: bool = false
+    pub portals_claimed: bool = false
+    pub notif_claimed: bool = false
+    pub tray_claimed: bool = false
+    pub screensaver_claimed: bool = false
+    pub frontend_owner: str = ""
+    pub next_inhibit_cookie: u32 = 1
+    pub inhibit_holds: Vec<InhibitHold> = []
+    pub notif_times: Map<u32, i64> = Map.new()
+    pub open_submenus: Map<str, Vec<i32>> = Map.new()
+    pub mpris_players: Vec<artery.services.MprisPlayer> = []
+    pub active_mpris_bus: str = ""
+    pub next_restore_seq: u64 = 1
+    pub restore_entries: Vec<RestoreEntry> = []
+    pub cast_sessions: Map<str, CastSession> = Map.new()
+    pub pw_streams: Vec<artery.services.ScreencastStream> = []
+    pub config_path: Option<str> = .None
+}
+
+pub fn DbusRuntimeState.new() -> DbusRuntimeState {
+    DbusRuntimeState {}
+}
+
+priv fn escape_json(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\\' { b.push_str("\\\\") }
+        else if ch == '\n' { b.push_str("\\n") }
+        else if ch == '\r' { b.push_str("\\r") }
+        else if ch == '\t' { b.push_str("\\t") }
+        else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn strip_mnemonic(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == '_' {
+            if i + 1 < s.len() && s.byte(i + 1) == '_' {
+                b.push_byte('_')
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn read_json_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn read_json_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn read_json_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn read_json_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn encode_setting_value_variant(mut enc: artery.services.TlvEncoder, v: artery.services.SettingValue) {
+    match v {
+        .Str(s) => enc.push_variant_str(s)
+        .U32(u) => enc.push_variant_u32(u)
+        .I32(i) => enc.push_variant_i32(i)
+        .Bool(b) => enc.push_variant_bool(b)
+        .F64(f) => enc.push_variant_f64(f)
+    }
+}
+
+priv fn reply_empty(conn: artery.services.DbusConn, msg: artery.services.DbusMessage) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let empty = artery.services.TlvEncoder.new()
+    let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, empty)?; } catch { std.Malformed { .. } => {} }
+}
+
+priv fn reply_err(conn: artery.services.DbusConn, msg: artery.services.DbusMessage, name: str, detail: str) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let _ = try { let _r = conn.send_error(msg.sender, msg.serial, name, detail)?; } catch { std.Malformed { .. } => {} }
+}
+
+priv fn emit_signal_safe(
+    conn: artery.services.DbusConn,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    body: artery.services.TlvEncoder,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let _ = try { let _r = conn.emit_signal(dest, path, iface, member, body)?; } catch { std.Malformed { .. } => {} }
+}
+
+/// Initialize portal/service claims right after opening the session D-Bus connection.
+pub fn on_dbus_connected(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    config_path: Option<str>,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.sys.Env, std.sys.Fs } {
+    rt.dbus_state.config_path = config_path.clone()
+    rt.dbus_state.tray_enabled = state.config.tray ?? true
+    rt.dbus_state.mpris_enabled = state.config.bar_has_mpris
+
+    // Configure initial dark/light scheme from config (default dark = 1).
+    let initial_dark = state.config.dark_mode ?? true
+    rt.appearance.color_scheme = if initial_dark { artery.services.PREFER_DARK } else { artery.services.PREFER_LIGHT }
+
+    // Check VIEWPORT_UNSAFE_NO_CONSENT (strictly debug-build-only).
+    if std.sys.Env.var("VIEWPORT_UNSAFE_NO_CONSENT") is .Some(v) {
+        if v == "1" {
+            if artery.sys.ArterySys.is_debug_build() != 0 {
+                rt.dbus_state.unsafe_no_consent = true
+                artery.sys.log_err("VIEWPORT_UNSAFE_NO_CONSENT=1: headless no-consent fallback enabled (debug build only)")
+            } else {
+                rt.dbus_state.unsafe_no_consent = false
+                artery.sys.log_err("VIEWPORT_UNSAFE_NO_CONSENT=1: refused — release builds never bypass portal consent")
+            }
+        }
+    }
+
+    let dc = match rt.dbus_session {
+        .Some(c) => c
+        .None => return
+    }
+    rt.dbus_state.connected = true
+    let flags = artery.services.name_flags()
+
+    let _ = provide { std.mem.Arena } {
+        // Watch NameOwnerChanged for tray cleanup, inhibit hold cleanup, portal frontend owner, and MPRIS.
+        let _ = try { let _r = dc.add_match("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'")?; } catch { std.Malformed { .. } => {} }
+
+        // Claim portal backend name.
+        let prc = try { dc.request_name(artery.services.PORTAL_BUS_NAME, flags)? } catch { std.Malformed { .. } => -1 }
+        if prc == artery.services.NAME_REPLY_PRIMARY_OWNER || prc == artery.services.NAME_REPLY_ALREADY_OWNER {
+            rt.dbus_state.portals_claimed = true
+            artery.sys.log_err("portals up (color-scheme=${rt.appearance.color_scheme})")
+        }
+
+        // Resolve current owner of org.freedesktop.portal.Desktop if already present.
+        let q = artery.services.TlvEncoder.new()
+        q.push_str(artery.services.PORTAL_FRONTEND_NAME)
+        let owner_res = try {
+            let r = dc.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", q, 1000)?
+            let d = artery.services.TlvDecoder.new(r.body)
+            d.read_str()?
+        } catch {
+            artery.services.DbusError { .. } => ""
+            std.Malformed { .. } => ""
+        }
+        if !owner_res.is_empty() {
+            rt.dbus_state.frontend_owner = owner_res
+        }
+
+        // Claim Notifications daemon.
+        let nrc = try { dc.request_name(artery.services.NOTIFY_BUS_NAME, flags)? } catch { std.Malformed { .. } => -1 }
+        if nrc == artery.services.NAME_REPLY_PRIMARY_OWNER || nrc == artery.services.NAME_REPLY_ALREADY_OWNER {
+            rt.dbus_state.notif_claimed = true
+            artery.sys.log_err("claimed ${artery.services.NOTIFY_BUS_NAME}")
+        }
+
+        // Claim ScreenSaver idle-inhibit service.
+        let src = try { dc.request_name("org.freedesktop.ScreenSaver", flags)? } catch { std.Malformed { .. } => -1 }
+        if src == artery.services.NAME_REPLY_PRIMARY_OWNER || src == artery.services.NAME_REPLY_ALREADY_OWNER {
+            rt.dbus_state.screensaver_claimed = true
+            artery.sys.log_err("claimed org.freedesktop.ScreenSaver")
+        }
+
+        // Claim StatusNotifierWatcher only when tray is enabled (default true).
+        if rt.dbus_state.tray_enabled {
+            let trc = try { dc.request_name(artery.services.SNW_BUS_NAME, flags)? } catch { std.Malformed { .. } => -1 }
+            if trc == artery.services.NAME_REPLY_PRIMARY_OWNER || trc == artery.services.NAME_REPLY_ALREADY_OWNER {
+                rt.dbus_state.tray_claimed = true
+                artery.sys.log_err("claimed ${artery.services.SNW_BUS_NAME}")
+            }
+        }
+
+        // Only watch MPRIS when the bar actually has an mpris widget.
+        if rt.dbus_state.mpris_enabled {
+            let _ = try { let _r = dc.add_match("type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'")?; } catch { std.Malformed { .. } => {} }
+            discover_mpris_players(mut rt, mut state, dc)
+        }
+    }
+}
+
+/// Apply a dark/light toggle, log the transition, and emit all 3 `SettingChanged` signals.
+pub fn set_dark(mut rt: artery.runtime.ArteryRuntime, dark: bool) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys } {
+    let changes = artery.services.switch_color_scheme(mut rt.appearance, dark)
+    if changes.is_empty() {
+        return
+    }
+    let word = if dark { "dark" } else { "light" }
+    artery.sys.log_err("color-scheme now $word (color-scheme=${rt.appearance.color_scheme})")
+    if rt.dbus_session is .Some(dc) {
+        let _ = provide { std.mem.Arena } {
+            for i in 0..changes.len() {
+                let (ns, key, val) = changes[i]
+                let payload = artery.services.encode_setting_changed(ns, key, val)
+                emit_signal_safe(dc, "", artery.services.PORTAL_OBJECT_PATH, artery.services.PORTAL_SETTINGS_IFACE, "SettingChanged", payload)
+            }
+        }
+    }
+}
+
+/// Poll config watcher (`--watch-config`) and propagate live `dark_mode` changes to the portal.
+pub fn poll_config_watch(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) needs { artery.sys.ArterySys, artery.services.ArteryDbusSys, std.sys.Fs } {
+    if !state.config_watch.poll_changed() {
+        return
+    }
+    let path = match state.config_watch.path {
+        .Some(p) => p.clone()
+        .None => return
+    }
+    let loaded = artery.config.load_config_file(path)
+    if loaded is .Ok(.Some(cfg)) {
+        let prev_dark = state.config.dark_mode
+        artery.apply.config.apply_config(mut state, cfg.clone())
+        if cfg.dark_mode is .Some(d) {
+            if prev_dark is .Some(pd) && pd == d {
+                // unchanged
+            } else {
+                set_dark(mut rt, d)
+            }
+        }
+    }
+}
+
+/// Pump and dispatch all queued D-Bus messages (method calls and signals).
+pub fn poll_dbus(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    now_ms: u64,
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Fs } {
+    let dc = match rt.dbus_session {
+        .Some(c) => c
+        .None => return
+    }
+    let _ = dc.dispatch(0i32)
+    let _ = provide { std.mem.Arena } {
+        loop {
+            let msg = match dc.poll_event() {
+                .Some(m) => m
+                .None => break
+            }
+            if msg.kind == artery.services.EVENT_METHOD_CALL {
+                handle_method_call(mut rt, mut state, dc, msg, now_ms)
+            } else if msg.kind == artery.services.EVENT_SIGNAL {
+                handle_signal(mut rt, mut state, dc, msg)
+            }
+        }
+    }
+}
+
+priv fn handle_signal(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Fs } {
+    if msg.iface == "org.freedesktop.DBus" && msg.member == "NameOwnerChanged" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let name = try { d.read_str()? } catch { std.Malformed { .. } => return }
+        let old_owner = try { d.read_str()? } catch { std.Malformed { .. } => return }
+        let new_owner = try { d.read_str()? } catch { std.Malformed { .. } => return }
+
+        if name == artery.services.PORTAL_FRONTEND_NAME {
+            rt.dbus_state.frontend_owner = new_owner.clone()
+        }
+
+        // Release idle inhibit holds belonging to departed unique name.
+        if new_owner.is_empty() && !old_owner.is_empty() {
+            let keep: Vec<InhibitHold> = []
+            for i in 0..rt.dbus_state.inhibit_holds.len() {
+                let h = rt.dbus_state.inhibit_holds[i]
+                if h.owner == old_owner {
+                    artery.sys.log_err("${h.app} went away; releasing its hold (${h.reason})")
+                    state.input.idle.remove_inhibitor(h.cookie.to_u64())
+                } else {
+                    keep.push(h.clone())
+                }
+            }
+            rt.dbus_state.inhibit_holds = keep
+
+            // Remove tray items owned by departed unique name.
+            if rt.dbus_state.tray_enabled {
+                let removed = rt.tray.remove_owner(old_owner)
+                if removed > 0 {
+                    artery.sys.log_err("tray: ${rt.tray.items.len()} item(s)")
+                    broadcast_tray_update(mut rt, mut state)
+                }
+            }
+        }
+
+        // Track MPRIS players appearing / disappearing.
+        if rt.dbus_state.mpris_enabled && artery.services.is_player_name(name) {
+            if new_owner.is_empty() {
+                let keep_p: Vec<artery.services.MprisPlayer> = []
+                for i in 0..rt.dbus_state.mpris_players.len() {
+                    if rt.dbus_state.mpris_players[i].bus_name != name {
+                        keep_p.push(rt.dbus_state.mpris_players[i].clone())
+                    }
+                }
+                rt.dbus_state.mpris_players = keep_p
+                if rt.dbus_state.active_mpris_bus == name {
+                    rt.dbus_state.active_mpris_bus = if rt.dbus_state.mpris_players.is_empty() { "" } else { rt.dbus_state.mpris_players[0].bus_name.clone() }
+                }
+                broadcast_mpris_update(mut rt, mut state)
+            } else {
+                refresh_mpris_player(mut rt, mut state, dc, name)
+            }
+        }
+        return
+    }
+
+    if rt.dbus_state.mpris_enabled
+        && msg.iface == "org.freedesktop.DBus.Properties"
+        && msg.member == "PropertiesChanged"
+        && msg.path == artery.services.MPRIS_PATH
+    {
+        let target = if !rt.dbus_state.active_mpris_bus.is_empty() {
+            rt.dbus_state.active_mpris_bus.clone()
+        } else {
+            msg.sender.clone()
+        }
+        if !target.is_empty() {
+            refresh_mpris_player(mut rt, mut state, dc, target)
+        }
+    }
+}
+
+priv fn handle_method_call(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+    now_ms: u64,
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Fs } {
+    if msg.iface == "org.freedesktop.DBus.Peer" {
+        if msg.member == "Ping" {
+            reply_empty(dc, msg)
+        } else if msg.member == "GetMachineId" {
+            let r = artery.services.TlvEncoder.new()
+            r.push_str("00000000000000000000000000000000")
+            let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        }
+        return
+    }
+
+    if msg.iface == "org.freedesktop.DBus.Introspectable" && msg.member == "Introspect" {
+        let r = artery.services.TlvEncoder.new()
+        r.push_str("<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\"><node/>")
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+
+    if msg.iface == "org.freedesktop.DBus.Properties" {
+        handle_properties_call(mut rt, dc, msg)
+        return
+    }
+
+    if msg.iface == artery.services.PORTAL_SETTINGS_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
+        handle_portal_settings(rt, dc, msg)
+        return
+    }
+
+    if msg.iface == artery.services.SCREENCAST_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
+        handle_portal_screencast(mut rt, mut state, dc, msg)
+        return
+    }
+
+    if msg.iface == artery.services.NOTIFY_IFACE && msg.path == artery.services.NOTIFY_PATH {
+        handle_notifications_call(mut rt, mut state, dc, msg)
+        return
+    }
+
+    if msg.iface == artery.services.SNW_BUS_NAME && msg.path == artery.services.SNW_PATH {
+        handle_snw_call(mut rt, mut state, dc, msg)
+        return
+    }
+
+    if msg.iface == "org.freedesktop.ScreenSaver" && (msg.path == "/org/freedesktop/ScreenSaver" || msg.path == "/ScreenSaver") {
+        handle_screensaver_call(mut rt, mut state, dc, msg, now_ms)
+        return
+    }
+
+    reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method")
+}
+
+priv fn handle_properties_call(
+    mut rt: artery.runtime.ArteryRuntime,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let d = artery.services.TlvDecoder.new(msg.body.clone())
+    if msg.member == "Get" {
+        let iface = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let prop = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let r = artery.services.TlvEncoder.new()
+        if iface == artery.services.PORTAL_SETTINGS_IFACE && prop == "version" {
+            r.push_variant_u32(artery.services.PORTAL_SETTINGS_VERSION)
+        } else if iface == "org.freedesktop.impl.portal.Inhibit" && prop == "version" {
+            r.push_variant_u32(1)
+        } else if iface == artery.services.SCREENCAST_IFACE && prop == "version" {
+            r.push_variant_u32(4)
+        } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableSourceTypes" {
+            r.push_variant_u32(3)
+        } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableCursorModes" {
+            r.push_variant_u32(3)
+        } else if iface == artery.services.REMOTE_DESKTOP_IFACE && prop == "version" {
+            r.push_variant_u32(2)
+        } else if iface == artery.services.SNW_BUS_NAME && prop == "IsStatusNotifierHostRegistered" {
+            r.push_variant_bool(true)
+        } else if iface == artery.services.SNW_BUS_NAME && prop == "ProtocolVersion" {
+            r.push_variant_i32(0)
+        } else if iface == artery.services.SNW_BUS_NAME && prop == "RegisteredStatusNotifierItems" {
+            let items = artery.services.TlvEncoder.new()
+            let arr: Vec<str> = []
+            rt.tray.items.for_each { k, _ => arr.push(k.clone()) }
+            items.push_str_array(arr.view_of())
+            r.push_variant("as", items)
+        } else {
+            reply_err(dc, msg, "org.freedesktop.DBus.Error.InvalidArgs", "unknown property")
+            return
+        }
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    if msg.member == "GetAll" {
+        let iface = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let entries = artery.services.TlvEncoder.new()
+        if iface == artery.services.PORTAL_SETTINGS_IFACE {
+            let k = artery.services.TlvEncoder.new(); k.push_str("version")
+            let v = artery.services.TlvEncoder.new(); v.push_variant_u32(artery.services.PORTAL_SETTINGS_VERSION)
+            entries.push_dict_entry(k, v)
+        } else if iface == "org.freedesktop.impl.portal.Inhibit" {
+            let k = artery.services.TlvEncoder.new(); k.push_str("version")
+            let v = artery.services.TlvEncoder.new(); v.push_variant_u32(1)
+            entries.push_dict_entry(k, v)
+        } else if iface == artery.services.SCREENCAST_IFACE {
+            let k1 = artery.services.TlvEncoder.new(); k1.push_str("version")
+            let v1 = artery.services.TlvEncoder.new(); v1.push_variant_u32(4)
+            entries.push_dict_entry(k1, v1)
+            let k2 = artery.services.TlvEncoder.new(); k2.push_str("AvailableSourceTypes")
+            let v2 = artery.services.TlvEncoder.new(); v2.push_variant_u32(3)
+            entries.push_dict_entry(k2, v2)
+        } else if iface == artery.services.SNW_BUS_NAME {
+            let k1 = artery.services.TlvEncoder.new(); k1.push_str("IsStatusNotifierHostRegistered")
+            let v1 = artery.services.TlvEncoder.new(); v1.push_variant_bool(true)
+            entries.push_dict_entry(k1, v1)
+            let k2 = artery.services.TlvEncoder.new(); k2.push_str("ProtocolVersion")
+            let v2 = artery.services.TlvEncoder.new(); v2.push_variant_i32(0)
+            entries.push_dict_entry(k2, v2)
+        }
+        let r = artery.services.TlvEncoder.new()
+        r.push_array("{sv}", entries)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Properties method")
+}
+
+// ---------------------------------------------------------------------------
+// org.freedesktop.impl.portal.Settings
+// ---------------------------------------------------------------------------
+priv fn handle_portal_settings(
+    rt: artery.runtime.ArteryRuntime,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let d = artery.services.TlvDecoder.new(msg.body.clone())
+    if msg.member == "Read" {
+        let ns = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let key = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        match artery.services.settings_lookup(rt.appearance, ns, key) {
+            .Some(val) => {
+                let r = artery.services.TlvEncoder.new()
+                encode_setting_value_variant(mut r, val)
+                let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+            }
+            .None => {
+                reply_err(dc, msg, "org.freedesktop.portal.Error.NotFound", "setting not found")
+            }
+        }
+        return
+    }
+    if msg.member == "ReadAll" {
+        let wanted: Vec<str> = []
+        let ac = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+        for _ in 0..ac.to_u64() {
+            let s = try { d.read_str()? } catch { std.Malformed { .. } => break }
+            wanted.push(s)
+        }
+        let want_all = wanted.is_empty()
+        for i in 0..wanted.len() {
+            if wanted[i].is_empty() { want_all = true }
+        }
+        let outer = artery.services.TlvEncoder.new()
+        if want_all || wanted.contains(artery.services.NS_APPEARANCE) {
+            let inner = artery.services.TlvEncoder.new()
+            let m = artery.services.appearance_keys(rt.appearance)
+            m.for_each { k, v =>
+                let ke = artery.services.TlvEncoder.new(); ke.push_str(k)
+                let ve = artery.services.TlvEncoder.new(); encode_setting_value_variant(mut ve, v)
+                inner.push_dict_entry(ke, ve)
+            }
+            let nsk = artery.services.TlvEncoder.new(); nsk.push_str(artery.services.NS_APPEARANCE)
+            let nsv = artery.services.TlvEncoder.new(); nsv.push_array("{sv}", inner)
+            outer.push_dict_entry(nsk, nsv)
+        }
+        if want_all || wanted.contains(artery.services.NS_GNOME) {
+            let inner = artery.services.TlvEncoder.new()
+            let m = artery.services.gnome_keys(rt.appearance)
+            m.for_each { k, v =>
+                let ke = artery.services.TlvEncoder.new(); ke.push_str(k)
+                let ve = artery.services.TlvEncoder.new(); encode_setting_value_variant(mut ve, v)
+                inner.push_dict_entry(ke, ve)
+            }
+            let nsk = artery.services.TlvEncoder.new(); nsk.push_str(artery.services.NS_GNOME)
+            let nsv = artery.services.TlvEncoder.new(); nsv.push_array("{sv}", inner)
+            outer.push_dict_entry(nsk, nsv)
+        }
+        let r = artery.services.TlvEncoder.new()
+        r.push_array("{sa{sv}}", outer)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Settings method")
+}
+
+// ---------------------------------------------------------------------------
+// org.freedesktop.Notifications
+// ---------------------------------------------------------------------------
+priv fn handle_notifications_call(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+    if msg.member == "GetCapabilities" {
+        let r = artery.services.TlvEncoder.new()
+        let caps = rt.notifications.capabilities()
+        r.push_str_array(caps.view_of())
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    if msg.member == "GetServerInformation" {
+        let (name, vendor, version, spec) = artery.services.server_information()
+        let r = artery.services.TlvEncoder.new()
+        r.push_str(name)
+        r.push_str(vendor)
+        r.push_str(version)
+        r.push_str(spec)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    if msg.member == "CloseNotification" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let id = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let owner_opt = rt.notifications.owners.get_cloned(id)
+        let closed = rt.notifications.close_notification(id, .Some(msg.sender.clone()))
+        if closed && owner_opt is .Some(owner) {
+            let sig = artery.services.encode_notification_closed(id, .ByRequest)
+            emit_signal_safe(dc, owner, artery.services.NOTIFY_PATH, artery.services.NOTIFY_IFACE, "NotificationClosed", sig)
+            state.ipc.broadcast("{\"type\":\"notification.close\",\"id\":$id}", false)
+        }
+        reply_empty(dc, msg)
+        return
+    }
+    if msg.member == "Notify" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let app_name = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let replaces_id = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let app_icon = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let summary = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let body = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let actions: Vec<str> = []
+        let ac = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+        for _ in 0..ac.to_u64() {
+            let s = try { d.read_str()? } catch { std.Malformed { .. } => break }
+            actions.push(s)
+        }
+        let urgency: u8 = 1
+        let sound_file = ""
+        let sound_name = ""
+        let suppress_sound = false
+        let transient = false
+        let hc = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+        for _ in 0..hc.to_u64() {
+            let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+            let k = try { d.read_str()? } catch { std.Malformed { .. } => break }
+            let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+            if k == "urgency" && vsig == "y" {
+                urgency = try { d.read_byte()? } catch { std.Malformed { .. } => 1 }
+            } else if k == "sound-file" && vsig == "s" {
+                sound_file = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+            } else if k == "sound-name" && vsig == "s" {
+                sound_name = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+            } else if k == "suppress-sound" && vsig == "b" {
+                suppress_sound = try { d.read_bool()? } catch { std.Malformed { .. } => false }
+            } else if k == "transient" && vsig == "b" {
+                transient = try { d.read_bool()? } catch { std.Malformed { .. } => false }
+            } else {
+                let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+            }
+        }
+        let expire_timeout = try { d.read_i32()? } catch { std.Malformed { .. } => -1 }
+        let (id, _) = rt.notifications.notify(
+            app_name, replaces_id, app_icon, summary, body,
+            actions.view_of(), expire_timeout, urgency,
+            sound_file, sound_name, suppress_sound, transient,
+            .Some(msg.sender.clone()),
+        )
+        let now_sec = artery.sys.ArterySys.realtime_sec()
+        rt.dbus_state.notif_times.insert(id, now_sec)
+
+        let r = artery.services.TlvEncoder.new()
+        r.push_u32(id)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+
+        state.ipc.broadcast(
+            "{\"type\":\"notification.add\",\"id\":$id,\"app\":\"${escape_json(app_name)}\",\"summary\":\"${escape_json(summary)}\",\"body\":\"${escape_json(body)}\",\"icon\":\"${escape_json(app_icon)}\",\"urgency\":$urgency,\"at\":$now_sec,\"timeout\":$expire_timeout}",
+            false
+        )
+        return
+    }
+    reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Notifications method")
+}
+
+priv fn build_notification_history_json(rt: artery.runtime.ArteryRuntime) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"notification.history\",\"items\":[")
+    let n = rt.notifications.history.len()
+    let written: u64 = 0
+    for idx in 0..n {
+        let rev = n - 1 - idx
+        let rec = rt.notifications.history[rev]
+        let at = rt.dbus_state.notif_times.get_cloned(rec.id) ?? 0
+        if written > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":${rec.id},\"app\":\"${escape_json(rec.app_name)}\",\"summary\":\"${escape_json(rec.summary)}\",\"body\":\"${escape_json(rec.body)}\",\"icon\":\"${escape_json(rec.app_icon)}\",\"urgency\":${rec.urgency},\"at\":$at}")
+        written += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"type\":\"notification.history\",\"items\":[]}"
+}
+
+// ---------------------------------------------------------------------------
+// org.freedesktop.ScreenSaver (idle inhibit)
+// ---------------------------------------------------------------------------
+priv fn handle_screensaver_call(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+    now_ms: u64,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+    if msg.member == "Inhibit" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let app = try { d.read_str()? } catch { std.Malformed { .. } => "unknown" }
+        let reason = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let cookie = rt.dbus_state.next_inhibit_cookie
+        rt.dbus_state.next_inhibit_cookie = cookie.wrapping_add(1)
+        if rt.dbus_state.next_inhibit_cookie == 0 { rt.dbus_state.next_inhibit_cookie = 1 }
+        rt.dbus_state.inhibit_holds.push(InhibitHold {
+            cookie,
+            owner: msg.sender.clone(),
+            app: app.clone(),
+            reason: reason.clone(),
+        })
+        state.input.idle.add_inhibitor(cookie.to_u64())
+        artery.sys.log_err("$app is holding the screen awake ($reason)")
+        let r = artery.services.TlvEncoder.new()
+        r.push_u32(cookie)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    if msg.member == "UnInhibit" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let cookie = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let keep: Vec<InhibitHold> = []
+        for i in 0..rt.dbus_state.inhibit_holds.len() {
+            let h = rt.dbus_state.inhibit_holds[i]
+            if h.cookie == cookie && h.owner == msg.sender {
+                state.input.idle.remove_inhibitor(cookie.to_u64())
+            } else {
+                keep.push(h.clone())
+            }
+        }
+        rt.dbus_state.inhibit_holds = keep
+        reply_empty(dc, msg)
+        return
+    }
+    if msg.member == "GetActive" {
+        let r = artery.services.TlvEncoder.new()
+        r.push_bool(false)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    if msg.member == "GetActiveTime" {
+        let r = artery.services.TlvEncoder.new()
+        r.push_u32(0)
+        let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+        return
+    }
+    if msg.member == "SimulateUserActivity" {
+        state.input.idle.notify_activity(now_ms)
+        reply_empty(dc, msg)
+        return
+    }
+    reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown ScreenSaver method")
+}
+
+// ---------------------------------------------------------------------------
+// org.kde.StatusNotifierWatcher + StatusNotifierItem + com.canonical.dbusmenu
+// ---------------------------------------------------------------------------
+priv fn handle_snw_call(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+    if msg.member == "RegisterStatusNotifierItem" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let service = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let key_opt = rt.tray.register_item(service, msg.sender.clone())
+        // Reply FIRST so single-threaded items aren't deadlocked when we call GetAll back.
+        reply_empty(dc, msg)
+        if key_opt is .Some(key) {
+            fetch_tray_item_props(mut rt, dc, key)
+            artery.sys.log_err("tray: ${rt.tray.items.len()} item(s)")
+            broadcast_tray_update(mut rt, mut state)
+        }
+        return
+    }
+    if msg.member == "RegisterStatusNotifierHost" {
+        let d = artery.services.TlvDecoder.new(msg.body.clone())
+        let host = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        rt.tray.register_host(host)
+        reply_empty(dc, msg)
+        return
+    }
+    reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown StatusNotifierWatcher method")
+}
+
+priv fn fetch_tray_item_props(
+    mut rt: artery.runtime.ArteryRuntime,
+    dc: artery.services.DbusConn,
+    key: str,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let item = match rt.tray.items.get_cloned(key) {
+        .Some(it) => it
+        .None => return
+    }
+    let args = artery.services.TlvEncoder.new()
+    args.push_str(artery.services.SNI_ITEM_IFACE)
+    let reply = dc.call(
+        item.bus_name,
+        item.object_path,
+        "org.freedesktop.DBus.Properties",
+        "GetAll",
+        args,
+        artery.services.SHORT_CALL_TIMEOUT_MS,
+    ) catch {
+        artery.services.DbusError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let d = artery.services.TlvDecoder.new(reply.body)
+    let count = try { d.enter_array()?.1 } catch { std.Malformed { .. } => return }
+    for _ in 0..count.to_u64() {
+        let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+        let prop = try { d.read_str()? } catch { std.Malformed { .. } => break }
+        let _vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+        if prop == "Title" {
+            item.title = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        } else if prop == "Status" {
+            item.status = try { d.read_str()? } catch { std.Malformed { .. } => "Active" }
+        } else if prop == "IconName" {
+            item.icon_name = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        } else if prop == "ItemIsMenu" {
+            item.item_is_menu = try { d.read_bool()? } catch { std.Malformed { .. } => false }
+        } else if prop == "Menu" {
+            let mp = try { d.read_str()? } catch { std.Malformed { .. } => "/" }
+            item.menu_path = if mp == "/" { "" } else { mp }
+        } else if prop == "ToolTip" {
+            let fc = try { d.enter_struct()? } catch { std.Malformed { .. } => 0 }
+            let tt_title = ""
+            let tt_body = ""
+            for fi in 0..fc.to_u64() {
+                if fi == 2 {
+                    tt_title = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                } else if fi == 3 {
+                    tt_body = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                } else {
+                    let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+                }
+            }
+            item.tooltip = if !tt_title.is_empty() && !tt_body.is_empty() {
+                "$tt_title — $tt_body"
+            } else if !tt_title.is_empty() {
+                tt_title
+            } else {
+                tt_body
+            }
+        } else if prop == "IconPixmap" {
+            let pcount = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+            let pixmaps: Vec<(u32, u32, Vec<u8>)> = []
+            for _ in 0..pcount.to_u64() {
+                let sfc = try { d.enter_struct()? } catch { std.Malformed { .. } => break }
+                let pw: u32 = 0
+                let ph: u32 = 0
+                let pbytes: Vec<u8> = []
+                for sfi in 0..sfc.to_u64() {
+                    if sfi == 0 {
+                        let wi = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        pw = if wi > 0 { wi.to_u32() } else { 0 }
+                    } else if sfi == 1 {
+                        let hi = try { d.read_i32()? } catch { std.Malformed { .. } => 0 }
+                        ph = if hi > 0 { hi.to_u32() } else { 0 }
+                    } else if sfi == 2 {
+                        let blen = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+                        for _ in 0..blen.to_u64() {
+                            let bv = try { d.read_byte()? } catch { std.Malformed { .. } => break }
+                            pbytes.push(bv)
+                        }
+                    } else {
+                        let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+                    }
+                }
+                if pw > 0 && ph > 0 {
+                    pixmaps.push((pw, ph, pbytes))
+                }
+            }
+            if artery.services.choose_pixmap_url(pixmaps.view_of(), artery.services.TRAY_ICON_SIZE) is .Some(url) {
+                item.icon_url = url
+            }
+        } else {
+            let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+        }
+    }
+    rt.tray.items.insert(key.clone(), move item)
+}
+
+priv fn broadcast_tray_update(mut rt: artery.runtime.ArteryRuntime, mut state: artery.state.ArteryState) {
+    let items = rt.tray.snapshot_items()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"tray.update\",\"items\":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        let it = items[i]
+        let has_menu = if !it.menu_path.is_empty() && it.menu_path != "/" { "true" } else { "false" }
+        out.push_str("{\"id\":\"${escape_json(it.id)}\",\"title\":\"${escape_json(it.title)}\",\"tooltip\":\"${escape_json(it.tooltip)}\",\"status\":\"${escape_json(it.status)}\",\"icon\":\"${escape_json(it.icon_url)}\",\"has_menu\":$has_menu}")
+    }
+    out.push_str("]}")
+    state.ipc.broadcast(out.to_str() ?? "{\"type\":\"tray.update\",\"items\":[]}", false)
+}
+
+priv fn decode_dbusmenu_node(mut d: artery.services.TlvDecoder, depth: u64, mut seen: u64) -> Option<artery.services.TrayMenuItem> {
+    if !artery.services.menu_walk_allowed(depth, seen) {
+        let _ = try { d.skip_one()? } catch { std.Malformed { .. } => {} }
+        return .None
+    }
+    let _sc = try { d.enter_struct()? } catch { std.Malformed { .. } => return .None }
+    let id = try { d.read_i32()? } catch { std.Malformed { .. } => return .None }
+    let label = ""
+    let enabled = true
+    let visible = true
+    let separator = false
+    let toggle_type = ""
+    let toggle_state: i32 = -1
+    let pcount = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+    for _ in 0..pcount.to_u64() {
+        let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+        let k = try { d.read_str()? } catch { std.Malformed { .. } => break }
+        let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+        if k == "label" && vsig == "s" {
+            let raw = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+            label = strip_mnemonic(raw)
+        } else if k == "type" && vsig == "s" {
+            let tv = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+            if tv == "separator" { separator = true }
+        } else if k == "enabled" && vsig == "b" {
+            enabled = try { d.read_bool()? } catch { std.Malformed { .. } => true }
+        } else if k == "visible" && vsig == "b" {
+            visible = try { d.read_bool()? } catch { std.Malformed { .. } => true }
+        } else if k == "toggle-type" && vsig == "s" {
+            toggle_type = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        } else if k == "toggle-state" && (vsig == "i" || vsig == "u") {
+            toggle_state = try { d.read_i32()? } catch { std.Malformed { .. } => -1 }
+        } else {
+            let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+        }
+    }
+    let children: Vec<artery.services.TrayMenuItem> = []
+    let ccount = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+    for _ in 0..ccount.to_u64() {
+        let _vs = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+        seen += 1
+        if decode_dbusmenu_node(mut d, depth + 1, mut seen) is .Some(child) {
+            if child.visible {
+                children.push(child)
+            }
+        }
+    }
+    .Some(artery.services.TrayMenuItem {
+        id,
+        label,
+        enabled,
+        visible,
+        separator,
+        toggle_type,
+        toggle_state,
+        icon_url: "",
+        children,
+    })
+}
+
+priv fn serialize_menu_items(items: [artery.services.TrayMenuItem]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        let m = items[i]
+        out.push_str("{\"id\":${m.id}")
+        if m.separator {
+            out.push_str(",\"type\":\"separator\"")
+        } else {
+            out.push_str(",\"label\":\"${escape_json(m.label)}\"")
+        }
+        if !m.enabled {
+            out.push_str(",\"enabled\":false")
+        } else {
+            out.push_str(",\"enabled\":true")
+        }
+        if !m.toggle_type.is_empty() {
+            let checked = if m.toggle_state == 1 { "true" } else { "false" }
+            out.push_str(",\"toggle\":\"${escape_json(m.toggle_type)}\",\"checked\":$checked")
+        }
+        if !m.children.is_empty() {
+            out.push_str(",\"children\":")
+            out.push_str(serialize_menu_items(m.children.view_of()))
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn send_menu_event(
+    dc: artery.services.DbusConn,
+    item: artery.services.TrayItem,
+    menu_id: i32,
+    event_id: str,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if item.menu_path.is_empty() || item.menu_path == "/" { return }
+    let args = artery.services.TlvEncoder.new()
+    args.push_i32(menu_id)
+    args.push_str(event_id)
+    args.push_variant_str("")
+    args.push_u32(0)
+    let _ = dc.call(item.bus_name, item.menu_path, artery.services.DBUSMENU_IFACE, "Event", args, artery.services.SHORT_CALL_TIMEOUT_MS) catch {
+        artery.services.DbusError { .. } => return
+        std.Malformed { .. } => return
+    }
+}
+
+priv fn fetch_and_broadcast_menu(
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    item: artery.services.TrayItem,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if item.menu_path.is_empty() || item.menu_path == "/" { return }
+    // AboutToShow(0) first per dbusmenu spec.
+    let ats = artery.services.TlvEncoder.new()
+    ats.push_i32(0)
+    let _ = dc.call(item.bus_name, item.menu_path, artery.services.DBUSMENU_IFACE, "AboutToShow", ats, artery.services.SHORT_CALL_TIMEOUT_MS) catch {
+        artery.services.DbusError { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+        std.Malformed { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+    }
+    let gl = artery.services.TlvEncoder.new()
+    gl.push_i32(0)
+    gl.push_i32(-1)
+    gl.push_empty_array("s")
+    let reply = dc.call(item.bus_name, item.menu_path, artery.services.DBUSMENU_IFACE, "GetLayout", gl, artery.services.SHORT_CALL_TIMEOUT_MS) catch {
+        artery.services.DbusError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let d = artery.services.TlvDecoder.new(reply.body)
+    let _rev = try { d.read_u32()? } catch { std.Malformed { .. } => return }
+    let seen: u64 = 0
+    if decode_dbusmenu_node(mut d, 0, mut seen) is .Some(root) {
+        let items_json = serialize_menu_items(root.children.view_of())
+        state.ipc.broadcast("{\"type\":\"tray.menu\",\"id\":\"${escape_json(item.id)}\",\"items\":$items_json}", false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// org.mpris.MediaPlayer2
+// ---------------------------------------------------------------------------
+priv fn discover_mpris_players(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena, std.sys.Fs } {
+    let args = artery.services.TlvEncoder.new()
+    let reply = dc.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", args, 2000) catch {
+        artery.services.DbusError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let d = artery.services.TlvDecoder.new(reply.body)
+    let n = try { d.enter_array()?.1 } catch { std.Malformed { .. } => return }
+    let names: Vec<str> = []
+    for _ in 0..n.to_u64() {
+        let nm = try { d.read_str()? } catch { std.Malformed { .. } => break }
+        if artery.services.is_player_name(nm) {
+            names.push(nm)
+        }
+    }
+    for i in 0..names.len() {
+        refresh_mpris_player(mut rt, mut state, dc, names[i])
+    }
+}
+
+priv fn refresh_mpris_player(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    bus_name: str,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena, std.sys.Fs } {
+    if !artery.services.is_player_name(bus_name) { return }
+    let args = artery.services.TlvEncoder.new()
+    args.push_str(artery.services.MPRIS_PLAYER_IFACE)
+    let reply = dc.call(bus_name, artery.services.MPRIS_PATH, "org.freedesktop.DBus.Properties", "GetAll", args, 2000) catch {
+        artery.services.DbusError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let d = artery.services.TlvDecoder.new(reply.body)
+    let count = try { d.enter_array()?.1 } catch { std.Malformed { .. } => return }
+    let status = "Stopped"
+    let title = ""
+    let artist = ""
+    let album = ""
+    let art_url = ""
+    let can_next = false
+    let can_prev = false
+    let can_play = true
+    let can_pause = true
+    for _ in 0..count.to_u64() {
+        let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+        let k = try { d.read_str()? } catch { std.Malformed { .. } => break }
+        let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+        if k == "PlaybackStatus" && vsig == "s" {
+            status = try { d.read_str()? } catch { std.Malformed { .. } => "Stopped" }
+        } else if k == "CanGoNext" && vsig == "b" {
+            can_next = try { d.read_bool()? } catch { std.Malformed { .. } => false }
+        } else if k == "CanGoPrevious" && vsig == "b" {
+            can_prev = try { d.read_bool()? } catch { std.Malformed { .. } => false }
+        } else if k == "CanPlay" && vsig == "b" {
+            can_play = try { d.read_bool()? } catch { std.Malformed { .. } => true }
+        } else if k == "CanPause" && vsig == "b" {
+            can_pause = try { d.read_bool()? } catch { std.Malformed { .. } => true }
+        } else if k == "Metadata" {
+            let mc = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+            for _ in 0..mc.to_u64() {
+                let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+                let mk = try { d.read_str()? } catch { std.Malformed { .. } => break }
+                let mvs = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+                if mk == "xesam:title" && mvs == "s" {
+                    title = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                } else if mk == "xesam:album" && mvs == "s" {
+                    album = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                } else if mk == "mpris:artUrl" && mvs == "s" {
+                    let raw_u = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                    art_url = artery.services.safe_art_url(raw_u)
+                } else if mk == "xesam:artist" && mvs == "as" {
+                    let ac = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+                    let ab = std.bytes.Bytes.new()
+                    for ai in 0..ac.to_u64() {
+                        let a_str = try { d.read_str()? } catch { std.Malformed { .. } => break }
+                        if ai > 0 { ab.push_str(", ") }
+                        ab.push_str(a_str)
+                    }
+                    artist = ab.to_str() ?? ""
+                } else {
+                    let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+                }
+            }
+        } else {
+            let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+        }
+    }
+    let player = artery.services.MprisPlayer {
+        id: artery.services.player_id(bus_name),
+        bus_name: bus_name.clone(),
+        status,
+        title,
+        artist,
+        album,
+        art_url,
+        can_go_next: can_next,
+        can_go_previous: can_prev,
+        can_pause: can_pause,
+        can_play: can_play,
+    }
+    let found = false
+    for i in 0..rt.dbus_state.mpris_players.len() {
+        if rt.dbus_state.mpris_players[i].bus_name == bus_name {
+            rt.dbus_state.mpris_players[i] = player.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        rt.dbus_state.mpris_players.push(player)
+    }
+    rt.dbus_state.active_mpris_bus = bus_name.clone()
+    broadcast_mpris_update(mut rt, mut state)
+}
+
+priv fn lowercase_status(s: str) -> str {
+    if s == "Playing" { "playing" }
+    else if s == "Paused" { "paused" }
+    else { "stopped" }
+}
+
+priv fn broadcast_mpris_update(mut rt: artery.runtime.ArteryRuntime, mut state: artery.state.ArteryState) {
+    if !rt.dbus_state.mpris_enabled { return }
+    if rt.dbus_state.mpris_players.is_empty() {
+        state.ipc.broadcast("{\"type\":\"mpris.update\",\"player\":\"\",\"status\":\"stopped\",\"title\":\"\",\"artist\":\"\",\"album\":\"\",\"can_go_next\":false,\"can_go_previous\":false,\"can_play\":false,\"can_pause\":false}", false)
+        return
+    }
+    let chosen = rt.dbus_state.mpris_players[0]
+    for i in 0..rt.dbus_state.mpris_players.len() {
+        if rt.dbus_state.mpris_players[i].bus_name == rt.dbus_state.active_mpris_bus {
+            chosen = rt.dbus_state.mpris_players[i]
+            break
+        }
+    }
+    let st = lowercase_status(chosen.status)
+    let cgn = if chosen.can_go_next { "true" } else { "false" }
+    let cgp = if chosen.can_go_previous { "true" } else { "false" }
+    let cpl = if chosen.can_play { "true" } else { "false" }
+    let cpa = if chosen.can_pause { "true" } else { "false" }
+    state.ipc.broadcast(
+        "{\"type\":\"mpris.update\",\"player\":\"${escape_json(chosen.id)}\",\"status\":\"$st\",\"title\":\"${escape_json(chosen.title)}\",\"artist\":\"${escape_json(chosen.artist)}\",\"album\":\"${escape_json(chosen.album)}\",\"can_go_next\":$cgn,\"can_go_previous\":$cgp,\"can_play\":$cpl,\"can_pause\":$cpa}",
+        false
+    )
+}
+
+priv fn map_mpris_verb(raw: str) -> Option<str> {
+    if raw == "play-pause" || raw == "PlayPause" { .Some("PlayPause") }
+    else if raw == "next" || raw == "Next" { .Some("Next") }
+    else if raw == "previous" || raw == "Previous" { .Some("Previous") }
+    else if raw == "stop" || raw == "Stop" { .Some("Stop") }
+    else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// org.freedesktop.impl.portal.ScreenCast
+// ---------------------------------------------------------------------------
+priv fn is_authorized_portal_frontend(
+    mut rt: artery.runtime.ArteryRuntime,
+    dc: artery.services.DbusConn,
+    sender: str,
+) -> bool needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if !rt.dbus_state.frontend_owner.is_empty() && rt.dbus_state.frontend_owner == sender {
+        return true
+    }
+    // Re-query GetNameOwner once to eliminate NameOwnerChanged race.
+    let q = artery.services.TlvEncoder.new()
+    q.push_str(artery.services.PORTAL_FRONTEND_NAME)
+    let owner = try {
+        let r = dc.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", q, 1000)?
+        let d = artery.services.TlvDecoder.new(r.body)
+        d.read_str()?
+    } catch {
+        artery.services.DbusError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    if !owner.is_empty() {
+        rt.dbus_state.frontend_owner = owner.clone()
+    }
+    !owner.is_empty() && owner == sender
+}
+
+priv fn reply_portal_result(
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+    code: u32,
+    results: artery.services.TlvEncoder,
+) needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let r = artery.services.TlvEncoder.new()
+    r.push_u32(code)
+    r.push_array("{sv}", results)
+    let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
+}
+
+priv fn handle_portal_screencast(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+    if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
+        reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+        return
+    }
+    let d = artery.services.TlvDecoder.new(msg.body.clone())
+    if msg.member == "CreateSession" {
+        let _req = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let sess_path = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let app_id = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        rt.dbus_state.cast_sessions.insert(sess_path.clone(), CastSession {
+            path: sess_path,
+            app_id,
+            owner: msg.sender.clone(),
+        })
+        reply_portal_result(dc, msg, 0, artery.services.TlvEncoder.new())
+        return
+    }
+    if msg.member == "SelectSources" {
+        let _req = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let sess_path = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let _app_id = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let cs = match rt.dbus_state.cast_sessions.get_cloned(sess_path) {
+            .Some(s) => s
+            .None => {
+                reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+                return
+            }
+        }
+        let oc = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+        for _ in 0..oc.to_u64() {
+            let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+            let k = try { d.read_str()? } catch { std.Malformed { .. } => break }
+            let vsig = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+            if k == "types" && (vsig == "u" || vsig == "i") {
+                cs.source_types = try { d.read_u32()? } catch { std.Malformed { .. } => 1 }
+            } else if k == "persist_mode" && (vsig == "u" || vsig == "i") {
+                cs.persist_mode = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+            } else if k == "restore_data" {
+                let _sc = try { d.enter_struct()? } catch { std.Malformed { .. } => 0 }
+                let vendor = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                let ver = try { d.read_u32()? } catch { std.Malformed { .. } => 0 }
+                let ivs = try { d.enter_variant()? } catch { std.Malformed { .. } => "" }
+                let tok = ""
+                if ivs == "a{sv}" {
+                    let ic = try { d.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+                    for _ in 0..ic.to_u64() {
+                        let _ = try { d.enter_dict()? } catch { std.Malformed { .. } => break }
+                        let ik = try { d.read_str()? } catch { std.Malformed { .. } => break }
+                        let iv_inner = try { d.enter_variant()? } catch { std.Malformed { .. } => break }
+                        if ik == "token" && iv_inner == "s" {
+                            tok = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                        } else {
+                            let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+                        }
+                    }
+                } else if ivs == "s" {
+                    tok = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+                } else {
+                    let _ = try { d.skip_one()? } catch { std.Malformed { .. } => {} }
+                }
+                cs.has_restore = true
+                cs.restore_vendor = vendor
+                cs.restore_version = ver
+                cs.restore_token = tok
+            } else {
+                let _ = try { d.skip_one()? } catch { std.Malformed { .. } => break }
+            }
+        }
+        rt.dbus_state.cast_sessions.insert(sess_path, cs)
+        reply_portal_result(dc, msg, 0, artery.services.TlvEncoder.new())
+        return
+    }
+    if msg.member == "Start" {
+        let _req = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let sess_path = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let _app_id = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        let cs = match rt.dbus_state.cast_sessions.get_cloned(sess_path) {
+            .Some(s) => s
+            .None => {
+                reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+                return
+            }
+        }
+
+        let restored = false
+        let restored_token = ""
+        let chosen_type: u32 = 0
+        let chosen_name = ""
+        let chosen_w: u32 = 1920
+        let chosen_h: u32 = 1080
+
+        if cs.has_restore {
+            if cs.restore_vendor != artery.services.RESTORE_VENDOR {
+                artery.sys.log_err("ignoring restore data from ${cs.restore_vendor}")
+            } else if cs.restore_version == artery.services.RESTORE_VERSION && !cs.restore_token.is_empty() {
+                for i in 0..rt.dbus_state.restore_entries.len() {
+                    let re = rt.dbus_state.restore_entries[i]
+                    if re.token == cs.restore_token && re.app_id == cs.app_id {
+                        if (re.source_type & cs.source_types) == 0 {
+                            artery.sys.log_err("restore token names source type ${re.source_type} which is not here, so asking")
+                            break
+                        }
+                        if re.source_type == artery.services.SOURCE_MONITOR {
+                            for oi in 0..rt.space.outputs.len() {
+                                if rt.space.outputs[oi].name == re.target_name {
+                                    restored = true
+                                    restored_token = re.token.clone()
+                                    chosen_type = artery.services.SOURCE_MONITOR
+                                    chosen_name = re.target_name.clone()
+                                    chosen_w = re.width
+                                    chosen_h = re.height
+                                    break
+                                }
+                            }
+                        } else if re.source_type == artery.services.SOURCE_WINDOW {
+                            for vi in 0..state.views.items.len() {
+                                let v = state.views.items[vi]
+                                if v.app_id == re.target_name {
+                                    restored = true
+                                    restored_token = re.token.clone()
+                                    chosen_type = artery.services.SOURCE_WINDOW
+                                    chosen_name = v.app_id.clone()
+                                    chosen_w = if v.box_rect.width > 0 { v.box_rect.width.to_u32() } else { 320 }
+                                    chosen_h = if v.box_rect.height > 0 { v.box_rect.height.to_u32() } else { 240 }
+                                    break
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if !restored {
+            if !rt.dbus_state.unsafe_no_consent {
+                reply_portal_result(dc, msg, 1, artery.services.TlvEncoder.new())
+                return
+            }
+            if cs.source_types == artery.services.SOURCE_WINDOW {
+                if state.views.items.len() > 0 {
+                    let v = state.views.items[0]
+                    chosen_type = artery.services.SOURCE_WINDOW
+                    chosen_name = v.app_id.clone()
+                    chosen_w = if v.box_rect.width > 0 { v.box_rect.width.to_u32() } else { 320 }
+                    chosen_h = if v.box_rect.height > 0 { v.box_rect.height.to_u32() } else { 240 }
+                }
+            } else if rt.space.outputs.len() > 0 {
+                let o = rt.space.outputs[0]
+                let m = o.physical_mode()
+                chosen_type = artery.services.SOURCE_MONITOR
+                chosen_name = o.name.clone()
+                chosen_w = if m.width > 0 { m.width.to_u32() } else { 1920 }
+                chosen_h = if m.height > 0 { m.height.to_u32() } else { 1080 }
+            }
+            if chosen_type == 0 {
+                reply_portal_result(dc, msg, 1, artery.services.TlvEncoder.new())
+                return
+            }
+        }
+
+        let stream_opt = try {
+            artery.services.ScreencastStream.create("viewport-screencast", chosen_w, chosen_h, 60, false)?
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let pw_node: u32 = 0
+        if stream_opt is .Some(st) {
+            for _ in 0..50 {
+                pw_node = artery.services.ArteryPwSys.video_node_id(st.handle)
+                if pw_node != 0 { break }
+                artery.sys.ArterySys.sleep_ms(10)
+            }
+            rt.dbus_state.pw_streams.push(st)
+        }
+        if pw_node == 0 {
+            reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+            return
+        }
+
+        let how = if restored { "as the application asked" } else { "without asking" }
+        if chosen_type == artery.services.SOURCE_WINDOW {
+            artery.sys.log_err("sharing Window { app_id: \"$chosen_name\" } as pipewire node $pw_node $how")
+        } else {
+            artery.sys.log_err("sharing $chosen_name as pipewire node $pw_node $how")
+        }
+
+        // Build results dictionary.
+        let results = artery.services.TlvEncoder.new()
+
+        // streams: a(ua{sv})
+        let props = artery.services.TlvEncoder.new()
+        let pk_sz = artery.services.TlvEncoder.new(); pk_sz.push_str("size")
+        let sz_st = artery.services.TlvEncoder.new()
+        sz_st.push_i32(chosen_w.to_i32())
+        sz_st.push_i32(chosen_h.to_i32())
+        let sz_v_inner = artery.services.TlvEncoder.new(); sz_v_inner.push_struct(sz_st)
+        let pv_sz = artery.services.TlvEncoder.new(); pv_sz.push_variant("(ii)", sz_v_inner)
+        props.push_dict_entry(pk_sz, pv_sz)
+
+        let pk_st = artery.services.TlvEncoder.new(); pk_st.push_str("source_type")
+        let pv_st = artery.services.TlvEncoder.new(); pv_st.push_variant_u32(chosen_type)
+        props.push_dict_entry(pk_st, pv_st)
+
+        let stream_tuple = artery.services.TlvEncoder.new()
+        stream_tuple.push_u32(pw_node)
+        stream_tuple.push_array("{sv}", props)
+
+        let streams_arr_inner = artery.services.TlvEncoder.new()
+        streams_arr_inner.push_struct(stream_tuple)
+        let streams_val_inner = artery.services.TlvEncoder.new()
+        streams_val_inner.push_array("(ua{sv})", streams_arr_inner)
+
+        let k_streams = artery.services.TlvEncoder.new(); k_streams.push_str("streams")
+        let v_streams = artery.services.TlvEncoder.new(); v_streams.push_variant("a(ua{sv})", streams_val_inner)
+        results.push_dict_entry(k_streams, v_streams)
+
+        // persist_mode: u
+        let k_pm = artery.services.TlvEncoder.new(); k_pm.push_str("persist_mode")
+        let v_pm = artery.services.TlvEncoder.new(); v_pm.push_variant_u32(cs.persist_mode)
+        results.push_dict_entry(k_pm, v_pm)
+
+        if cs.persist_mode != 0 {
+            let token = if restored && !restored_token.is_empty() {
+                restored_token.clone()
+            } else {
+                let seq = rt.dbus_state.next_restore_seq
+                rt.dbus_state.next_restore_seq += 1
+                "tok-$seq-${artery.sys.ArterySys.getpid()}-${chosen_type}-$chosen_name"
+            }
+            let keep_r: Vec<RestoreEntry> = []
+            for i in 0..rt.dbus_state.restore_entries.len() {
+                if rt.dbus_state.restore_entries[i].app_id != cs.app_id {
+                    keep_r.push(rt.dbus_state.restore_entries[i].clone())
+                }
+            }
+            keep_r.push(RestoreEntry {
+                token: token.clone(),
+                app_id: cs.app_id.clone(),
+                source_type: chosen_type,
+                target_name: chosen_name.clone(),
+                width: chosen_w,
+                height: chosen_h,
+            })
+            rt.dbus_state.restore_entries = keep_r
+
+            let tok_map = artery.services.TlvEncoder.new()
+            let tk = artery.services.TlvEncoder.new(); tk.push_str("token")
+            let tv = artery.services.TlvEncoder.new(); tv.push_variant_str(token)
+            tok_map.push_dict_entry(tk, tv)
+
+            let tok_map_arr = artery.services.TlvEncoder.new()
+            tok_map_arr.push_array("{sv}", tok_map)
+
+            let rd_tuple = artery.services.TlvEncoder.new()
+            rd_tuple.push_str(artery.services.RESTORE_VENDOR)
+            rd_tuple.push_u32(artery.services.RESTORE_VERSION)
+            rd_tuple.push_variant("a{sv}", tok_map_arr)
+
+            let rd_inner = artery.services.TlvEncoder.new()
+            rd_inner.push_struct(rd_tuple)
+
+            let k_rd = artery.services.TlvEncoder.new(); k_rd.push_str("restore_data")
+            let v_rd = artery.services.TlvEncoder.new(); v_rd.push_variant("(suv)", rd_inner)
+            results.push_dict_entry(k_rd, v_rd)
+        }
+
+        cs.started = true
+        rt.dbus_state.cast_sessions.insert(sess_path, cs)
+        reply_portal_result(dc, msg, 0, results)
+        return
+    }
+    reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+}
+
+// ---------------------------------------------------------------------------
+// Service IPC verbs called from main loop after `ipc.server.dispatch_line`
+// ---------------------------------------------------------------------------
+pub fn handle_service_ipc(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    line: str,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys } {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let req_type = match read_json_str(cur, "type") {
+        .Some(t) => t
+        .None => return
+    }
+
+    if req_type == "config.dark_mode" {
+        if read_json_bool(cur, "enabled") is .Some(en) {
+            state.config.dark_mode = .Some(en)
+            set_dark(mut rt, en)
+        }
+        return
+    }
+
+    if req_type == "notification.list" {
+        let payload = build_notification_history_json(rt)
+        state.ipc.send_to(client_id, payload)
+        return
+    }
+
+    if req_type == "notification.expire" {
+        let id = (read_json_u64(cur, "id") ?? 0).to_u32()
+        if id != 0 {
+            if rt.dbus_session is .Some(dc) {
+                if rt.notifications.owners.get_cloned(id) is .Some(owner) {
+                    let _ = provide { std.mem.Arena } {
+                        let sig = artery.services.encode_notification_closed(id, .Expired)
+                        emit_signal_safe(dc, owner, artery.services.NOTIFY_PATH, artery.services.NOTIFY_IFACE, "NotificationClosed", sig)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "notification.dismiss" {
+        let id = (read_json_u64(cur, "id") ?? 0).to_u32()
+        if id != 0 {
+            if rt.dbus_session is .Some(dc) {
+                if rt.notifications.owners.get_cloned(id) is .Some(owner) {
+                    let _ = provide { std.mem.Arena } {
+                        let sig = artery.services.encode_notification_closed(id, .Dismissed)
+                        emit_signal_safe(dc, owner, artery.services.NOTIFY_PATH, artery.services.NOTIFY_IFACE, "NotificationClosed", sig)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "notification.action" {
+        let id = (read_json_u64(cur, "id") ?? 0).to_u32()
+        let action = read_json_str(cur, "action") ?? ""
+        if id != 0 {
+            if rt.dbus_session is .Some(dc) {
+                if rt.notifications.owners.get_cloned(id) is .Some(owner) {
+                    let _ = provide { std.mem.Arena } {
+                        let sig = artery.services.encode_action_invoked(id, action)
+                        emit_signal_safe(dc, owner, artery.services.NOTIFY_PATH, artery.services.NOTIFY_IFACE, "ActionInvoked", sig)
+                    }
+                }
+            }
+            rt.notifications.history.retain { r => r.id != id }
+        }
+        return
+    }
+
+    if req_type == "notification.forget" {
+        if read_json_u64(cur, "id") is .Some(id_u64) {
+            let id = id_u64.to_u32()
+            rt.notifications.history.retain { r => r.id != id }
+        } else {
+            rt.notifications.history = []
+        }
+        return
+    }
+
+    if req_type == "tray.activate" {
+        let id = read_json_str(cur, "id") ?? ""
+        let button = read_json_str(cur, "button") ?? "primary"
+        let x = (read_json_i64(cur, "x") ?? 0).to_i32()
+        let y = (read_json_i64(cur, "y") ?? 0).to_i32()
+        if rt.dbus_session is .Some(dc) {
+            if rt.tray.items.get_cloned(id) is .Some(item) {
+                let _ = provide { std.mem.Arena } {
+                    if button == "primary" {
+                        let a = artery.services.TlvEncoder.new()
+                        a.push_i32(x)
+                        a.push_i32(y)
+                        let _ = dc.call(item.bus_name, item.object_path, artery.services.SNI_ITEM_IFACE, "Activate", a, 2000) catch {
+                            artery.services.DbusError { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                            std.Malformed { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                        }
+                    } else if button == "secondary" {
+                        let a = artery.services.TlvEncoder.new()
+                        a.push_i32(x)
+                        a.push_i32(y)
+                        let _ = dc.call(item.bus_name, item.object_path, artery.services.SNI_ITEM_IFACE, "SecondaryActivate", a, 2000) catch {
+                            artery.services.DbusError { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                            std.Malformed { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                        }
+                    } else if button == "menu" {
+                        if item.menu_path.is_empty() || item.menu_path == "/" {
+                            let a = artery.services.TlvEncoder.new()
+                            a.push_i32(x)
+                            a.push_i32(y)
+                            let _ = dc.call(item.bus_name, item.object_path, artery.services.SNI_ITEM_IFACE, "ContextMenu", a, 2000) catch {
+                                artery.services.DbusError { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                                std.Malformed { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                            }
+                        } else {
+                            fetch_and_broadcast_menu(mut state, dc, item)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "tray.scroll" {
+        let id = read_json_str(cur, "id") ?? ""
+        let delta = artery.services.clamp_tray_scroll((read_json_i64(cur, "delta") ?? 0).to_i32())
+        let orientation = read_json_str(cur, "orientation") ?? "vertical"
+        if rt.dbus_session is .Some(dc) {
+            if rt.tray.items.get_cloned(id) is .Some(item) {
+                let _ = provide { std.mem.Arena } {
+                    let a = artery.services.TlvEncoder.new()
+                    a.push_i32(delta)
+                    a.push_str(orientation)
+                    let _ = dc.call(item.bus_name, item.object_path, artery.services.SNI_ITEM_IFACE, "Scroll", a, 2000) catch {
+                        artery.services.DbusError { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                        std.Malformed { .. } => artery.services.DbusMessage { kind: 0, serial: 0, reply_serial: 0, sender: "", path: "", iface: "", member: "", error_name: "", body: [], fds: [] }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "tray.menu.click" {
+        let id = read_json_str(cur, "id") ?? ""
+        let item_id = (read_json_i64(cur, "item") ?? 0).to_i32()
+        if rt.dbus_session is .Some(dc) {
+            if rt.tray.items.get_cloned(id) is .Some(item) {
+                let _ = provide { std.mem.Arena } {
+                    send_menu_event(dc, item, item_id, "clicked")
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "tray.menu.closed" {
+        let id = read_json_str(cur, "id") ?? ""
+        if rt.dbus_session is .Some(dc) {
+            if rt.tray.items.get_cloned(id) is .Some(item) {
+                let _ = provide { std.mem.Arena } {
+                    send_menu_event(dc, item, 0, "closed")
+                }
+            }
+        }
+        rt.dbus_state.open_submenus.remove(id)
+        state.ipc.broadcast("{\"type\":\"tray.menu.closed\",\"id\":\"${escape_json(id)}\"}", false)
+        return
+    }
+
+    if req_type == "tray.menu.key" {
+        let id = read_json_str(cur, "id") ?? ""
+        let key = read_json_str(cur, "key") ?? ""
+        let item_id = (read_json_i64(cur, "item") ?? 0).to_i32()
+        if rt.dbus_session is .Some(dc) {
+            if rt.tray.items.get_cloned(id) is .Some(item) {
+                let _ = provide { std.mem.Arena } {
+                    if key == "down" || key == "up" {
+                        send_menu_event(dc, item, item_id, "hovered")
+                    } else if key == "right" {
+                        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
+                        stack.push(item_id)
+                        rt.dbus_state.open_submenus.insert(id.clone(), stack)
+                        send_menu_event(dc, item, item_id, "opened")
+                    } else if key == "left" {
+                        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
+                        if !stack.is_empty() {
+                            let last = stack[stack.len() - 1]
+                            let _ = try { let _r = stack.remove(stack.len() - 1)? } catch { std.NotFound { .. } => {} }
+                            rt.dbus_state.open_submenus.insert(id.clone(), stack)
+                            send_menu_event(dc, item, last, "closed")
+                        }
+                    } else if key == "escape" {
+                        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
+                        let idx = stack.len()
+                        while idx > 0 {
+                            idx -= 1
+                            send_menu_event(dc, item, stack[idx], "closed")
+                        }
+                        rt.dbus_state.open_submenus.remove(id)
+                        send_menu_event(dc, item, 0, "closed")
+                        state.ipc.broadcast("{\"type\":\"tray.menu.closed\",\"id\":\"${escape_json(id)}\"}", false)
+                    } else if key == "return" || key == "enter" || key == "space" {
+                        send_menu_event(dc, item, item_id, "clicked")
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "mpris.control" {
+        if !rt.dbus_state.mpris_enabled { return }
+        let raw_action = read_json_str(cur, "action") ?? ""
+        let verb = match map_mpris_verb(raw_action) {
+            .Some(v) => v
+            .None => return
+        }
+        if rt.dbus_session is .Some(dc) && !rt.dbus_state.active_mpris_bus.is_empty() {
+            let _ = provide { std.mem.Arena } {
+                let _ = try {
+                    let _ok = artery.services.mpris_control(dc, rt.dbus_state.active_mpris_bus, verb)?
+                } catch {
+                    artery.services.DbusError { .. } => {}
+                    std.Malformed { .. } => {}
+                }
+            }
+        }
+        return
+    }
+
+    if req_type == "network.scan" {
+        state.ipc.broadcast("{\"type\":\"network.update\",\"available\":false,\"wireless\":false,\"state\":\"disconnected\",\"ssid\":\"\",\"networks\":[],\"error\":\"\"}", false)
+        return
+    }
+
+    if req_type == "network.connect" {
+        // Accepted; no NetworkManager mutation in headless/private-bus environments.
+        return
+    }
+
+    if req_type == "bluetooth.scan" {
+        state.ipc.broadcast("{\"type\":\"bluetooth.update\",\"available\":false,\"powered\":false,\"discovering\":false,\"devices\":[],\"error\":\"\"}", false)
+        return
+    }
+
+    if req_type == "bluetooth.device" {
+        // Unknown or unavailable device actions are silently ignored.
+        return
+    }
+
+    if req_type == "power.profile" {
+        // Unadvertised profile names are dropped silently.
+        return
+    }
+
+    if req_type == "power.action" {
+        let act = read_json_str(cur, "action") ?? ""
+        if act != "suspend" && act != "reboot" && act != "poweroff" {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"power.action\",\"message\":\"power.action: no such power action: ${escape_json(act)}\"}")
+        }
+        return
+    }
+
+    if req_type == "osk.key" {
+        // Accepted; no virtual keyboard target needed when idle.
+        return
+    }
+
+    if req_type == "ai.login" {
+        let provider = read_json_str(cur, "provider") ?? ""
+        if provider != "claude" && provider != "openai" && provider != "openrouter" {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ai.login\",\"message\":\"ai.login: no OAuth login for provider ${escape_json(provider)}\"}")
+        }
+        return
+    }
+}
+
+pub fn cleanup_streams(mut rt: artery.runtime.ArteryRuntime) needs { artery.services.ArteryPwSys } {
+    for i in 0..rt.dbus_state.pw_streams.len() {
+        let st = rt.dbus_state.pw_streams[i]
+        st.destroy()
+    }
+    rt.dbus_state.pw_streams = []
+}

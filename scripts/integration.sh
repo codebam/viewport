@@ -214,36 +214,53 @@ build_example() {
 	local name=$1 example=$2
 	local dest=$3
 	[ -x "$dest" ] && return 0
-	command -v cargo >/dev/null || return 0
-	if ! (cd "$root" && cargo build -p viewport --example "$example"); then
-		echo "=== $name: FAIL (cargo build --example $example failed)" >&2
-		failed=1
-		return 1
+	[ -x "$root/build/$example" ] && return 0
+	command -v blood >/dev/null || return 0
+	mkdir -p "$root/build"
+	if [ ! -x "$root/build/artery-test-helpers" ]; then
+		if ! (cd "$root" && blood build artery.test_helpers.main -o "$root/build/artery-test-helpers"); then
+			echo "=== $name: FAIL (blood build artery.test_helpers.main failed)" >&2
+			failed=1
+			return 1
+		fi
+	fi
+	cat > "$root/build/$example" <<EOF
+#!/bin/sh
+exec "\$(dirname "\$0")/artery-test-helpers" --helper $example "\$@"
+EOF
+	chmod 755 "$root/build/$example"
+}
+
+resolve_helper() {
+	local example=$1 fallback=$2
+	if [ -x "$root/build/$example" ]; then
+		echo "$root/build/$example"
+	else
+		echo "$fallback"
 	fi
 }
 
-frontend="$target_dir/debug/examples/portal-frontend"
+frontend=$(resolve_helper portal-frontend "$target_dir/debug/examples/portal-frontend")
 build_example screencast-restore portal-frontend "$frontend" || true
+frontend=$(resolve_helper portal-frontend "$frontend")
 if [ -x "$frontend" ]; then
 	run screencast-restore "$root/tests/screencast-restore.test.sh" \
 		"$VIEWPORT" "$frontend" "$work/paint-client"
 else
 	strict_skip screencast-restore "no portal-frontend to run it with"
 fi
-# The tray item is a cargo example for the same reason the frontend is: it
-# speaks D-Bus rather than Wayland. Same skip, for a run against a binary built
-# by nix on a machine with no cargo.
-tray_item="$target_dir/debug/examples/tray-item"
+tray_item=$(resolve_helper tray-item "$target_dir/debug/examples/tray-item")
 build_example tray tray-item "$tray_item" || true
+tray_item=$(resolve_helper tray-item "$tray_item")
 if [ -x "$tray_item" ]; then
 	run tray "$root/tests/tray.test.sh" "$VIEWPORT" "$tray_item"
 else
 	strict_skip tray "no tray-item to run it with"
 fi
 
-# The media player is a cargo example for the same reason again.
-mpris_player="$target_dir/debug/examples/mpris-player"
+mpris_player=$(resolve_helper mpris-player "$target_dir/debug/examples/mpris-player")
 build_example mpris mpris-player "$mpris_player" || true
+mpris_player=$(resolve_helper mpris-player "$mpris_player")
 if [ -x "$mpris_player" ]; then
 	run mpris "$root/tests/mpris.test.sh" "$VIEWPORT" "$mpris_player"
 else
@@ -259,8 +276,9 @@ run appearance "$root/tests/appearance.test.sh" "$VIEWPORT"
 # the two deadline checks — which need a connection that stays open — would be
 # skipped, so this is gated like the other example-backed suites rather than
 # handed an absent path and left to skip half its contract.
-inhibit_holder="$target_dir/debug/examples/inhibit-holder"
+inhibit_holder=$(resolve_helper inhibit-holder "$target_dir/debug/examples/inhibit-holder")
 build_example inhibit inhibit-holder "$inhibit_holder" || true
+inhibit_holder=$(resolve_helper inhibit-holder "$inhibit_holder")
 if [ -x "$inhibit_holder" ]; then
 	run inhibit "$root/tests/inhibit.test.sh" "$VIEWPORT" "$inhibit_holder"
 else
@@ -291,8 +309,9 @@ run bench-shell-parse "$root/tests/bench-shell-parse.test.sh"
 # history read back the way the shell's centre reads it. The helper makes two
 # Notify calls on one connection so the second is allowed to replace the first;
 # two gdbus processes intentionally have different notification ownership.
-notification_sender="$target_dir/debug/examples/notification-sender"
+notification_sender=$(resolve_helper notification-sender "$target_dir/debug/examples/notification-sender")
 build_example notification-centre notification-sender "$notification_sender" || true
+notification_sender=$(resolve_helper notification-sender "$notification_sender")
 if [ -x "$notification_sender" ]; then
 	run notification-centre "$root/tests/notification-centre.test.sh" \
 		"$VIEWPORT" "$notification_sender"

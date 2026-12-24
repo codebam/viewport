@@ -205,7 +205,7 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
     }
 }
 
-priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys } {
+priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
             print_help()
@@ -333,6 +333,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     // Connect session D-Bus when DBUS_SESSION_BUS_ADDRESS is set (fail-soft).
     rt.try_connect_dbus()
+    artery.runtime_dbus.on_dbus_connected(mut rt, mut state, cfg_path.clone())
 
     // Launch out-of-process shell when VIEWPORT_SHELL_BIN is set and shell is not disabled.
     if !opts.no_shell && state.shell.backend != .None {
@@ -345,6 +346,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     }
 
     let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    state.input.idle.notify_activity(start_ms)
     let last_vblank_ms: u64 = start_ms
     loop {
         let now_ns = artery.sys.ArterySys.monotonic_ns()
@@ -391,6 +393,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             if pair.1.contains("\"workspace.list\"") {
                 rt.apply_workspace_list(pair.1)
             }
+            artery.runtime_dbus.handle_service_ipc(mut rt, mut state, pair.0, pair.1)
         }
         state.ipc.flush_and_reap(now_ms)
 
@@ -407,9 +410,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
 
         // Poll D-Bus session events if connected.
-        if rt.dbus_session is .Some(dc) {
-            let _ = dc.dispatch(0i32)
-        }
+        artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms)
+
+        // Poll --watch-config live reload.
+        artery.runtime_dbus.poll_config_watch(mut rt, mut state)
 
         // Poll --watch-shell debounced reload.
         rt.poll_shell_watch(mut state, now_ms)
@@ -434,7 +438,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 /// - Always exits via `ArterySys.exit_now(code)` to skip glibc atexit handlers
 ///   that abort WebKit/WPE when destroyed on the main thread.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys } {
+    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "msg" {
             let code = artery.msg.run_main(args[1..])

@@ -306,8 +306,16 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             let msg = v.message ?? "authentication failed"
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"session.unlock\",\"message\":\"$msg\"}")
         }
-    } else if req_type == "workspace.list" {
-        // Handled by ArteryRuntime after dispatch_line so ext-workspace-v1 updates live.
+    } else if req_type == "workspace.list"
+        || req_type.starts_with("notification.")
+        || req_type.starts_with("tray.")
+        || req_type.starts_with("mpris.")
+        || req_type.starts_with("network.")
+        || req_type.starts_with("bluetooth.")
+        || req_type.starts_with("power.")
+        || req_type.starts_with("osk.")
+        || req_type == "ai.login" {
+        // Handled by ArteryRuntime after dispatch_line for live D-Bus/service dispatch.
     } else if req_type == "quit" {
         state.quit_requested = true
     } else {
