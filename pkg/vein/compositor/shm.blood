@@ -43,7 +43,7 @@ pub fn ShmState.copy_buffer(
     buffer_obj_id: u64,
     max_bytes: u64,
 ) -> ShmCopyResult needs { vein.VeinSys } fails { ShmFault } {
-    let cap = if max_bytes == 0u64 { 16u64 * 1024u64 * 1024u64 } else { max_bytes }
+    let cap = if max_bytes == 0u64 { 128u64 * 1024u64 * 1024u64 } else { max_bytes }
     let dst: Vec<u8> = std.Vec.filled(cap, 0u8)
     let meta = vein.wl.ShmCopyMeta {
         width: 0u32,

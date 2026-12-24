@@ -1283,13 +1283,13 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     }
 }
 
-pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.backend.VeinBackendSys } {
+pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> bool needs { vein.backend.VeinBackendSys } {
     if rt.drm is .None {
-        return
+        return true
     }
     if rt.seat is .Some(s) {
         if !s.active {
-            return
+            return true
         }
     }
     rt.composite_framebuffer(state, false)
@@ -1315,10 +1315,11 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
             }
         }
     }
+    let all_ok = true
     if rt.drm is .Some(d) {
         for oi in 0..rt.drm_outputs.len() {
             let o = rt.drm_outputs[oi]
-            let _ = d.present_dumb_region(
+            let rc = d.present_dumb_region(
                 o.connector_id,
                 o.crtc_id,
                 o.mode_idx,
@@ -1331,8 +1332,12 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                 o.width,
                 o.height
             )
+            if rc == 1i32 {
+                all_ok = false
+            }
         }
     }
+    all_ok
 }
 
 pub fn ArteryRuntime.start_shell_watch(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, url: str) needs { artery.sys.ArterySys, vein.loop.VeinLoopSys } {

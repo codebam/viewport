@@ -575,8 +575,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if state.needs_render {
             let _ = state.compose_outputs(now_ms)
             rt.present_nested(state)
-            rt.present_drm(state)
-            state.needs_render = false
+            let drm_done = rt.present_drm(state)
+            state.needs_render = !drm_done
         }
     }
 

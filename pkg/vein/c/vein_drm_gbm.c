@@ -948,7 +948,7 @@ int32_t vein_drm_present_dumb_region(
         return 0;
     }
     if (errno == EBUSY) {
-        return 0;
+        return 1;
     }
     /* Fallback to SetCrtc on drivers that reject async PageFlip without event */
     drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
