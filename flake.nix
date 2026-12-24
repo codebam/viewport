@@ -507,7 +507,7 @@ EOF
         packages = {
           inherit wpe webkitgtk chromium cef servoshell wpewebkit;
           artery = arteryBin;
-          default = arteryBin;
+          default = chromium;
           viewport-smithay = chromium;
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           vm = self.nixosConfigurations.vm.config.system.build.vm;
