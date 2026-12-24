@@ -497,6 +497,20 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+            if pair.1.contains("\"shell.focus\"") {
+                if rt.shell_surface_id != 0u64 {
+                    rt.focus_wl_surface(rt.shell_surface_id)
+                }
+                if rt.x11wm.is_some() {
+                    let taken = rt.x11wm.clone()
+                    rt.x11wm = .None
+                    if taken is .Some(wm_in) {
+                        let wm = wm_in.clone()
+                        wm.set_focus(vein.xwayland.FocusTarget.None, 0u32)
+                        rt.x11wm = .Some(move wm)
+                    }
+                }
+            }
             if pair.1.contains("\"view.focus\"") {
                 if state.focused_view_id > 0u32 {
                     if state.views.find_index(state.focused_view_id) is .Some(fidx) {

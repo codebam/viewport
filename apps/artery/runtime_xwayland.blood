@@ -373,6 +373,11 @@ priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mime: str, byte
 }
 
 priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool, mimes: [str], clear: bool, include_wl_data_devices: bool) needs { vein.VeinSys } {
+    if !include_wl_data_devices {
+        // Wayland-to-Wayland offers (including wlr/ext data-control) are already
+        // dispatched by SelectionState without duplicating offers or hijacking receives.
+        return
+    }
     // wlr data control devices
     for i in 0..rt.xw.wlr_dc_devices.len() {
         let dev = rt.xw.wlr_dc_devices[i]
@@ -637,7 +642,7 @@ pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) n
     }
 }
 
-priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd: i32) needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd: i32) -> bool needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let found = false
     let is_primary = false
     for i in 0..rt.xw.clip_offers.len() {
@@ -647,21 +652,24 @@ priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd
             break
         }
     }
-    if found {
-        let data = if is_primary { rt.xw.wl_primary_bytes.view_of() } else { rt.xw.wl_clip_bytes.view_of() }
-        if data.len() > 0u64 {
-            let off: u64 = 0u64
-            while off < data.len() {
-                let chunk = data[off..]
-                let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
-                if n <= 0 {
-                    break
-                }
-                off += n.to_u64()
+    if !found {
+        // Offer belongs to SelectionState (Wayland-to-Wayland copy/paste) — leave fd untouched!
+        return false
+    }
+    let data = if is_primary { rt.xw.wl_primary_bytes.view_of() } else { rt.xw.wl_clip_bytes.view_of() }
+    if data.len() > 0u64 {
+        let off: u64 = 0u64
+        while off < data.len() {
+            let chunk = data[off..]
+            let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
+            if n <= 0 {
+                break
             }
+            off += n.to_u64()
         }
     }
     vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    true
 }
 
 /// Intercept XWayland, output-scale, selection, pointer-constraint, and keyboard-grab Wayland events.
@@ -1005,32 +1013,33 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return false
     }
 
-    // Receive from our compositor-owned clipboard/primary offers
+    // Receive from our compositor-owned clipboard/primary offers (X11-bridged or internal);
+    // return false for SelectionState offers so Wayland-to-Wayland paste reaches the source client.
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_RECEIVE {
-        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
-        return true
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
     }
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_RECEIVE {
-        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
-        return true
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
     }
     if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER && r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
-        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
-        return true
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 && r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
-        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
-        return true
+        return rt.answer_offer_receive(r.obj_id, r.args[1].fd)
     }
 
-    // Handle set_selection / set_primary_selection from Wayland clients (wl-copy etc.)
+    // Handle set_selection / set_primary_selection from Wayland clients (bridge into X11 when XWayland is up).
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
-            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND, false, now_ms)
+            if rt.x11wm.is_some() && r.client_id != rt.xw.xw_client_id {
+                rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND, false, now_ms)
+            }
             return false
         }
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
-            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND, true, now_ms)
+            if rt.x11wm.is_some() && r.client_id != rt.xw.xw_client_id {
+                rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND, true, now_ms)
+            }
             return false
         }
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_DESTROY {
@@ -1039,11 +1048,15 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     }
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
-            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND, false, now_ms)
+            if rt.x11wm.is_some() && r.client_id != rt.xw.xw_client_id {
+                rt.start_source_read(r.args[0].obj_id, vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND, false, now_ms)
+            }
             return false
         }
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
-            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND, true, now_ms)
+            if rt.x11wm.is_some() && r.client_id != rt.xw.xw_client_id {
+                rt.start_source_read(r.args[0].obj_id, vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND, true, now_ms)
+            }
             return false
         }
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_DESTROY {
@@ -1052,7 +1065,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     }
     if r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE {
         if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION {
-            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_WL_DATA_SOURCE_SEND, false, now_ms)
+            if rt.x11wm.is_some() && r.client_id != rt.xw.xw_client_id {
+                rt.start_source_read(r.args[0].obj_id, vein.proto.EV_WL_DATA_SOURCE_SEND, false, now_ms)
+            }
             return false
         }
         if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_RELEASE {
@@ -1061,7 +1076,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION {
-            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND, true, now_ms)
+            if rt.x11wm.is_some() && r.client_id != rt.xw.xw_client_id {
+                rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND, true, now_ms)
+            }
             return false
         }
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY {
@@ -1282,25 +1299,10 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
                 }
             }
         }
-        let had_focus_overlay = false
-        for oi in 0..state.overlays.len() {
-            if !state.overlays[oi].keep_focus && !state.overlays[oi].passthrough {
-                had_focus_overlay = true
-                break
-            }
-        }
-        let has_focus_overlay = false
-        for oi in 0..parsed.len() {
-            if !parsed[oi].keep_focus && !parsed[oi].passthrough {
-                has_focus_overlay = true
-                break
-            }
-        }
+        // Overlay rects control compositing & pointer hit-testing over overlay widgets
+        // (such as the Mod4 auto-bar). Keyboard focus is moved explicitly via `shell.focus`
+        // (e.g. when Mod4+d opens the launcher) so holding Mod4 never unfocuses a window.
         state.overlays = move parsed
-        rt.shell_overlay_open = has_focus_overlay
-        if has_focus_overlay && !had_focus_overlay && rt.shell_surface_id != 0u64 {
-            rt.focus_wl_surface(rt.shell_surface_id)
-        }
         // NEVER re-hit-test or send motion while pointer is locked!
         state.needs_render = true
         return

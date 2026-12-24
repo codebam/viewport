@@ -86,6 +86,7 @@ typedef struct {
 typedef struct {
     int32_t fd;
     int32_t atomic_ok;
+    uint8_t restored;
     PropSnap snaps[VEIN_MAX_PROP_SNAP];
     uint32_t snap_count;
     VeinDrmFlipEvent flips[VEIN_FLIP_RING_CAP];
@@ -352,6 +353,7 @@ int32_t vein_drm_restore_state(uint64_t drm_id) {
     }
     int rc = drmModeAtomicCommit(ctx->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
     drmModeAtomicFree(req);
+    ctx->restored = 1u;
     return rc < 0 ? -errno : 0;
 }
 
@@ -384,7 +386,9 @@ void vein_drm_close(uint64_t drm_id) {
     if (drm_id == 0 || drm_id > VEIN_MAX_DRM_CTXS) return;
     VeinDrmCtx *ctx = g_drms[drm_id - 1u];
     if (!ctx) return;
-    vein_drm_restore_state(drm_id);
+    if (!ctx->restored) {
+        vein_drm_restore_state(drm_id);
+    }
     for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
         destroy_cursor_buf(ctx->fd, &ctx->cursor_bufs[i]);
     }

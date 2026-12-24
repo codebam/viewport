@@ -59,6 +59,7 @@ typedef struct {
     struct wl_listener client_created_listener;
     uint32_t gen;
     uint8_t  in_use;
+    uint8_t  destroying;
     // Event ring
     QueuedWlEvent *queue;
     uint32_t q_head;
@@ -208,7 +209,7 @@ static void on_client_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     ClientSlot *cs = wl_container_of(listener, cs, destroy_listener);
     uint64_t cid = make_handle(cs->gen, (uint32_t)(cs - g_clients));
-    if (cs->disp_idx < MAX_DISPLAYS && g_disps[cs->disp_idx].in_use) {
+    if (cs->disp_idx < MAX_DISPLAYS && g_disps[cs->disp_idx].in_use && !g_disps[cs->disp_idx].destroying) {
         VeinWlEvent ev = {0};
         ev.kind = VEIN_WL_EV_CLIENT_DISCONNECT;
         ev.client_id = cid;
@@ -258,7 +259,7 @@ static void on_obj_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     ObjSlot *os = wl_container_of(listener, os, destroy_listener);
     uint64_t oid = make_handle(os->gen, (uint32_t)(os - g_objs));
-    if (!os->suppress_destroy_ev && os->disp_idx < MAX_DISPLAYS && g_disps[os->disp_idx].in_use) {
+    if (!os->suppress_destroy_ev && os->disp_idx < MAX_DISPLAYS && g_disps[os->disp_idx].in_use && !g_disps[os->disp_idx].destroying) {
         VeinWlEvent ev = {0};
         ev.kind = VEIN_WL_EV_OBJ_DESTROY;
         ev.iface_idx = os->iface_idx;
@@ -799,20 +800,24 @@ uint64_t vein_wl_display_create(void) {
 void vein_wl_display_destroy(uint64_t disp_id) {
     DispSlot *d = get_disp(disp_id);
     if (!d) return;
+    d->destroying = 1;
     uint32_t disp_idx = (uint32_t)(d - g_disps);
     for (uint32_t i = 0; i < MAX_OBJS; i++) {
         if (g_objs[i].in_use && g_objs[i].disp_idx == disp_idx) {
             g_objs[i].suppress_destroy_ev = 1;
         }
     }
+    wl_display_destroy_clients(d->wl);
     for (uint32_t i = 0; i < MAX_GLOBALS; i++) {
         if (g_globals[i].in_use && g_globals[i].disp_idx == disp_idx) {
+            if (g_globals[i].wl) {
+                wl_global_destroy(g_globals[i].wl);
+            }
             g_globals[i].wl = NULL;
             g_globals[i].output_id = 0;
             g_globals[i].in_use = 0;
         }
     }
-    wl_display_destroy_clients(d->wl);
     wl_display_destroy(d->wl);
     for (uint32_t i = 0; i < d->q_count; i++) {
         uint32_t idx = (d->q_head + i) % d->q_cap;
@@ -833,6 +838,7 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     memset(d->outputs, 0, sizeof(d->outputs));
     d->wl = NULL;
     d->loop = NULL;
+    d->destroying = 0;
     d->in_use = 0;
     d->gen++;
 }

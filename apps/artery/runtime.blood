@@ -563,6 +563,9 @@ pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs
                 )
             }
         }
+        if new_cid != 0u64 {
+            rt.handlers.selection.send_selection_to_client(new_cid)
+        }
     }
     rt.display.flush()
 }
@@ -1027,14 +1030,6 @@ priv fn ArteryRuntime.dispatch_key_press(
                         }
                         args_json.push_byte(']')
                         let a_str = args_json.to_str() ?? "[]"
-                        let is_overlay = cmd_name == "launcher" || cmd_name == "clipboard" || cmd_name == "notifications" || cmd_name == "settings" || cmd_name == "network" || cmd_name == "bluetooth"
-                        if is_overlay {
-                            rt.shell_overlay_open = !rt.shell_overlay_open
-                            if rt.shell_overlay_open && rt.shell_surface_id != 0u64 {
-                                rt.focus_wl_surface(rt.shell_surface_id)
-                            }
-                            state.needs_render = true
-                        }
                         state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(cmd_name)}\",\"args\":$a_str}", false)
                     }
                 }
@@ -1475,16 +1470,10 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         let clicked_ly: f64 = py
         let hit_layer = false
         let builtin_locked = state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked
-        let has_interactive_overlay = false
-        for oi in 0..state.overlays.len() {
-            if !state.overlays[oi].passthrough {
-                has_interactive_overlay = true
-                break
-            }
-        }
+        let shell_focused = rt.shell_surface_id != 0u64 && rt.focused_wl_surface == rt.shell_surface_id
         // When pointer lock is active on a game window, keep clicks routed directly to
         // the locked surface without re-hit-testing another monitor or desktop window.
-        if !builtin_locked && !has_interactive_overlay && rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 {
+        if !builtin_locked && !shell_focused && rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 {
             let lsurf = rt.xw.locked_pointer_surface
             rt.pointer_wl_surface = lsurf
             let lcid = rt.surface_client_id(lsurf)
@@ -2389,8 +2378,8 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 rt.dispatch_key_press(mut state, ev.code, pressed, tms, now_ms)
             } else if ev.kind == vein.backend.IN_POINTER_MOTION {
                 let lock_screen = state.lock_power.locked || rt.handlers.session_lock.locked
-                let has_overlay = !state.overlays.is_empty()
-                if rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 && !lock_screen && !has_overlay && rt.interactive_grab_kind == 0u32 {
+                let shell_focused = rt.shell_surface_id != 0u64 && rt.focused_wl_surface == rt.shell_surface_id
+                if rt.xw.locked_pointer_active && rt.xw.locked_pointer_surface != 0u64 && !lock_screen && !shell_focused && rt.interactive_grab_kind == 0u32 {
                     let lsurf = rt.xw.locked_pointer_surface
                     let lcid = rt.surface_client_id(lsurf)
                     if lcid != 0u64 {
@@ -2414,7 +2403,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     let min_y: f64 = 0.0
                     let max_x: f64 = (rt.fb_width.to_f64() - 1.0)
                     let max_y: f64 = (rt.fb_height.to_f64() - 1.0)
-                    if rt.xw.confined_pointer_active && rt.xw.confined_pointer_surface != 0u64 && !lock_screen && !has_overlay && rt.interactive_grab_kind == 0u32 {
+                    if rt.xw.confined_pointer_active && rt.xw.confined_pointer_surface != 0u64 && !lock_screen && !shell_focused && rt.interactive_grab_kind == 0u32 {
                         for vi in 0..state.views.items.len() {
                             let cv = state.views.items[vi]
                             if cv.surface_id == rt.xw.confined_pointer_surface && cv.mapped && cv.visible && !cv.minimized && cv.box_rect.width > 0i32 && cv.box_rect.height > 0i32 {
@@ -3847,6 +3836,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
     }
     let client_id = rt.display.create_client_fd(wl_parent, vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
     rt.xw.xw_client_id = client_id
+    rt.handlers.selection.xw_client_id = client_id
     if client_id == 0u64 {
         vein.xwayland.VeinXwaylandSys.close_fd(wm_parent)
         vein.xwayland.VeinXwaylandSys.close_fd(wl_parent)
@@ -5926,6 +5916,11 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
     if rt.dmabuf_table_fd >= 0i32 {
         let _ = artery.sys.ArterySys.fd_close(rt.dmabuf_table_fd)
     }
+    // Restore DRM CRTC state BEFORE removing scanout FBs and tearing down Vulkan/GLES devices
+    // so the kernel is no longer scanning out our GBM BOs when they are destroyed.
+    if rt.drm is .Some(d_ref) {
+        let _ = d_ref.restore_state()
+    }
     if rt.vk is .Some(vk) {
         for oi in 0..rt.drm_outputs.len() {
             let o = rt.drm_outputs[oi]
@@ -5951,7 +5946,6 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
         gles.destroy()
     }
     if rt.drm is .Some(d) {
-        let _ = d.restore_state()
         let _ = d.drop_master_safe()
         d.close()
     }

@@ -149,6 +149,11 @@ static int artery_pam_conversation(
 
 /* ---- Process & clocks ---- */
 
+__attribute__((constructor))
+static void artery_sys_ignore_sigpipe(void) {
+    signal(SIGPIPE, SIG_IGN);
+}
+
 void artery_sys_exit_now(int32_t code) {
     _exit((int)code);
 }

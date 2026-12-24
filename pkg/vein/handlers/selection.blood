@@ -36,6 +36,7 @@ pub struct PendingReceive {
 
 pub struct SelectionState {
     pub last_input_serial: u32
+    pub xw_client_id: u64
     pub clipboard_source: u64
     pub primary_source: u64
     pub clipboard_internal: bool
@@ -66,6 +67,7 @@ pub struct SelectionState {
 pub fn SelectionState.new() -> SelectionState {
     SelectionState {
         last_input_serial: 0u32,
+        xw_client_id: 0u64,
         clipboard_source: 0u64,
         primary_source: 0u64,
         clipboard_internal: false,
@@ -363,11 +365,12 @@ priv fn SelectionState.send_offer_to_device(
         vein.wl.post_event(dev_id, sel_ev, [sel_obj_arg(0u64)], [])
         return
     }
-    // Never bounce a selection offer back to the client that owns the source
-    // (prevents Wayland <-> XWayland clipboard ping-pong floods that overflow client sockets).
+    // Never bounce XWayland's or a data-control client's own source back to it
+    // (prevents Wayland <-> XWayland clipboard ping-pong floods), while still
+    // notifying normal Wayland clients (Firefox, Ghostty/GTK4) on selection updates.
     if src_id != 0u64 && !is_internal {
         let src_cid = vein.VeinSys.wl_obj_client(src_id)
-        if src_cid != 0u64 && src_cid == cid {
+        if src_cid != 0u64 && src_cid == cid && (dev_kind >= 3u32 || (s.xw_client_id != 0u64 && cid == s.xw_client_id)) {
             return
         }
     }
@@ -382,6 +385,35 @@ priv fn SelectionState.send_offer_to_device(
         vein.wl.post_event(offer_id, offer_mime_ev, [ma], p.view_of())
     }
     vein.wl.post_event(dev_id, sel_ev, [sel_obj_arg(offer_id)], [])
+}
+
+pub fn SelectionState.send_selection_to_client(mut s: SelectionState, client_id: u64) needs { vein.VeinSys } {
+    if client_id == 0u64 { return }
+    if s.clipboard_internal || s.clipboard_source != 0u64 {
+        let wl = s.wl_devices.clone()
+        for d in wl {
+            let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
+            if cid == client_id {
+                s.send_offer_to_device(d, 0u32, false)
+            }
+        }
+    }
+    if s.primary_internal || s.primary_source != 0u64 {
+        let zp = s.zwp_primary_devices.clone()
+        for d in zp {
+            let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
+            if cid == client_id {
+                s.send_offer_to_device(d, 1u32, true)
+            }
+        }
+        let gp = s.gtk_primary_devices.clone()
+        for d in gp {
+            let cid = s.device_clients.get_cloned(d) ?? vein.VeinSys.wl_obj_client(d)
+            if cid == client_id {
+                s.send_offer_to_device(d, 2u32, true)
+            }
+        }
+    }
 }
 
 pub fn SelectionState.broadcast_selection(mut s: SelectionState, is_primary: bool) needs { vein.VeinSys } {
@@ -554,16 +586,16 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION {
             let src = r.args[0].obj_id
             let serial = r.args[1].u
-            if s.last_input_serial == 0u32 || serial >= s.last_input_serial {
+            if serial > s.last_input_serial {
                 s.last_input_serial = serial
-                if s.clipboard_source != 0u64 && s.clipboard_source != src {
-                    s.cancel_source(s.clipboard_source)
-                }
-                s.clipboard_source = src
-                s.clipboard_internal = false
-                s.clipboard_changed = src != 0u64
-                s.broadcast_selection(false)
             }
+            if s.clipboard_source != 0u64 && s.clipboard_source != src {
+                s.cancel_source(s.clipboard_source)
+            }
+            s.clipboard_source = src
+            s.clipboard_internal = false
+            s.clipboard_changed = src != 0u64
+            s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_START_DRAG {
             let src = r.args[0].obj_id
             let origin = r.args[1].obj_id
