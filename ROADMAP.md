@@ -64,3 +64,16 @@ Tracking 100% feature parity between **`artery`** (zero-Rust Blood compositor bu
 - [x] **DRM leasing (`wp_drm_lease_v1`), Touch, Tablet v2, Drag-and-Drop & IME**: wired `create_vr_lease_for_non_desktop`, `wl_touch` (`DOWN`/`UP`/`MOTION`/`FRAME`/`CANCEL`), `zwp_tablet_tool_v2` (`motion`/`tip`/`button`), `wl_data_device` DnD (`dnd_motion`/`dnd_drop`/`dnd_cancel`), and `text-input-v3` <-> `input-method-v2` bridging
 - [x] **Full parity verification**: `blood check --all-errors`, `blood build`, `blood test` (`211/211`), and `nix build --no-link` passing cleanly
 - [x] **AMD/DRM GPU scanout & DMA-BUF feedback hotfix**: linear single-plane scanout BOs (`DRM_FORMAT_MOD_LINEAR` / `GBM_BO_USE_LINEAR`, fixes horizontal scanout lines on `amdgpu`), populated `compositor.dmabuf.feedback` (`DmabufFeedback.build_default` + `encode_format_table` + v1-v3 format/modifier bind events, fixes client launch), opaque DMA-BUF alpha override, and inactive-CRTC cursor guard
+
+---
+
+## Wave 4 — Primary Vulkan DRM Scanout & Shell/Presentation Polish (Shipped)
+- [x] **Primary Vulkan 1.3 DRM/KMS scanout (`vein.render.VulkanRenderer`)**:
+  - [x] GBM linear scanout BO allocation + `VK_EXT_external_memory_dma_buf` / `VK_EXT_image_drm_format_modifier` image import (`vein_vk_create_scanout_target`) + `drmModeAddFB2WithModifiers` + `drmModePageFlip` with per-CRTC `flip_pending` guard
+  - [x] Native BGRA (`VK_FORMAT_B8G8R8A8_UNORM`) render passes & pipelines for zero-copy `XRGB8888`/`ARGB8888` scanout without channel swizzle
+  - [x] Vulkan DMA-BUF format/modifier enumeration (`vein_vk_query_dmabuf_formats` -> `zwp_linux_dmabuf_v1` v5 feedback) + client DMA-BUF & SHM texture upload (`vein_vk_import_dmabuf` / `vein_vk_upload_shm` with forced opaque alpha on `XRGB8888`/`XBGR8888`)
+  - [x] Vulkan scanout readback (`readback_gpu_outputs_to_fb` via `vk.read_pixels` with BGRA->RGBA swizzle) for `grim`, PipeWire ScreenCast, and portal Screenshot
+  - [x] Seamless fallback chain: **Vulkan 1.3 -> EGL/GBM/GLES3 -> dumb-buffer software scanout**
+- [x] **Shell & `wp_presentation` polish**:
+  - [x] Kept `rt.evdev_mods` authoritative for `Mod4` bar & `Mod4+d` overlay (`poll_drm` + seat-switch reset), fixed post-`vp_dst` `max_w`/`max_h` cropping on GPU, zero-swizzle `GL_BGRA_EXT` SHM upload fast path
+  - [x] Emitted `wp_presentation.clock_id(CLOCK_MONOTONIC)` on bind + unified per-client `sync_output` + monotonic sequence completion across `present_drm` and `poll_drm_flips`

@@ -63,6 +63,8 @@ pub struct DrmOutputSlot {
     pub name: str
     pub gpu_fbo_0: u64 = 0
     pub gpu_fbo_1: u64 = 0
+    pub vk_target_0: u64 = 0
+    pub vk_target_1: u64 = 0
     pub gpu_fb_0: u32 = 0
     pub gpu_fb_1: u32 = 0
     pub gpu_front: u32 = 0
@@ -95,10 +97,12 @@ pub struct ArteryRuntime {
     pub drm_crtc_id: u32 = 0
     pub drm_mode_idx: u32 = 0
     pub drm_outputs: Vec<DrmOutputSlot> = []
+    pub vk: Option<vein.render.VulkanRenderer> = .None
     pub gles: Option<vein.render.GlesRenderer> = .None
     pub dmabuf_table_fd: i32 = -1
     pub dmabuf_surfaces: Map<u64, u64> = Map.new()
     pub dmabuf_surface_dims: Map<u64, (u32, u32)> = Map.new()
+    pub dmabuf_surface_opaque: Map<u64, bool> = Map.new()
     pub shm_tex_cache: Map<u64, u64> = Map.new()
     pub single_pixel_surfaces: Map<u64, (u8, u8, u8, u8)> = Map.new()
     pub cursor_surface_id: u64 = 0
@@ -1507,91 +1511,187 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         return .Err("no connected DRM display found")
     }
 
-    // Initialize EGL/GBM/GLES3 GPU scanout & real zwp_linux_dmabuf_v1 when supported.
+    // Initialize primary Vulkan DRM scanout (matching origin/main viewport-vulkan),
+    // falling back seamlessly to EGL/GBM/GLES3 and then dumb-buffer software scanout.
+    let vk_opt: Option<vein.render.VulkanRenderer> = .None
     let gles_opt: Option<vein.render.GlesRenderer> = .None
+    let dmabuf_global_added = false
     if opened_dev is .Some(dev_ref) {
-        let g_try = try {
-            Option<vein.render.GlesRenderer>.Some(vein.render.GlesRenderer.create_gbm(dev_ref.fd)?)
-        } catch {
-            _ => Option<vein.render.GlesRenderer>.None
-        }
-        if g_try is .Some(gles) {
-            if opened_drm is .Some(d_ref) {
-                let rdev = d_ref.device_rdev()
-                let fmts = gles.query_dmabuf_formats(64u32)
-                if rdev != 0u64 && !fmts.is_empty() {
-                    rt.compositor.dmabuf_main_device = rdev
-                    rt.compositor.dmabuf_formats = []
-                    let fm_list: Vec<vein.dmabuf.FormatModifier> = []
-                    for fi in 0..fmts.len() {
-                        rt.compositor.dmabuf_formats.push((fmts[fi].fourcc, fmts[fi].modifier))
-                        fm_list.push(vein.dmabuf.FormatModifier { fourcc: fmts[fi].fourcc, modifier: fmts[fi].modifier })
-                    }
-                    rt.compositor.dmabuf.feedback = vein.dmabuf.DmabufFeedback.build_default(rdev, fm_list.view_of())
-                    let tbl = rt.compositor.dmabuf.feedback.encode_format_table()
-                    let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
-                    if tfd >= 0i32 {
-                        rt.dmabuf_table_fd = tfd
-                        let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
-                        artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
-                    }
-                }
-                let scanout_ok = true
+        if opened_drm is .Some(d_ref) {
+            let rdev = d_ref.device_rdev()
+            let v_try = try {
+                Option<vein.render.VulkanRenderer>.Some(vein.render.VulkanRenderer.create(rdev, false)?)
+            } catch {
+                _ => Option<vein.render.VulkanRenderer>.None
+            }
+            if v_try is .Some(vk) {
+                let vk_name = vk.device_name()
+                let vk_scanout_ok = true
                 for oi in 0..drm_outs.len() {
                     let ow = drm_outs[oi].width.to_i32()
                     let oh = drm_outs[oi].height.to_i32()
-                    let f0_opt = try {
-                        Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, vein.render.FOURCC_XRGB8888)?)
+                    let t0_opt = try {
+                        Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, vein.render.FOURCC_XRGB8888)?)
                     } catch {
-                        _ => Option<vein.render.GlesScanoutFbo>.None
+                        _ => Option<vein.render.VkScanoutTarget>.None
                     }
-                    let f1_opt = try {
-                        Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, vein.render.FOURCC_XRGB8888)?)
+                    let t1_opt = try {
+                        Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, vein.render.FOURCC_XRGB8888)?)
                     } catch {
-                        _ => Option<vein.render.GlesScanoutFbo>.None
+                        _ => Option<vein.render.VkScanoutTarget>.None
                     }
-                    if f0_opt is .Some(f0) && f1_opt is .Some(f1) {
-                        let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, f0.stride, 0u32, f0.modifier, f0.dmabuf_fd)
-                        let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, f1.stride, 0u32, f1.modifier, f1.dmabuf_fd)
-                        if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
-                        if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
+                    if t0_opt is .Some(t0) && t1_opt is .Some(t1) {
+                        let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, t0.stride, 0u32, t0.modifier, t0.dmabuf_fd)
+                        let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, t1.stride, 0u32, t1.modifier, t1.dmabuf_fd)
+                        if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
+                        if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
                         if fb0 != 0u32 && fb1 != 0u32 {
-                            drm_outs[oi].gpu_fbo_0 = f0.fbo_id
-                            drm_outs[oi].gpu_fbo_1 = f1.fbo_id
+                            drm_outs[oi].vk_target_0 = t0.target_id
+                            drm_outs[oi].vk_target_1 = t1.target_id
                             drm_outs[oi].gpu_fb_0 = fb0
                             drm_outs[oi].gpu_fb_1 = fb1
                             drm_outs[oi].gpu_front = 0u32
-                            artery.sys.log_err("drm: gpu scanout out ${oi} fb0=$fb0 fb1=$fb1 stride=${f0.stride} mod=${f0.modifier}")
+                            artery.sys.log_err("drm: vulkan scanout out ${oi} fb0=$fb0 fb1=$fb1 stride=${t0.stride} mod=${t0.modifier}")
                         } else {
                             if fb0 != 0u32 { d_ref.rm_fb(fb0) }
                             if fb1 != 0u32 { d_ref.rm_fb(fb1) }
-                            gles.destroy_fbo(f0.fbo_id)
-                            gles.destroy_fbo(f1.fbo_id)
-                            scanout_ok = false
+                            vk.destroy_target(t0.target_id)
+                            vk.destroy_target(t1.target_id)
+                            vk_scanout_ok = false
                         }
                     } else {
-                        if f0_opt is .Some(f0) {
-                            if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
-                            gles.destroy_fbo(f0.fbo_id)
+                        if t0_opt is .Some(t0) {
+                            if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
+                            vk.destroy_target(t0.target_id)
                         }
-                        if f1_opt is .Some(f1) {
-                            if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
-                            gles.destroy_fbo(f1.fbo_id)
+                        if t1_opt is .Some(t1) {
+                            if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
+                            vk.destroy_target(t1.target_id)
                         }
-                        scanout_ok = false
+                        vk_scanout_ok = false
                     }
                 }
-                if scanout_ok {
-                    artery.sys.log_err("drm: EGL/GBM/GLES3 GPU scanout active across ${drm_outs.len()} outputs")
+                if vk_scanout_ok {
+                    let fmts = vk.query_dmabuf_formats(64u32)
+                    if rdev != 0u64 && !fmts.is_empty() {
+                        rt.compositor.dmabuf_main_device = rdev
+                        rt.compositor.dmabuf_formats = []
+                        let fm_list: Vec<vein.dmabuf.FormatModifier> = []
+                        for fi in 0..fmts.len() {
+                            rt.compositor.dmabuf_formats.push((fmts[fi].fourcc, fmts[fi].modifier))
+                            fm_list.push(vein.dmabuf.FormatModifier { fourcc: fmts[fi].fourcc, modifier: fmts[fi].modifier })
+                        }
+                        rt.compositor.dmabuf.feedback = vein.dmabuf.DmabufFeedback.build_default(rdev, fm_list.view_of())
+                        let tbl = rt.compositor.dmabuf.feedback.encode_format_table()
+                        let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
+                        if tfd >= 0i32 {
+                            rt.dmabuf_table_fd = tfd
+                            let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
+                            dmabuf_global_added = true
+                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled via Vulkan (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
+                        }
+                    }
+                    artery.sys.log_err("drm: Vulkan GPU scanout active (${vk_name}) across ${drm_outs.len()} outputs")
+                    vk_opt = .Some(move vk)
                 } else {
-                    artery.sys.log_err("drm: GPU scanout FBO setup incomplete; using dumb-buffer scanout fallback")
+                    for oi in 0..drm_outs.len() {
+                        if drm_outs[oi].gpu_fb_0 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_0); drm_outs[oi].gpu_fb_0 = 0u32 }
+                        if drm_outs[oi].gpu_fb_1 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_1); drm_outs[oi].gpu_fb_1 = 0u32 }
+                        if drm_outs[oi].vk_target_0 != 0u64 { vk.destroy_target(drm_outs[oi].vk_target_0); drm_outs[oi].vk_target_0 = 0u64 }
+                        if drm_outs[oi].vk_target_1 != 0u64 { vk.destroy_target(drm_outs[oi].vk_target_1); drm_outs[oi].vk_target_1 = 0u64 }
+                    }
+                    vk.destroy()
+                    artery.sys.log_err("drm: Vulkan scanout setup incomplete; falling back to EGL/GBM/GLES3")
                 }
+            } else {
+                artery.sys.log_err("drm: Vulkan unavailable; falling back to EGL/GBM/GLES3")
             }
-            gles_opt = .Some(move gles)
-        } else {
-            artery.sys.log_err("drm: GLES3/GBM unavailable; using dumb-buffer software scanout")
+        }
+        if vk_opt.is_none() {
+            let g_try = try {
+                Option<vein.render.GlesRenderer>.Some(vein.render.GlesRenderer.create_gbm(dev_ref.fd)?)
+            } catch {
+                _ => Option<vein.render.GlesRenderer>.None
+            }
+            if g_try is .Some(gles) {
+                if opened_drm is .Some(d_ref) {
+                    let rdev = d_ref.device_rdev()
+                    let fmts = gles.query_dmabuf_formats(64u32)
+                    if !dmabuf_global_added && rdev != 0u64 && !fmts.is_empty() {
+                        rt.compositor.dmabuf_main_device = rdev
+                        rt.compositor.dmabuf_formats = []
+                        let fm_list: Vec<vein.dmabuf.FormatModifier> = []
+                        for fi in 0..fmts.len() {
+                            rt.compositor.dmabuf_formats.push((fmts[fi].fourcc, fmts[fi].modifier))
+                            fm_list.push(vein.dmabuf.FormatModifier { fourcc: fmts[fi].fourcc, modifier: fmts[fi].modifier })
+                        }
+                        rt.compositor.dmabuf.feedback = vein.dmabuf.DmabufFeedback.build_default(rdev, fm_list.view_of())
+                        let tbl = rt.compositor.dmabuf.feedback.encode_format_table()
+                        let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
+                        if tfd >= 0i32 {
+                            rt.dmabuf_table_fd = tfd
+                            let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
+                            artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled via GLES3 (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
+                        }
+                    }
+                    let scanout_ok = true
+                    for oi in 0..drm_outs.len() {
+                        let ow = drm_outs[oi].width.to_i32()
+                        let oh = drm_outs[oi].height.to_i32()
+                        let f0_opt = try {
+                            Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, vein.render.FOURCC_XRGB8888)?)
+                        } catch {
+                            _ => Option<vein.render.GlesScanoutFbo>.None
+                        }
+                        let f1_opt = try {
+                            Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, vein.render.FOURCC_XRGB8888)?)
+                        } catch {
+                            _ => Option<vein.render.GlesScanoutFbo>.None
+                        }
+                        if f0_opt is .Some(f0) && f1_opt is .Some(f1) {
+                            let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, f0.stride, 0u32, f0.modifier, f0.dmabuf_fd)
+                            let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, f1.stride, 0u32, f1.modifier, f1.dmabuf_fd)
+                            if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
+                            if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
+                            if fb0 != 0u32 && fb1 != 0u32 {
+                                drm_outs[oi].gpu_fbo_0 = f0.fbo_id
+                                drm_outs[oi].gpu_fbo_1 = f1.fbo_id
+                                drm_outs[oi].gpu_fb_0 = fb0
+                                drm_outs[oi].gpu_fb_1 = fb1
+                                drm_outs[oi].gpu_front = 0u32
+                                artery.sys.log_err("drm: gpu scanout out ${oi} fb0=$fb0 fb1=$fb1 stride=${f0.stride} mod=${f0.modifier}")
+                            } else {
+                                if fb0 != 0u32 { d_ref.rm_fb(fb0) }
+                                if fb1 != 0u32 { d_ref.rm_fb(fb1) }
+                                gles.destroy_fbo(f0.fbo_id)
+                                gles.destroy_fbo(f1.fbo_id)
+                                scanout_ok = false
+                            }
+                        } else {
+                            if f0_opt is .Some(f0) {
+                                if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
+                                gles.destroy_fbo(f0.fbo_id)
+                            }
+                            if f1_opt is .Some(f1) {
+                                if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
+                                gles.destroy_fbo(f1.fbo_id)
+                            }
+                            scanout_ok = false
+                        }
+                    }
+                    if scanout_ok {
+                        artery.sys.log_err("drm: EGL/GBM/GLES3 GPU scanout active across ${drm_outs.len()} outputs")
+                    } else {
+                        artery.sys.log_err("drm: GPU scanout FBO setup incomplete; using dumb-buffer scanout fallback")
+                    }
+                }
+                gles_opt = .Some(move gles)
+            } else {
+                artery.sys.log_err("drm: GLES3/GBM unavailable; using dumb-buffer software scanout")
+            }
         }
     }
+    rt.vk = move vk_opt
     rt.gles = move gles_opt
 
     let li_opt = vein.backend.LibInputContext.create(seat.handle, seat_name)
@@ -2047,7 +2147,7 @@ priv fn ArteryRuntime.draw_gles_surface_tree(
                 let uy = eff_src_y / bh.to_f32()
                 let uw = eff_src_w / bw.to_f32()
                 let uh = eff_src_h / bh.to_f32()
-                let opq = if rt.dmabuf_surfaces.get_cloned(surf_id).is_some() { 1u32 } else { 0u32 }
+                let opq = if rt.dmabuf_surface_opaque.get_cloned(surf_id) ?? false { 1u32 } else { 0u32 }
                 let _ = vein.render.VeinRenderSys.gles_draw_texture(
                     gles.handle, tex_id,
                     (base_x - out_x).to_f32(), (base_y - out_y).to_f32(),
@@ -2072,6 +2172,182 @@ priv fn ArteryRuntime.draw_gles_surface_tree(
     }
 }
 
+priv fn ArteryRuntime.push_vk_surface_tree(
+    rt: ArteryRuntime,
+    mut frame: vein.render.OutputFrame,
+    surf_id: u64,
+    base_x: i32,
+    base_y: i32,
+    src_x: i32,
+    src_y: i32,
+    max_w: i32,
+    max_h: i32,
+    rad: f32,
+    alpha: f32,
+    out_x: i32,
+    out_y: i32,
+    out_w: i32,
+    out_h: i32,
+    depth: i32
+) {
+    if surf_id == 0u64 || depth > 8i32 || alpha <= 0.0f32 {
+        return
+    }
+    let scale_i = 1i32
+    let vp_src: Option<vein.util.RectF64> = .None
+    let vp_dst: Option<vein.util.SizeI32> = .None
+    if rt.compositor.surfaces.get_cloned(surf_id) is .Some(s) {
+        if s.current.buffer_scale > 1i32 { scale_i = s.current.buffer_scale }
+        vp_src = s.current.viewport_src
+        vp_dst = s.current.viewport_dst
+    }
+    if rt.single_pixel_surfaces.get_cloned(surf_id) is .Some((sr, sg, sb, sa)) {
+        let dw = if vp_dst is .Some(vd) { vd.w } else if max_w > 0 { max_w } else { 1i32 }
+        let dh = if vp_dst is .Some(vd) { vd.h } else if max_h > 0 { max_h } else { 1i32 }
+        frame.push(vein.render.RenderElement.Solid {
+            rect: vein.desktop.Rect.new(base_x - out_x, base_y - out_y, dw, dh),
+            color: vein.render.Color4.rgba(sr.to_f32() / 255.0f32, sg.to_f32() / 255.0f32, sb.to_f32() / 255.0f32, sa.to_f32() / 255.0f32),
+            radii: vein.render.CornerRadii.uniform(rad),
+            alpha,
+        })
+    } else {
+        let tex_id: u64 = 0u64
+        let bw: i32 = 0i32
+        let bh: i32 = 0i32
+        if rt.dmabuf_surfaces.get_cloned(surf_id) is .Some(tid) {
+            tex_id = tid
+            if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+                bw = dw.to_i32()
+                bh = dh.to_i32()
+            }
+        } else if rt.shm_tex_cache.get_cloned(surf_id) is .Some(tid) {
+            tex_id = tid
+            if rt.find_surface_pixels(surf_id) is .Some(pi) {
+                bw = rt.surface_pixels[pi].width.to_i32()
+                bh = rt.surface_pixels[pi].height.to_i32()
+            }
+        }
+        if tex_id != 0u64 && bw > 0i32 && bh > 0i32 {
+            let eff_src_x: f32 = (src_x * scale_i).to_f32()
+            let eff_src_y: f32 = (src_y * scale_i).to_f32()
+            let eff_src_w: f32 = (bw - src_x * scale_i).to_f32()
+            let eff_src_h: f32 = (bh - src_y * scale_i).to_f32()
+            let eff_dst_w: i32 = (bw / scale_i) - src_x
+            let eff_dst_h: i32 = (bh / scale_i) - src_y
+            if vp_src is .Some(vs) {
+                eff_src_x = vs.x.to_f32() + (src_x * scale_i).to_f32()
+                eff_src_y = vs.y.to_f32() + (src_y * scale_i).to_f32()
+                eff_src_w = vs.w.to_f32()
+                eff_src_h = vs.h.to_f32()
+            }
+            if vp_dst is .Some(vd) {
+                let full_dw = vd.w
+                let full_dh = vd.h
+                if src_x > 0 && full_dw > src_x {
+                    eff_src_w = eff_src_w * ((full_dw - src_x).to_f32() / full_dw.to_f32())
+                    eff_dst_w = full_dw - src_x
+                } else {
+                    eff_dst_w = full_dw
+                }
+                if src_y > 0 && full_dh > src_y {
+                    eff_src_h = eff_src_h * ((full_dh - src_y).to_f32() / full_dh.to_f32())
+                    eff_dst_h = full_dh - src_y
+                } else {
+                    eff_dst_h = full_dh
+                }
+            }
+            if max_w > 0 && max_h > 0 {
+                if eff_dst_w > max_w {
+                    eff_src_w = eff_src_w * (max_w.to_f32() / eff_dst_w.to_f32())
+                    eff_dst_w = max_w
+                }
+                if eff_dst_h > max_h {
+                    eff_src_h = eff_src_h * (max_h.to_f32() / eff_dst_h.to_f32())
+                    eff_dst_h = max_h
+                }
+            }
+            if eff_dst_w > 0 && eff_dst_h > 0 && eff_src_w > 0.0f32 && eff_src_h > 0.0f32 {
+                let ux = eff_src_x / bw.to_f32()
+                let uy = eff_src_y / bh.to_f32()
+                let uw = eff_src_w / bw.to_f32()
+                let uh = eff_src_h / bh.to_f32()
+                let opq = rt.dmabuf_surface_opaque.get_cloned(surf_id) ?? false
+                frame.push(vein.render.RenderElement.Texture {
+                    tex: vein.render.TextureId.new(tex_id),
+                    dst: vein.desktop.Rect.new(base_x - out_x, base_y - out_y, eff_dst_w, eff_dst_h),
+                    src_x: ux,
+                    src_y: uy,
+                    src_w: uw,
+                    src_h: uh,
+                    radii: vein.render.CornerRadii.uniform(rad),
+                    alpha,
+                    transform: 0u32,
+                    opaque: opq,
+                    color_desc: .Srgb,
+                })
+            }
+        }
+    }
+    if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_cloned(cid) is .Some(node) {
+                ox = node.pos_x
+                oy = node.pos_y
+            }
+            rt.push_vk_surface_tree(mut frame, cid, base_x + ox - src_x, base_y + oy - src_y, 0i32, 0i32, 0i32, 0i32, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+        }
+    }
+}
+
+/// Complete all pending `wp_presentation` feedbacks with per-client `sync_output`
+/// and monotonic sequence numbers, then flush the Wayland display socket.
+pub fn ArteryRuntime.complete_presentation_feedbacks(
+    mut rt: ArteryRuntime,
+    when_ns: u64,
+    refresh_ns: u32,
+    flags: u32,
+) needs { vein.VeinSys } {
+    if rt.compositor.presentation.pending.is_empty() {
+        return
+    }
+    rt.present_seq += 1u64
+    let seq = rt.present_seq
+    let when = vein.util.MonotonicTime.from_ns(when_ns)
+    let seq_hi = (seq >> 32u64).to_u32()
+    let seq_lo = (seq & 0xFFFF_FFFFu64).to_u32()
+    for pi in 0..rt.compositor.presentation.pending.len() {
+        let entry = rt.compositor.presentation.pending[pi]
+        let out_obj_id: u64 = 0u64
+        for oi in 0..rt.wl_outputs.len() {
+            let (cid, oid) = rt.wl_outputs[oi]
+            if cid == entry.client_id {
+                out_obj_id = oid
+                break
+            }
+        }
+        if out_obj_id != 0u64 {
+            let sync_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(out_obj_id)]
+            vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT, sync_args, [])
+        }
+        let args: [vein.wl.RawArg; 7] = [
+            vein.wl.RawArg.uint(when.tv_sec_hi()),
+            vein.wl.RawArg.uint(when.tv_sec_lo()),
+            vein.wl.RawArg.uint(when.tv_nsec()),
+            vein.wl.RawArg.uint(refresh_ns),
+            vein.wl.RawArg.uint(seq_hi),
+            vein.wl.RawArg.uint(seq_lo),
+            vein.wl.RawArg.uint(flags),
+        ]
+        vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED, args, [])
+        vein.wl.destroy_resource(entry.feedback_obj_id)
+    }
+    rt.compositor.presentation.pending = []
+    rt.display.flush()
+}
+
 pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.drm is .None {
         return true
@@ -2081,12 +2357,169 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
             return true
         }
     }
-    // Zero-copy EGL/GBM/GLES3 GPU scanout path when scanout FBOs are active.
+    // Primary zero-copy Vulkan DRM scanout path (matching origin/main viewport-vulkan).
+    let can_vk = rt.vk.is_some() && !rt.drm_outputs.is_empty() && rt.drm_outputs[0].vk_target_0 != 0u64 && rt.drm_outputs[0].gpu_fb_0 != 0u32
+    if can_vk {
+        if rt.vk is .Some(vk) {
+            if rt.drm is .Some(d) {
+                let all_ok = true
+                let any_ok = false
+                let locked = state.lock_power.outputs_blanked || rt.handlers.session_lock.locked || state.lock_power.locked
+                let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
+                for oi in 0..rt.drm_outputs.len() {
+                    let o = rt.drm_outputs[oi]
+                    if d.present_fb(o.connector_id, o.crtc_id, o.mode_idx, 0u32) == 1i32 {
+                        all_ok = false
+                        continue
+                    }
+                    let back_idx = 1u32 - o.gpu_front
+                    let target_id = if back_idx == 0u32 { o.vk_target_0 } else { o.vk_target_1 }
+                    let drm_fb = if back_idx == 0u32 { o.gpu_fb_0 } else { o.gpu_fb_1 }
+                    let ox = o.x.to_i32()
+                    let oy = o.y.to_i32()
+                    let ow = o.width.to_i32()
+                    let oh = o.height.to_i32()
+                    let fctx = vein.render.FrameContext.new(ow, oh)
+                    fctx.clear_color = if locked {
+                        vein.render.Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                    } else {
+                        vein.render.Color4.rgba(0.0627f32, 0.0627f32, 0.0941f32, 1.0f32)
+                    }
+                    let frame = vein.render.OutputFrame.new(oi + 1u64, fctx)
+                    if locked {
+                        if rt.handlers.session_lock.locked || state.lock_power.locked {
+                            for lsi in 0..rt.handlers.session_lock.surfaces.len() {
+                                let ls = rt.handlers.session_lock.surfaces[lsi]
+                                if ls.acked && ls.has_buffer && !ls.stale {
+                                    rt.push_vk_surface_tree(mut frame, ls.surface_id, ox, oy, 0i32, 0i32, ow, oh, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                                }
+                            }
+                        }
+                    } else {
+                        if rt.shell_surface_id != 0u64 {
+                            rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, 0i32, 0i32, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32(), 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                        }
+                        let bg_lvls: [vein.desktop.LayerLevel; 2] = [.Background, .Bottom]
+                        for lvl in bg_lvls {
+                            for lmi in 0..rt.space.layer_maps.len() {
+                                for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                                    let ls = rt.space.layer_maps[lmi].layers[li]
+                                    if ls.mapped && ls.level == lvl {
+                                        rt.push_vk_surface_tree(mut frame, ls.surface_id, ls.configured_rect.x, ls.configured_rect.y, 0i32, 0i32, ls.configured_rect.width, ls.configured_rect.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                                    }
+                                }
+                            }
+                        }
+                        for si in 0..state.stack_order.len() {
+                            let vid = state.stack_order[si]
+                            let vidx = match state.views.find_index(vid) {
+                                .Some(i) => i
+                                .None => continue,
+                            }
+                            let v = state.views.items[vidx]
+                            if !v.mapped || !v.visible || v.minimized { continue }
+                            if v.clip is .Some(cr) {
+                                if cr.width <= 0 || cr.height <= 0 { continue }
+                            }
+                            let gx: i32 = 0i32
+                            let gy: i32 = 0i32
+                            for xsi in 0..rt.handlers.xdg.surfaces.len() {
+                                let xs = rt.handlers.xdg.surfaces[xsi]
+                                if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+                                    gx = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
+                                    gy = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+                                    break
+                                }
+                            }
+                            let eff_op = v.opacity * v.rule_opacity
+                            let op_c = if eff_op < 0.0f32 { 0.0f32 } else if eff_op > 1.0f32 { 1.0f32 } else { eff_op }
+                            let rad = if v.fullscreen || v.square { 0.0f32 } else { state.corner_radius.to_f32() }
+                            rt.push_vk_surface_tree(mut frame, v.surface_id, v.box_rect.x, v.box_rect.y, gx, gy, v.box_rect.width, v.box_rect.height, rad, op_c, ox, oy, ow, oh, 0i32)
+                        }
+                        for pi in 0..rt.space.popups.popups.len() {
+                            let pop = rt.space.popups.popups[pi]
+                            if !pop.mapped { continue }
+                            let px_off: i32 = 0i32
+                            let py_off: i32 = 0i32
+                            for si in 0..rt.handlers.xdg.surfaces.len() {
+                                if rt.handlers.xdg.surfaces[si].obj_id == pop.parent_surface_id {
+                                    let psurf = rt.handlers.xdg.surfaces[si].surface_id
+                                    for vi in 0..state.views.items.len() {
+                                        if state.views.items[vi].surface_id == psurf {
+                                            px_off = state.views.items[vi].box_rect.x
+                                            py_off = state.views.items[vi].box_rect.y
+                                            break
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                            rt.push_vk_surface_tree(mut frame, pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, 0i32, 0i32, pop.geometry.width, pop.geometry.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                        }
+                        if rt.shell_surface_id != 0u64 {
+                            if rt.shell_overlay_open {
+                                let px_i = state.input.pointer_x.to_i32()
+                                if px_i >= ox && px_i < ox + ow {
+                                    let pw = if ow > 640i32 { 640i32 } else { ow }
+                                    let ph = if oh > 640i32 { 640i32 } else { oh }
+                                    let rx = ox + (ow - pw) / 2i32
+                                    let ry = (oh - ph) / 2i32
+                                    rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, rx, ry, rx, ry, pw, ph, 10.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                                }
+                            } else if logo_held {
+                                rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, ox, oy, ox, oy, ow, 36i32, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                            }
+                        }
+                        let fg_lvls: [vein.desktop.LayerLevel; 2] = [.Top, .Overlay]
+                        for lvl in fg_lvls {
+                            for lmi in 0..rt.space.layer_maps.len() {
+                                for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                                    let ls = rt.space.layer_maps[lmi].layers[li]
+                                    if ls.mapped && ls.level == lvl {
+                                        rt.push_vk_surface_tree(mut frame, ls.surface_id, ls.configured_rect.x, ls.configured_rect.y, 0i32, 0i32, ls.configured_rect.width, ls.configured_rect.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let rendered = try {
+                        let sig_fd = vk.render_frame(target_id, frame, -1i32)?
+                        if sig_fd >= 0i32 {
+                            let _ = artery.sys.ArterySys.fd_close(sig_fd)
+                        }
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    if !rendered {
+                        all_ok = false
+                        continue
+                    }
+                    let rc = d.present_fb(o.connector_id, o.crtc_id, o.mode_idx, drm_fb)
+                    if rc == 0i32 {
+                        rt.drm_outputs[oi].gpu_front = back_idx
+                        any_ok = true
+                    } else if rc == 1i32 {
+                        all_ok = false
+                    }
+                }
+                if any_ok && !rt.compositor.presentation.pending.is_empty() {
+                    let pns = artery.sys.ArterySys.monotonic_ns()
+                    let r_mhz = if !rt.drm_outputs.is_empty() && rt.drm_outputs[0].refresh_mhz > 0 { rt.drm_outputs[0].refresh_mhz.to_u64() } else { 60000u64 }
+                    let r_ns = (1_000_000_000_000u64 / r_mhz).to_u32()
+                    rt.complete_presentation_feedbacks(pns, r_ns, vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_VSYNC)
+                }
+                return all_ok
+            }
+        }
+    }
+    // Zero-copy EGL/GBM/GLES3 GPU scanout fallback when Vulkan scanout is unavailable.
     let can_gpu = rt.gles.is_some() && !rt.drm_outputs.is_empty() && rt.drm_outputs[0].gpu_fbo_0 != 0u64 && rt.drm_outputs[0].gpu_fb_0 != 0u32
     if can_gpu {
         if rt.gles is .Some(gles) {
             if rt.drm is .Some(d) {
                 let all_ok = true
+                let any_ok = false
                 let locked = state.lock_power.outputs_blanked || rt.handlers.session_lock.locked || state.lock_power.locked
                 let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
                 for oi in 0..rt.drm_outputs.len() {
@@ -2210,17 +2643,16 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                     let rc = d.present_fb(o.connector_id, o.crtc_id, o.mode_idx, drm_fb)
                     if rc == 0i32 {
                         rt.drm_outputs[oi].gpu_front = back_idx
+                        any_ok = true
                     } else if rc == 1i32 {
                         all_ok = false
                     }
                 }
-                if all_ok && !rt.compositor.presentation.pending.is_empty() {
+                if any_ok && !rt.compositor.presentation.pending.is_empty() {
                     let pns = artery.sys.ArterySys.monotonic_ns()
                     let r_mhz = if !rt.drm_outputs.is_empty() && rt.drm_outputs[0].refresh_mhz > 0 { rt.drm_outputs[0].refresh_mhz.to_u64() } else { 60000u64 }
                     let r_ns = (1_000_000_000_000u64 / r_mhz).to_u32()
-                    rt.present_seq += 1u64
-                    rt.compositor.presentation.present_all_for_output(pns / 1_000_000_000u64, (pns % 1_000_000_000u64).to_u32(), r_ns, rt.present_seq, 3u32)
-                    rt.display.flush()
+                    rt.complete_presentation_feedbacks(pns, r_ns, vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_VSYNC)
                 }
                 return all_ok
             }
@@ -3875,7 +4307,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             committed_sp = true
                             vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
                         } else if rt.compositor.dmabuf_buffers.get_cloned(buf_id) is .Some(dbuf) {
-                            if rt.gles is .Some(gles) {
+                            if rt.vk.is_some() || rt.gles.is_some() {
                                 let fds: Vec<i32> = []
                                 let offs: Vec<u32> = []
                                 let strs: Vec<u32> = []
@@ -3896,19 +4328,38 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                                     modifiers: move mods,
                                     ycbcr: vein.render.YcbcrInfo.auto(),
                                 }
-                                let tid_opt = try {
-                                    Option<vein.render.TextureId>.Some(gles.import_dmabuf(desc)?)
-                                } catch {
-                                    _ => Option<vein.render.TextureId>.None
-                                }
-                                if tid_opt is .Some(tid) {
-                                    if rt.dmabuf_surfaces.remove(r.obj_id) is .Some(old_tid) {
-                                        gles.destroy_texture(vein.render.TextureId.new(old_tid))
+                                if rt.vk is .Some(vk) {
+                                    let tid_opt = try {
+                                        Option<vein.render.TextureId>.Some(vk.import_dmabuf(desc)?)
+                                    } catch {
+                                        _ => Option<vein.render.TextureId>.None
                                     }
-                                    rt.dmabuf_surfaces.insert(r.obj_id, tid.raw)
-                                    rt.dmabuf_surface_dims.insert(r.obj_id, (dbuf.width, dbuf.height))
-                                    rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
-                                    committed_dmabuf = true
+                                    if tid_opt is .Some(tid) {
+                                        if rt.dmabuf_surfaces.remove(r.obj_id) is .Some(old_tid) {
+                                            vk.destroy_texture(vein.render.TextureId.new(old_tid))
+                                        }
+                                        rt.dmabuf_surfaces.insert(r.obj_id, tid.raw)
+                                        rt.dmabuf_surface_dims.insert(r.obj_id, (dbuf.width, dbuf.height))
+                                        rt.dmabuf_surface_opaque.insert(r.obj_id, vein.render.fourcc_is_opaque(dbuf.format))
+                                        rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
+                                        committed_dmabuf = true
+                                    }
+                                } else if rt.gles is .Some(gles) {
+                                    let tid_opt = try {
+                                        Option<vein.render.TextureId>.Some(gles.import_dmabuf(desc)?)
+                                    } catch {
+                                        _ => Option<vein.render.TextureId>.None
+                                    }
+                                    if tid_opt is .Some(tid) {
+                                        if rt.dmabuf_surfaces.remove(r.obj_id) is .Some(old_tid) {
+                                            gles.destroy_texture(vein.render.TextureId.new(old_tid))
+                                        }
+                                        rt.dmabuf_surfaces.insert(r.obj_id, tid.raw)
+                                        rt.dmabuf_surface_dims.insert(r.obj_id, (dbuf.width, dbuf.height))
+                                        rt.dmabuf_surface_opaque.insert(r.obj_id, vein.render.fourcc_is_opaque(dbuf.format))
+                                        rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
+                                        committed_dmabuf = true
+                                    }
                                 }
                             }
                             vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
@@ -3943,7 +4394,14 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     if !is_lock_surf && null_attach && copied_opt.is_none() && !committed_sp && !committed_dmabuf {
                         rt.surface_pixels.retain { sp => sp.surface_id != r.obj_id }
                         let _ = rt.single_pixel_surfaces.remove(r.obj_id)
-                        if rt.gles is .Some(gles) {
+                        if rt.vk is .Some(vk) {
+                            if rt.dmabuf_surfaces.remove(r.obj_id) is .Some(old_t) {
+                                vk.destroy_texture(vein.render.TextureId.new(old_t))
+                            }
+                            if rt.shm_tex_cache.remove(r.obj_id) is .Some(old_t) {
+                                vk.destroy_texture(vein.render.TextureId.new(old_t))
+                            }
+                        } else if rt.gles is .Some(gles) {
                             if rt.dmabuf_surfaces.remove(r.obj_id) is .Some(old_t) {
                                 gles.destroy_texture(vein.render.TextureId.new(old_t))
                             }
@@ -3952,6 +4410,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             }
                         }
                         let _ = rt.dmabuf_surface_dims.remove(r.obj_id)
+                        let _ = rt.dmabuf_surface_opaque.remove(r.obj_id)
                         let _ = rt.lc.surface_has_committed_buf.remove(r.obj_id)
                     } else if !is_lock_surf && !null_attach && copied_opt.is_none() && !committed_sp && !committed_dmabuf && rt.find_surface_pixels(r.obj_id).is_none() && rt.dmabuf_surfaces.get_cloned(r.obj_id).is_none() && rt.single_pixel_surfaces.get_cloned(r.obj_id).is_none() {
                         // xdg-shell remap: empty commit on an unmapped xdg_toplevel requests a fresh configure.
@@ -3981,7 +4440,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     }
                     if copied_opt is .Some(res) {
                         rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
-                        if rt.gles is .Some(gles) {
+                        if rt.vk.is_some() || rt.gles.is_some() {
                             let drm_fmt = if res.meta.format == 0u32 {
                                 vein.render.FOURCC_ARGB8888
                             } else if res.meta.format == 1u32 {
@@ -3989,16 +4448,30 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             } else {
                                 res.meta.format
                             }
-                            let tid_opt = try {
-                                Option<vein.render.TextureId>.Some(gles.upload_shm(res.pixels.view_of(), res.meta.width, res.meta.height, res.meta.stride, drm_fmt)?)
-                            } catch {
-                                _ => Option<vein.render.TextureId>.None
-                            }
-                            if tid_opt is .Some(tid) {
-                                if rt.shm_tex_cache.remove(r.obj_id) is .Some(old_t) {
-                                    gles.destroy_texture(vein.render.TextureId.new(old_t))
+                            if rt.vk is .Some(vk) {
+                                let tid_opt = try {
+                                    Option<vein.render.TextureId>.Some(vk.upload_shm(res.pixels.view_of(), res.meta.width, res.meta.height, res.meta.stride, drm_fmt)?)
+                                } catch {
+                                    _ => Option<vein.render.TextureId>.None
                                 }
-                                rt.shm_tex_cache.insert(r.obj_id, tid.raw)
+                                if tid_opt is .Some(tid) {
+                                    if rt.shm_tex_cache.remove(r.obj_id) is .Some(old_t) {
+                                        vk.destroy_texture(vein.render.TextureId.new(old_t))
+                                    }
+                                    rt.shm_tex_cache.insert(r.obj_id, tid.raw)
+                                }
+                            } else if rt.gles is .Some(gles) {
+                                let tid_opt = try {
+                                    Option<vein.render.TextureId>.Some(gles.upload_shm(res.pixels.view_of(), res.meta.width, res.meta.height, res.meta.stride, drm_fmt)?)
+                                } catch {
+                                    _ => Option<vein.render.TextureId>.None
+                                }
+                                if tid_opt is .Some(tid) {
+                                    if rt.shm_tex_cache.remove(r.obj_id) is .Some(old_t) {
+                                        gles.destroy_texture(vein.render.TextureId.new(old_t))
+                                    }
+                                    rt.shm_tex_cache.insert(r.obj_id, tid.raw)
+                                }
                             }
                         }
                         if r.obj_id == rt.cursor_surface_id && rt.cursor_surface_id != 0u64 {
@@ -4393,6 +4866,18 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
     }
     if rt.dmabuf_table_fd >= 0i32 {
         let _ = artery.sys.ArterySys.fd_close(rt.dmabuf_table_fd)
+    }
+    if rt.vk is .Some(vk) {
+        for oi in 0..rt.drm_outputs.len() {
+            let o = rt.drm_outputs[oi]
+            if rt.drm is .Some(d_ref) {
+                if o.gpu_fb_0 != 0u32 { d_ref.rm_fb(o.gpu_fb_0) }
+                if o.gpu_fb_1 != 0u32 { d_ref.rm_fb(o.gpu_fb_1) }
+            }
+            if o.vk_target_0 != 0u64 { vk.destroy_target(o.vk_target_0) }
+            if o.vk_target_1 != 0u64 { vk.destroy_target(o.vk_target_1) }
+        }
+        vk.destroy()
     }
     if rt.gles is .Some(gles) {
         for oi in 0..rt.drm_outputs.len() {

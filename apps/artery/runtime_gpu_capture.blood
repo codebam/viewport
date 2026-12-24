@@ -3,9 +3,60 @@
 /// screencopy and capture paths when DRM uses zero-copy EGL/GBM/GLES3 scanout.
 namespace artery.runtime_gpu_capture
 
-/// Read back the active front scanout FBO of each DRM output into `rt.framebuffer`.
+/// Read back the active front scanout target/FBO of each DRM output into `rt.framebuffer`.
 /// Returns true when at least one output was read back cleanly.
 pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    if rt.vk is .Some(vk) {
+        if rt.drm_outputs.is_empty() || rt.drm_outputs[0].vk_target_0 == 0u64 {
+            return false
+        }
+        let fb_w = rt.fb_width.to_i32()
+        let fb_h = rt.fb_height.to_i32()
+        if fb_w <= 0i32 || fb_h <= 0i32 {
+            return false
+        }
+        let needed = rt.fb_width.to_u64() * rt.fb_height.to_u64() * 4u64
+        if rt.framebuffer.len() != needed {
+            rt.framebuffer = std.Vec.filled(needed, 0u8)
+        }
+        let any_ok = false
+        for oi in 0..rt.drm_outputs.len() {
+            let o = rt.drm_outputs[oi]
+            let target_id = if o.gpu_front == 0u32 { o.vk_target_0 } else { o.vk_target_1 }
+            if target_id == 0u64 {
+                continue
+            }
+            let ow = o.width.to_i32()
+            let oh = o.height.to_i32()
+            if ow <= 0i32 || oh <= 0i32 {
+                continue
+            }
+            let px_opt = try {
+                Option<Vec<u8>>.Some(vk.read_pixels(target_id, 0i32, 0i32, ow, oh)?)
+            } catch {
+                _ => Option<Vec<u8>>.None
+            }
+            if px_opt is .Some(rgba) {
+                let dst_len = rt.framebuffer.len()
+                let src_len = rgba.len()
+                artery.sys.ArterySys.rgba_to_bgra_region(
+                    mut rt.framebuffer.slice_mut(0u64, dst_len),
+                    dst_len,
+                    fb_w,
+                    fb_h,
+                    rgba.view_of(),
+                    src_len,
+                    o.x.to_i32(),
+                    o.y.to_i32(),
+                    ow,
+                    oh,
+                    0i32
+                )
+                any_ok = true
+            }
+        }
+        return any_ok
+    }
     if rt.gles is .Some(gles) {
         if rt.drm_outputs.is_empty() || rt.drm_outputs[0].gpu_fbo_0 == 0u64 {
             return false

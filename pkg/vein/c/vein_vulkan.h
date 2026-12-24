@@ -57,7 +57,23 @@ int32_t  vein_vk_device_name(uint64_t ctx_id, uint8_t *out_buf, size_t cap);
 
 // Render targets
 uint64_t vein_vk_create_target(uint64_t ctx_id, int32_t width, int32_t height, uint32_t fourcc);
+uint64_t vein_vk_create_scanout_target(
+    uint64_t ctx_id,
+    int32_t drm_fd,
+    int32_t width,
+    int32_t height,
+    uint32_t fourcc,
+    int32_t *out_dmabuf_fd,
+    uint32_t *out_stride,
+    uint64_t *out_modifier
+);
 void     vein_vk_destroy_target(uint64_t ctx_id, uint64_t target_id);
+int32_t  vein_vk_query_dmabuf_formats(
+    uint64_t ctx_id,
+    uint32_t *out_fourccs,
+    uint64_t *out_modifiers,
+    uint32_t max_pairs
+);
 
 // Textures (SHM & DMA-BUF with YCbCr conversion cache)
 uint64_t vein_vk_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);

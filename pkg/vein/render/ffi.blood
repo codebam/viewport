@@ -171,7 +171,23 @@ pub shareable extern service VeinRenderSys {
     fn vk_has_external_semaphore(ctx_id: u64) -> i32 = "vein_vk_has_external_semaphore"
     fn vk_device_name(ctx_id: u64, @ptr mut out_buf: [u8], cap: std.ffi.CSize) -> i32 = "vein_vk_device_name"
     fn vk_create_target(ctx_id: u64, width: i32, height: i32, fourcc: u32) -> u64 = "vein_vk_create_target"
+    fn vk_create_scanout_target(
+        ctx_id: u64,
+        drm_fd: i32,
+        width: i32,
+        height: i32,
+        fourcc: u32,
+        mut out_dmabuf_fd: i32,
+        mut out_stride: u32,
+        mut out_modifier: u64,
+    ) -> u64 = "vein_vk_create_scanout_target"
     fn vk_destroy_target(ctx_id: u64, target_id: u64) = "vein_vk_destroy_target"
+    fn vk_query_dmabuf_formats(
+        ctx_id: u64,
+        @ptr mut out_fourccs: [u32],
+        @ptr mut out_modifiers: [u64],
+        max_pairs: u32,
+    ) -> i32 = "vein_vk_query_dmabuf_formats"
     fn vk_upload_shm(ctx_id: u64, @ptr pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> u64 = "vein_vk_upload_shm"
     fn vk_import_dmabuf(ctx_id: u64, desc: RawVkDmabuf) -> u64 = "vein_vk_import_dmabuf"
     fn vk_destroy_texture(ctx_id: u64, tex_id: u64) = "vein_vk_destroy_texture"

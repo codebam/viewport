@@ -1,5 +1,13 @@
 namespace vein.render
 
+@derive(Copy, Eq, Show)
+pub struct VkScanoutTarget {
+    pub target_id: u64
+    pub dmabuf_fd: i32
+    pub stride: u32
+    pub modifier: u64
+}
+
 pub struct VulkanRenderer {
     pub handle: u64
 }
@@ -45,8 +53,38 @@ pub fn VulkanRenderer.create_target(r: VulkanRenderer, width: i32, height: i32, 
     t
 }
 
+pub fn VulkanRenderer.create_scanout_target(r: VulkanRenderer, drm_fd: i32, width: i32, height: i32, fourcc: u32) -> VkScanoutTarget needs { VeinRenderSys } fails { RenderError } {
+    let fd: i32 = -1i32
+    let stride: u32 = 0u32
+    let modifier: u64 = DRM_MOD_INVALID
+    let t = VeinRenderSys.vk_create_scanout_target(r.handle, drm_fd, width, height, fourcc, mut fd, mut stride, mut modifier)
+    if t == 0u64 {
+        fail RenderError.TargetFailed { msg: "vein_vk_create_scanout_target failed" }
+    }
+    VkScanoutTarget { target_id: t, dmabuf_fd: fd, stride, modifier }
+}
+
 pub fn VulkanRenderer.destroy_target(r: VulkanRenderer, target_id: u64) needs { VeinRenderSys } {
     VeinRenderSys.vk_destroy_target(r.handle, target_id)
+}
+
+pub fn VulkanRenderer.query_dmabuf_formats(r: VulkanRenderer, max_pairs: u32) -> Vec<GlesDmabufFormat> needs { VeinRenderSys } {
+    if max_pairs == 0u32 { return [] }
+    let cap: u64 = max_pairs.to_u64()
+    let fourccs: Vec<u32> = std.Vec.filled(cap, 0u32)
+    let mods: Vec<u64> = std.Vec.filled(cap, DRM_MOD_INVALID)
+    let n = VeinRenderSys.vk_query_dmabuf_formats(
+        r.handle,
+        mut fourccs.slice_mut(0u64, cap),
+        mut mods.slice_mut(0u64, cap),
+        max_pairs,
+    )
+    let count = std.num.max(n.to_i64(), 0i64).to_u64()
+    let out: Vec<GlesDmabufFormat> = []
+    for i in 0..count {
+        out.push(GlesDmabufFormat { fourcc: fourccs[i], modifier: mods[i] })
+    }
+    out
 }
 
 pub fn VulkanRenderer.upload_shm(r: VulkanRenderer, pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {

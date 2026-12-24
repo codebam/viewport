@@ -149,12 +149,14 @@ pub fn poll_drm_flips(
         let count = flips.len()
         if count > 0u64 && rt.compositor.presentation.pending_count() > 0u64 {
             let last = flips[count - 1u64]
+            let raw_ns = last.sec.to_u64() * 1_000_000_000u64 + last.usec.to_u64() * 1_000u64
             let when_ns = if last.sec == 0u32 && last.usec == 0u32 {
                 now_ns
+            } else if raw_ns + 50_000_000u64 < now_ns {
+                now_ns
             } else {
-                last.sec.to_u64() * 1_000_000_000u64 + last.usec.to_u64() * 1_000u64
+                raw_ns
             }
-            let when = vein.util.MonotonicTime.from_ns(when_ns)
             let refresh_ns: u32 = 16_666_666u32
             for oi in 0..rt.drm_outputs.len() {
                 if rt.drm_outputs[oi].crtc_id == last.crtc_id && rt.drm_outputs[oi].refresh_mhz > 0i32 {
@@ -163,37 +165,9 @@ pub fn poll_drm_flips(
                     break
                 }
             }
-            let output_obj_id: u64 = 0u64
-            if !rt.wl_outputs.is_empty() {
-                let (_, oid) = rt.wl_outputs[0]
-                output_obj_id = oid
-            }
-            let surface_ids: Vec<u64> = []
-            for pi in 0..rt.compositor.presentation.pending.len() {
-                let sid = rt.compositor.presentation.pending[pi].surface_id
-                let seen = false
-                for si in 0..surface_ids.len() {
-                    if surface_ids[si] == sid {
-                        seen = true
-                        break
-                    }
-                }
-                if !seen {
-                    surface_ids.push(sid)
-                }
-            }
             let flags = vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_VSYNC
                 | vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION
-            for si in 0..surface_ids.len() {
-                rt.compositor.presentation.mark_presented(
-                    surface_ids[si],
-                    output_obj_id,
-                    when,
-                    refresh_ns,
-                    last.frame.to_u64(),
-                    flags,
-                )
-            }
+            rt.complete_presentation_feedbacks(when_ns, refresh_ns, flags)
         }
         return count
     }
