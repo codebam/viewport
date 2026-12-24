@@ -1522,15 +1522,18 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 if rdev != 0u64 && !fmts.is_empty() {
                     rt.compositor.dmabuf_main_device = rdev
                     rt.compositor.dmabuf_formats = []
+                    let fm_list: Vec<vein.dmabuf.FormatModifier> = []
                     for fi in 0..fmts.len() {
                         rt.compositor.dmabuf_formats.push((fmts[fi].fourcc, fmts[fi].modifier))
+                        fm_list.push(vein.dmabuf.FormatModifier { fourcc: fmts[fi].fourcc, modifier: fmts[fi].modifier })
                     }
-                    let tbl = rt.compositor.build_dmabuf_format_table()
+                    rt.compositor.dmabuf.feedback = vein.dmabuf.DmabufFeedback.build_default(rdev, fm_list.view_of())
+                    let tbl = rt.compositor.dmabuf.feedback.encode_format_table()
                     let tfd = vein.VeinSys.wl_create_memfd_with_bytes(tbl.view_of(), std.ffi.CSize.from_u64(tbl.len()))
                     if tfd >= 0i32 {
                         rt.dmabuf_table_fd = tfd
                         let _ = rt.display.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
-                        artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled (${fmts.len()} formats, rdev=$rdev)")
+                        artery.sys.log_err("drm: zwp_linux_dmabuf_v1 enabled (${fmts.len()} formats, rdev=$rdev, tbl=${tbl.len()}B)")
                     }
                 }
                 let scanout_ok = true
@@ -2038,12 +2041,13 @@ priv fn ArteryRuntime.draw_gles_surface_tree(
                 let uy = eff_src_y / bh.to_f32()
                 let uw = eff_src_w / bw.to_f32()
                 let uh = eff_src_h / bh.to_f32()
+                let opq = if rt.dmabuf_surfaces.get_cloned(surf_id).is_some() { 1u32 } else { 0u32 }
                 let _ = vein.render.VeinRenderSys.gles_draw_texture(
                     gles.handle, tex_id,
                     (base_x - out_x).to_f32(), (base_y - out_y).to_f32(),
                     eff_dst_w.to_f32(), eff_dst_h.to_f32(),
                     ux, uy, uw, uh,
-                    rad, rad, rad, rad, alpha, 0u32, 0u32, out_w, out_h
+                    rad, rad, rad, rad, alpha, 0u32, opq, out_w, out_h
                 )
             }
         }
@@ -3681,6 +3685,26 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
                 rt.wl_seats.push(r.obj_id)
                 ArteryRuntime.send_wl_seat_info(r.obj_id)
+                continue
+            }
+            if r.iface_idx == vein.proto.IFACE_ZWP_LINUX_DMABUF_V1 {
+                let ver = vein.VeinSys.wl_obj_version(r.obj_id)
+                if ver < 4u32 {
+                    for fi in 0..rt.compositor.dmabuf_formats.len() {
+                        let (fmt, m) = rt.compositor.dmabuf_formats[fi]
+                        if ver == 3u32 {
+                            let m_hi = (m >> 32u64).to_u32()
+                            let m_lo = (m & 0xffffffffu64).to_u32()
+                            vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_V1_MODIFIER, [
+                                vein.wl.RawArg.uint(fmt), vein.wl.RawArg.uint(m_hi), vein.wl.RawArg.uint(m_lo)
+                            ], [])
+                        } else {
+                            vein.wl.post_event(r.obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_V1_FORMAT, [
+                                vein.wl.RawArg.uint(fmt)
+                            ], [])
+                        }
+                    }
+                }
                 continue
             }
         }

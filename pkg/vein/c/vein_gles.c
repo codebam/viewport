@@ -965,13 +965,26 @@ uint64_t vein_gles_create_scanout_fbo(
     if (idx >= MAX_GLES_FBOS) return 0u;
 
     uint32_t fmt = (fourcc != 0u) ? fourcc : DRM_FORMAT_XRGB8888;
-    struct gbm_bo *bo = gbm_bo_create(
+    // Force single-plane LINEAR modifier for KMS scanout BOs so multi-plane DCC/tiled
+    // modifiers on amdgpu/intel never mismatch plane count or produce horizontal scanout lines.
+    uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+    struct gbm_bo *bo = gbm_bo_create_with_modifiers(
         c->gbm,
         (uint32_t)width,
         (uint32_t)height,
         fmt,
-        GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING
+        &linear_mod,
+        1u
     );
+    if (!bo) {
+        bo = gbm_bo_create(
+            c->gbm,
+            (uint32_t)width,
+            (uint32_t)height,
+            fmt,
+            GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR
+        );
+    }
     if (!bo) return 0u;
 
     int fd = gbm_bo_get_fd(bo);
@@ -1096,6 +1109,9 @@ int32_t vein_gles_bind_fbo(uint64_t ctx_id, uint64_t fbo_id, int32_t width, int3
     if (!s) return -1;
     glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
     glViewport(0, 0, s->width, s->height);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     return 0;
 }
 

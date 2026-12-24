@@ -1171,6 +1171,12 @@ int32_t vein_drm_set_cursor_image(
         cb->hot_y = hot_y;
     }
 
+    // Only push drmModeSetCursor2 immediately if the cursor is currently visible on this CRTC;
+    // otherwise keep the updated BO ready for the next vein_drm_move_cursor(..., visible=1) call
+    // so inactive monitors never show a frozen ghost cursor.
+    if (!cursor_crtc_is_set(ctx, crtc_id)) {
+        return 0;
+    }
     int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
     if (rc != 0) {
         rc = drmModeSetCursor(ctx->fd, crtc_id, cb->handle, cb->w, cb->h);
