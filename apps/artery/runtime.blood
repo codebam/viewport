@@ -1676,7 +1676,11 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             }
         }
         if clicked_surf != 0u64 {
-            rt.focus_wl_surface(clicked_surf)
+            // Never steal wl_keyboard focus from a parent toplevel onto its xdg_popup / OR menu:
+            // GTK3/Firefox treats wl_keyboard.leave on the toplevel as window deactivation and aborts dropdowns.
+            if !hit_popup {
+                rt.focus_wl_surface(clicked_surf)
+            }
             if clicked_surf != rt.pointer_wl_surface {
                 if rt.pointer_wl_surface != 0u64 {
                     let old_surf = rt.pointer_wl_surface

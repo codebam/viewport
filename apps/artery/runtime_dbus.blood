@@ -549,7 +549,9 @@ priv fn handle_method_call(
             return
         }
         if msg.member == "CreateMonitor" {
-            reply_portal_result(dc, msg, 0, artery.services.TlvEncoder.new())
+            let r = artery.services.TlvEncoder.new()
+            r.push_u32(0)
+            let _ = try { let _x = dc.send_reply(msg.sender, msg.serial, r)?; } catch { std.Malformed { .. } => {} }
             return
         }
         if msg.member == "QueryEndResponse" {
@@ -1647,6 +1649,7 @@ priv fn handle_portal_screencast(
         let _req = try { d.read_str()? } catch { std.Malformed { .. } => "" }
         let sess_path = try { d.read_str()? } catch { std.Malformed { .. } => "" }
         let app_id = try { d.read_str()? } catch { std.Malformed { .. } => "" }
+        artery.sys.log_err("portal screencast: CreateSession app=\"$app_id\" sess=$sess_path")
         rt.dbus_state.cast_sessions.insert(sess_path.clone(), CastSession {
             path: sess_path,
             app_id,
@@ -1662,6 +1665,7 @@ priv fn handle_portal_screencast(
         let cs = match rt.dbus_state.cast_sessions.get_cloned(sess_path) {
             .Some(s) => s
             .None => {
+                artery.sys.log_err("portal screencast: SelectSources unknown sess=$sess_path")
                 reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
                 return
             }
@@ -1873,11 +1877,13 @@ priv fn handle_portal_screencast(
         // 3. Open interactive shell chooser dialog when shell is running (unless debug no-consent).
         if !rt.dbus_state.unsafe_no_consent && rt.shell_surface_id != 0u64 && !state.lock_power.locked {
             if rt.dbus_state.pending_pick.is_some() {
+                artery.sys.log_err("portal screencast: Start refused (picker already open)")
                 reply_portal_result(dc, msg, 1, artery.services.TlvEncoder.new())
                 return
             }
             let pid = rt.dbus_state.next_pick_id
             rt.dbus_state.next_pick_id += 1u32
+            artery.sys.log_err("portal screencast: opening chooser id=$pid with ${sources.len()} source(s)")
             let pk = PendingScreencastPick {
                 id: pid,
                 req_path,
