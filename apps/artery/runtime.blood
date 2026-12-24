@@ -402,9 +402,11 @@ priv fn evdev_to_keysym(code: u32) -> str {
         87u32 => "F11"
         88u32 => "F12"
         99u32 => "Print"
+        102u32 => "Home"
         103u32 => "Up"
         105u32 => "Left"
         106u32 => "Right"
+        107u32 => "End"
         108u32 => "Down"
         111u32 => "Delete"
         _ => ""
@@ -1195,7 +1197,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                         if crtc != 0u32 {
                             used_crtcs.push(crtc)
                             let r_mhz = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
-                            let oname = "DRM-${c.connector_id}"
+                            let oname = if drm_outs.is_empty() { "HEADLESS-1" } else { "DRM-${c.connector_id}" }
                             drm_outs.push(DrmOutputSlot {
                                 connector_id: c.connector_id,
                                 crtc_id: crtc,
@@ -2217,7 +2219,44 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
     if rt.shell_surface_id != 0u64 {
         let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
         if rt.shell_overlay_open {
-            rt.composite_surface_tree(rt.shell_surface_id, 0i32, 0i32, fw, fh, 0i32)
+            // Blit only the centered overlay panel region on the active output so tiled
+            // windows remain visible around the picker instead of being covered by the
+            // opaque shell background.
+            let out_x: i32 = 0i32
+            let out_w: i32 = fw
+            let out_h: i32 = fh
+            let px = state.input.pointer_x.to_i32()
+            for oi in 0..rt.drm_outputs.len() {
+                let o = rt.drm_outputs[oi]
+                let ox = o.x.to_i32()
+                let ow = o.width.to_i32()
+                if px >= ox && px < ox + ow {
+                    out_x = ox
+                    out_w = ow
+                    out_h = o.height.to_i32()
+                    break
+                }
+            }
+            let pw = if out_w > 640i32 { 640i32 } else { out_w }
+            let ph = if out_h > 640i32 { 640i32 } else { out_h }
+            let rx = out_x + (out_w - pw) / 2i32
+            let ry = (out_h - ph) / 2i32
+            if rt.find_surface_pixels(rt.shell_surface_id) is .Some(spi) {
+                let sp = rt.surface_pixels[spi]
+                artery.runtime_lock_clip.blend_surface_onto(
+                    mut rt.framebuffer, fw, fh, sp.pixels.view_of(), pw, ph, sp.stride, sp.format, rx, ry, rx, ry
+                )
+            }
+            if rt.compositor.subcompositor.children_of.get_cloned(rt.shell_surface_id) is .Some(children) {
+                for ci in 0..children.len() {
+                    if rt.find_surface_pixels(children[ci]) is .Some(cpi) {
+                        let csp = rt.surface_pixels[cpi]
+                        artery.runtime_lock_clip.blend_surface_onto(
+                            mut rt.framebuffer, fw, fh, csp.pixels.view_of(), pw, ph, csp.stride, csp.format, rx, ry, rx, ry
+                        )
+                    }
+                }
+            }
         } else if logo_held {
             rt.composite_surface_tree(rt.shell_surface_id, 0i32, 0i32, fw, 36i32, 0i32)
         }

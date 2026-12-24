@@ -111,15 +111,19 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     add_or_replace_bind(mut binds, "Mod4+n", "shell bar.toggle")
     add_or_replace_bind(mut binds, "Mod4+o", "shell layout.overview")
     add_or_replace_bind(mut binds, "Mod4+grave", "shell workspace.back")
-    add_or_replace_bind(mut binds, "Mod4+Tab", "shell window.next")
+    add_or_replace_bind(mut binds, "Mod4+Tab", "shell layout.focus next")
+    add_or_replace_bind(mut binds, "Mod4+Shift+Tab", "shell layout.focus prev")
     add_or_replace_bind(mut binds, "Mod4+Shift+Return", "background")
     add_or_replace_bind(mut binds, "Mod4+Shift+x", "lock")
     add_or_replace_bind(mut binds, "Mod4+Shift+b", "lock-blank")
     add_or_replace_bind(mut binds, "Mod4+Escape", "lock")
     if is_scrolling {
-        add_or_replace_bind(mut binds, "Mod4+comma", "shell scrolling.consume")
-        add_or_replace_bind(mut binds, "Mod4+period", "shell scrolling.expel")
-        add_or_replace_bind(mut binds, "Mod4+r", "shell scrolling.width")
+        add_or_replace_bind(mut binds, "Mod4+comma", "shell layout.consume")
+        add_or_replace_bind(mut binds, "Mod4+period", "shell layout.expel")
+        add_or_replace_bind(mut binds, "Mod4+r", "shell layout.column.width")
+        add_or_replace_bind(mut binds, "Mod4+Shift+r", "shell layout.column.height")
+        add_or_replace_bind(mut binds, "Mod4+Home", "shell layout.focus first")
+        add_or_replace_bind(mut binds, "Mod4+End", "shell layout.focus last")
     }
     let focus_verb = if is_scrolling { "shell layout.focus" } else { "shell layout.focus" }
     add_or_replace_bind(mut binds, "Mod4+h", "$focus_verb left")

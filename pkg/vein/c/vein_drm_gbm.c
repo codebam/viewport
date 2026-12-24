@@ -1040,6 +1040,11 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
     if (!ctx || ctx->fd < 0 || crtc_id == 0u) return -EINVAL;
     if (ensure_hw_cursor(ctx) != 0) return -ENODEV;
     if (!visible) {
+        for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+            if (ctx->cursor_crtc_set[i] == crtc_id) {
+                ctx->cursor_crtc_set[i] = 0u;
+            }
+        }
         return drmModeSetCursor(ctx->fd, crtc_id, 0u, 0u, 0u) == 0 ? 0 : -errno;
     }
     int slot_idx = -1;

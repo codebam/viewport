@@ -356,6 +356,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     let _ = provide { std.mem.Arena } {
         let cwd = std.ffi.CStr.from_str(rt.socket_name) catch { std.Malformed { .. } => c"" }
         artery.sys.ArterySys.setenv(c"WAYLAND_DISPLAY", cwd)
+        artery.sys.ArterySys.setenv(c"XDG_CURRENT_DESKTOP", c"viewport")
+    }
+    if want_drm {
+        let _ = artery.sys.spawn_sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DISPLAY >/dev/null 2>&1")
     }
 
     // Start XWayland BEFORE announcing sockets so clients never race or time out

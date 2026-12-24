@@ -294,6 +294,8 @@ pub fn CompositorState.handle_request(
     if r.iface_idx == vein.proto.IFACE_WP_FRACTIONAL_SCALE_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE {
             c.frac_scale_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            let args = [vein.wl.RawArg.uint(120u32)]
+            vein.wl.post_event(r.new_obj_id, vein.proto.EV_WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE, args, [])
             return true
         }
         return r.opcode == vein.proto.REQ_WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY

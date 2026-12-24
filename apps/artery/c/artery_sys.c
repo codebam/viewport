@@ -1086,7 +1086,8 @@ static int parse_desktop_file(
     const char *path,
     char *name_out, size_t name_cap,
     char *detail_out, size_t detail_cap,
-    char *exec_out, size_t exec_cap
+    char *exec_out, size_t exec_cap,
+    char *icon_out, size_t icon_cap
 ) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
@@ -1098,6 +1099,7 @@ static int parse_desktop_file(
     name_out[0] = '\0';
     detail_out[0] = '\0';
     exec_out[0] = '\0';
+    if (icon_out && icon_cap > 0) icon_out[0] = '\0';
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
@@ -1121,11 +1123,68 @@ static int parse_desktop_file(
             snprintf(detail_out, detail_cap, "%s", line + 12);
         } else if (strncmp(line, "Exec=", 5) == 0 && !exec_out[0]) {
             snprintf(exec_out, exec_cap, "%s", line + 5);
+        } else if (icon_out && icon_cap > 0 && strncmp(line, "Icon=", 5) == 0 && !icon_out[0]) {
+            snprintf(icon_out, icon_cap, "%s", line + 5);
         }
     }
     fclose(f);
     if (!is_app || no_display || hidden || !name_out[0] || !exec_out[0]) return -1;
     return 0;
+}
+
+static void resolve_icon_url(const char *icon_name, char *out_url, size_t out_cap) {
+    out_url[0] = '\0';
+    if (!icon_name || !icon_name[0]) return;
+    if (icon_name[0] == '/') {
+        struct stat st;
+        if (stat(icon_name, &st) == 0) {
+            snprintf(out_url, out_cap, "file://%s", icon_name);
+        }
+        return;
+    }
+    static const char *themes[] = { "hicolor", "Adwaita", "Papirus", "breeze" };
+    static const char *sizes[]  = { "scalable", "128x128", "64x64", "48x48", "256x256" };
+    static const char *exts[]   = { "svg", "png" };
+    char bases[16][512];
+    size_t nb = 0;
+    const char *home = getenv("HOME");
+    if (home && home[0] && nb < 16) snprintf(bases[nb++], 512, "%s/.local/share", home);
+    const char *user = getenv("USER");
+    if (user && user[0] && nb < 16) snprintf(bases[nb++], 512, "/etc/profiles/per-user/%s/share", user);
+    const char *xdg = getenv("XDG_DATA_DIRS");
+    if (xdg && xdg[0]) {
+        const char *p = xdg;
+        while (*p && nb < 16) {
+            const char *c = strchr(p, ':');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            if (len > 0 && len < 480) snprintf(bases[nb++], 512, "%.*s", (int)len, p);
+            if (!c) break;
+            p = c + 1;
+        }
+    }
+    if (nb < 16) snprintf(bases[nb++], 512, "/run/current-system/sw/share");
+    struct stat st;
+    char cand[1024];
+    for (size_t bi = 0; bi < nb; bi++) {
+        for (size_t ti = 0; ti < 4; ti++) {
+            for (size_t si = 0; si < 5; si++) {
+                for (size_t ei = 0; ei < 2; ei++) {
+                    snprintf(cand, sizeof(cand), "%s/icons/%s/%s/apps/%s.%s", bases[bi], themes[ti], sizes[si], icon_name, exts[ei]);
+                    if (stat(cand, &st) == 0) {
+                        snprintf(out_url, out_cap, "file://%s", cand);
+                        return;
+                    }
+                }
+            }
+        }
+        for (size_t ei = 0; ei < 2; ei++) {
+            snprintf(cand, sizeof(cand), "%s/pixmaps/%s.%s", bases[bi], icon_name, exts[ei]);
+            if (stat(cand, &st) == 0) {
+                snprintf(out_url, out_cap, "file://%s", cand);
+                return;
+            }
+        }
+    }
 }
 
 static size_t collect_app_dirs(char dirs[16][512]) {
@@ -1182,8 +1241,8 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
             if (dup) continue;
             char full[1024];
             snprintf(full, sizeof(full), "%s/%s", dirs[di], ent->d_name);
-            char name[256], detail[256], exec_cmd[512];
-            if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd)) != 0) {
+            char name[256], detail[256], exec_cmd[512], icon_name[256], icon_url[1024];
+            if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), icon_name, sizeof(icon_name)) != 0) {
                 continue;
             }
             if (nseen < 128) {
@@ -1194,7 +1253,8 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
                     continue;
                 }
             }
-            if (pos + 64 >= out_cap) break;
+            if (pos + 128 >= out_cap) break;
+            resolve_icon_url(icon_name, icon_url, sizeof(icon_url));
             if (emitted > 0) dst[pos++] = ',';
             pos += (size_t)snprintf(dst + pos, out_cap - pos, "{\"id\":\"");
             pos = json_esc_append(dst, out_cap, pos, ent->d_name);
@@ -1202,6 +1262,10 @@ int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_
             pos = json_esc_append(dst, out_cap, pos, name);
             pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"detail\":\"");
             pos = json_esc_append(dst, out_cap, pos, detail);
+            if (icon_url[0]) {
+                pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"icon\":\"");
+                pos = json_esc_append(dst, out_cap, pos, icon_url);
+            }
             pos += (size_t)snprintf(dst + pos, out_cap - pos, "\"}");
             emitted++;
         }
@@ -1223,7 +1287,7 @@ int32_t artery_sys_launch_desktop_app(const char *app_id) {
         char full[1024];
         snprintf(full, sizeof(full), "%s/%s", dirs[di], app_id);
         char name[256], detail[256], exec_cmd[512];
-        if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd)) == 0) {
+        if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd), NULL, 0) == 0) {
             /* Strip desktop entry % field codes (%f, %F, %u, %U, %i, %c, %k, etc.) */
             char clean[512];
             size_t ci = 0;
