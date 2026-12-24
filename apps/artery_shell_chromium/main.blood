@@ -23,6 +23,15 @@ pub extern service ChromiumSys {
     priv fn read_cdp(read_fd: i32, mut buf: [u8]) -> i64 = "artery_chromium_read_cdp"
     priv fn stop(pid: i32, write_fd: i32, read_fd: i32, grace_ms: i32) -> i32 = "artery_chromium_stop"
     priv fn parse_wayland_fd(env_val: std.ffi.CStr) -> i32 = "artery_chromium_parse_wayland_fd"
+    priv fn spawn_flat(
+        binary: std.ffi.CStr,
+        args_nul: [u8],
+        orig_wayland_fd: i32,
+        mut out_pid: i32,
+        mut out_write_fd: i32,
+        mut out_read_fd: i32,
+    ) -> i32 = "artery_chromium_spawn_flat"
+    priv fn poll_two(fd_a: i32, fd_b: i32, timeout_ms: i32) -> i32 = "artery_chromium_poll_two"
 }
 
 /// Reason a browser's DevTools pipe ended.
@@ -215,6 +224,7 @@ pub fn build_chromium_args(
     ]
     if !gpu_process {
         args.push("--in-process-gpu")
+        args.push("--disable-gpu")
     }
     if opts.inspector {
         args.push("--auto-open-devtools-for-tabs")
@@ -230,9 +240,37 @@ pub fn chromium_binary() -> str needs { std.sys.Env } {
     std.sys.Env.var("VIEWPORT_CHROMIUM_BIN") ?? "chromium"
 }
 
+priv fn flush_cdp_actions(
+    mut actions: artery.bridge.CdpActions,
+    write_fd: i32,
+    ipc_fd: i32,
+) -> bool needs { ChromiumSys, artery.bridge.BridgeSys, std.sys.Stdio } {
+    for i in 0..actions.warnings.len() {
+        std.sys.Stdio.eprintln("artery_shell_chromium: ${actions.warnings[i]}")
+    }
+    actions.warnings.clear()
+    for i in 0..actions.commands.len() {
+        let cmd = actions.commands[i]
+        let rc = ChromiumSys.write_cdp(write_fd, std.bytes.of_str(cmd).view_of())
+        if rc < 0 {
+            return false
+        }
+    }
+    actions.commands.clear()
+    for i in 0..actions.outbound.len() {
+        let line = "${actions.outbound[i]}\n"
+        let rc = artery.bridge.write_fd(ipc_fd, std.bytes.of_str(line).view_of())
+        if rc < 0 {
+            return false
+        }
+    }
+    actions.outbound.clear()
+    true
+}
+
 /// Entry point for the out-of-process Chromium shell.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    provide { artery.bridge.BridgeSys } {
+    provide { artery.bridge.BridgeSys, ChromiumSys } {
         let argv = std.os.args()
         let opts = try {
             artery.bridge.parse_checked(argv.view_of())?
@@ -242,19 +280,109 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 return 1
             }
         }
+        let ipc_fd = artery.bridge.connect_socket(opts.socket)
+        if ipc_fd < 0 {
+            std.sys.Stdio.eprintln("artery_shell_chromium: failed to connect to ${opts.socket}")
+            return 1
+        }
         let profile = try {
             artery.bridge.PrivateDir.new("viewport-shell")?
         } catch {
             e => {
+                artery.bridge.close_fd(ipc_fd)
                 std.sys.Stdio.eprintln("artery_shell_chromium: $e")
                 return 1
             }
         }
         let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
         let extra = artery.bridge.extra_args_env("VIEWPORT_CHROMIUM_ARGS")
-        let _cmd_args = build_chromium_args(opts, profile.path, gpu_proc, extra.view_of())
-        let _session = artery.bridge.CdpSession.new()
-        let _loss = LossSlot.new(0)
+        let cmd_args = build_chromium_args(opts, profile.path, gpu_proc, extra.view_of())
+        let flat = std.bytes.Bytes.new()
+        for i in 0..cmd_args.len() {
+            flat.push_str(cmd_args[i])
+            flat.push_byte(0u8)
+        }
+        let orig_wl_fd = provide { std.mem.Arena } {
+            let ws = std.sys.Env.var("WAYLAND_SOCKET") ?? ""
+            let cs = std.ffi.CStr.from_str(ws) catch { std.Malformed { .. } => c"" }
+            ChromiumSys.parse_wayland_fd(cs)
+        }
+        let bin = chromium_binary()
+        let pid: i32 = -1
+        let write_fd: i32 = -1
+        let read_fd: i32 = -1
+        let spawn_rc = provide { std.mem.Arena } {
+            let cbin = std.ffi.CStr.from_str(bin) catch { std.Malformed { .. } => c"chromium" }
+            ChromiumSys.spawn_flat(cbin, flat.view_of(), orig_wl_fd, mut pid, mut write_fd, mut read_fd)
+        }
+        if spawn_rc != 0 || pid <= 0 {
+            std.sys.Stdio.eprintln("artery_shell_chromium: failed to spawn $bin (rc=$spawn_rc)")
+            artery.bridge.close_fd(ipc_fd)
+            artery.bridge.PrivateDir.cleanup(move profile)
+            return 1
+        }
+
+        let session = artery.bridge.CdpSession.new()
+        let actions = artery.bridge.CdpActions.new()
+        let line_reader = artery.bridge.LineReader.new()
+        let cdp_reader = CdpNulReader.new(1u64)
+
+        session.start(mut actions)
+        let running = flush_cdp_actions(mut actions, write_fd, ipc_fd)
+        let ipc_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+        let cdp_buf: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+
+        while running {
+            let mask = ChromiumSys.poll_two(ipc_fd, read_fd, 50i32)
+            if (mask & 1i32) != 0i32 {
+                let got_n = std.ffi.CSize.from_u64(0u64)
+                let rrc = artery.bridge.read_fd_chunk(ipc_fd, mut ipc_buf, mut got_n)
+                if rrc == artery.bridge.LINE_EOF || rrc == artery.bridge.LINE_ERR {
+                    running = false
+                    break
+                }
+                let n = got_n.to_u64()
+                if n > 0u64 {
+                    let _ = line_reader.feed(ipc_buf[0..n])
+                    loop {
+                        match line_reader.next_line(false) {
+                            .Line(ln) => {
+                                session.handle_compositor_event(mut actions, ln)
+                            }
+                            .Eof | .Overrun => {
+                                running = false
+                                break
+                            }
+                            .Pending => break
+                        }
+                    }
+                }
+            }
+            if (mask & 2i32) != 0i32 {
+                let n = ChromiumSys.read_cdp(read_fd, mut cdp_buf)
+                if n == 0i64 {
+                    running = false
+                    break
+                }
+                if n > 0i64 {
+                    let msgs = cdp_reader.feed(cdp_buf[0..n.to_u64()])
+                    for i in 0..msgs.len() {
+                        session.handle_cdp(mut actions, msgs[i])
+                    }
+                }
+            }
+            if !flush_cdp_actions(mut actions, write_fd, ipc_fd) {
+                running = false
+                break
+            }
+            if (mask & 4i32) != 0i32 || (mask & 8i32) != 0i32 {
+                running = false
+                break
+            }
+        }
+
+        let _ = ChromiumSys.stop(pid, write_fd, read_fd, 3000i32)
+        artery.bridge.close_fd(ipc_fd)
         artery.bridge.PrivateDir.cleanup(move profile)
         0
     }

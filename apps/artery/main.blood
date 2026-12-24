@@ -275,6 +275,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         state.shell.set_backend_name("none")
     } else if opts.shell_backend is .Some(b) {
         state.shell.set_backend_name(b)
+    } else if std.sys.Env.var("VIEWPORT_SHELL_BACKEND") is .Some(eb) {
+        state.shell.set_backend_name(eb)
     }
     if opts.watch_config {
         if cfg_path is .Some(p) {
@@ -282,9 +284,28 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
     }
 
+    // Auto-discover bundled shell URL if --url was not passed.
+    let resolved_url = opts.url.clone()
+    if resolved_url is .None {
+        if artery.sys.read_self_exe() is .Some(exe) {
+            let slash = exe.rfind("/") catch { NotFound => exe.len() }
+            if slash > 0 && slash < exe.len() {
+                let bin_dir = exe[0..slash].clone()
+                let cand = "$bin_dir/../share/viewport/shell/index.html"
+                let exists = provide { std.mem.Arena } {
+                    let cs = std.ffi.CStr.from_str(cand) catch { std.Malformed { .. } => c"" }
+                    artery.sys.ArterySys.file_exists(cs)
+                }
+                if exists != 0i32 {
+                    resolved_url = .Some("file://$cand")
+                }
+            }
+        }
+    }
+
     // Create live Wayland display, wl_shm, all globals, and epoll EventLoop.
     let is_headless = opts.backend == .Headless
-    let rt = match artery.runtime.ArteryRuntime.create(opts.width, opts.height, is_headless, opts.url.clone()) {
+    let rt = match artery.runtime.ArteryRuntime.create(opts.width, opts.height, is_headless, move resolved_url) {
         .Ok(r) => r
         .Err(e) => {
             artery.sys.log_err("artery: $e")
@@ -351,13 +372,36 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     rt.try_connect_dbus()
     artery.runtime_dbus.on_dbus_connected(mut rt, mut state, cfg_path.clone())
 
-    // Launch out-of-process shell when VIEWPORT_SHELL_BIN is set and shell is not disabled.
+    // Launch out-of-process shell (explicit VIEWPORT_SHELL_BIN or sibling artery-shell-<backend>).
     if !opts.no_shell && state.shell.backend != .None {
-        if std.sys.Env.var("VIEWPORT_SHELL_BIN") is .Some(shell_bin) {
-            if !shell_bin.is_empty() && !bound_sock.is_empty() {
-                let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
-                let _ = rt.spawn_shell_if_configured(mut state, shell_bin, bound_sock, runtime_dir)
+        let resolved_bin = std.sys.Env.var("VIEWPORT_SHELL_BIN") ?? ""
+        if resolved_bin.is_empty() && !is_headless {
+            let suffix = match state.shell.backend {
+                .Chromium => "chromium"
+                .Gtk => "gtk"
+                .Cef => "cef"
+                .Servoshell => "servoshell"
+                _ => ""
             }
+            if !suffix.is_empty() {
+                if artery.sys.read_self_exe() is .Some(exe) {
+                    let slash = exe.rfind("/") catch { NotFound => exe.len() }
+                    if slash > 0 && slash < exe.len() {
+                        let cand = "${exe[0..slash]}/artery-shell-$suffix"
+                        let exists = provide { std.mem.Arena } {
+                            let cs = std.ffi.CStr.from_str(cand) catch { std.Malformed { .. } => c"" }
+                            artery.sys.ArterySys.file_exists(cs)
+                        }
+                        if exists != 0i32 {
+                            resolved_bin = move cand
+                        }
+                    }
+                }
+            }
+        }
+        if !resolved_bin.is_empty() && !bound_sock.is_empty() {
+            let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+            let _ = rt.spawn_shell_if_configured(mut state, resolved_bin, bound_sock, runtime_dir)
         }
     }
 

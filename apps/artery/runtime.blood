@@ -298,7 +298,83 @@ pub fn ArteryRuntime.attach_nested(mut rt: ArteryRuntime, move nb: vein.backend.
     rt.nested = .Some(move nb)
 }
 
-pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.render.VeinRenderSys } {
+priv fn evdev_to_keysym(code: u32) -> str {
+    match code {
+        1u32 => "Escape"
+        2u32 => "1"
+        3u32 => "2"
+        4u32 => "3"
+        5u32 => "4"
+        6u32 => "5"
+        7u32 => "6"
+        8u32 => "7"
+        9u32 => "8"
+        10u32 => "9"
+        11u32 => "0"
+        12u32 => "minus"
+        13u32 => "equal"
+        14u32 => "BackSpace"
+        15u32 => "Tab"
+        16u32 => "q"
+        17u32 => "w"
+        18u32 => "e"
+        19u32 => "r"
+        20u32 => "t"
+        21u32 => "y"
+        22u32 => "u"
+        23u32 => "i"
+        24u32 => "o"
+        25u32 => "p"
+        28u32 => "Return"
+        30u32 => "a"
+        31u32 => "s"
+        32u32 => "d"
+        33u32 => "f"
+        34u32 => "g"
+        35u32 => "h"
+        36u32 => "j"
+        37u32 => "k"
+        38u32 => "l"
+        44u32 => "z"
+        45u32 => "x"
+        46u32 => "c"
+        47u32 => "v"
+        48u32 => "b"
+        49u32 => "n"
+        50u32 => "m"
+        57u32 => "space"
+        59u32 => "F1"
+        60u32 => "F2"
+        61u32 => "F3"
+        62u32 => "F4"
+        63u32 => "F5"
+        64u32 => "F6"
+        65u32 => "F7"
+        66u32 => "F8"
+        67u32 => "F9"
+        68u32 => "F10"
+        87u32 => "F11"
+        88u32 => "F12"
+        99u32 => "Print"
+        103u32 => "Up"
+        105u32 => "Left"
+        106u32 => "Right"
+        108u32 => "Down"
+        111u32 => "Delete"
+        _ => ""
+    }
+}
+
+priv fn xkb_mods_to_bind_mask(depressed: u32) -> u32 {
+    let m: u32 = 0u32
+    if (depressed & 1u32) != 0u32 { m |= artery.input.binding.MOD_SHIFT }
+    if (depressed & 4u32) != 0u32 { m |= artery.input.binding.MOD_CTRL }
+    if (depressed & 8u32) != 0u32 { m |= artery.input.binding.MOD_ALT }
+    if (depressed & 64u32) != 0u32 { m |= artery.input.binding.MOD_LOGO }
+    m
+}
+
+pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.nested is .None {
         return
     }
@@ -334,24 +410,66 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                 .Key => {
                     rt.lc.last_activity_ms = now_ms
                     state.input.idle.notify_activity(now_ms)
-                    let ser = rt.next_wl_serial
-                    rt.next_wl_serial += 1u32
-                    for ki in 0..rt.wl_keyboards.len() {
-                        vein.wl.post_event(
-                            rt.wl_keyboards[ki],
-                            vein.proto.EV_WL_KEYBOARD_KEY,
-                            [
-                                vein.wl.RawArg.uint(ser),
-                                vein.wl.RawArg.uint(ev.raw.time_ms),
-                                vein.wl.RawArg.uint(ev.raw.key),
-                                vein.wl.RawArg.uint(ev.raw.state),
-                            ],
-                            []
-                        )
+                    let consumed = false
+                    if ev.raw.state == 1u32 {
+                        let ks = evdev_to_keysym(ev.raw.key)
+                        if !ks.is_empty() {
+                            if artery.input.binding.match_key(
+                                state.input.bindings.view_of(),
+                                state.input.active_mode,
+                                state.input.modifiers,
+                                ks,
+                                state.lock_power.locked
+                            ) is .Some(act) {
+                                consumed = true
+                                match act {
+                                    .Exec(cmd) => {
+                                        let _ = artery.sys.spawn_sh(cmd)
+                                    }
+                                    .Exit => {
+                                        state.quit_requested = true
+                                    }
+                                    .Close => {
+                                        if state.focused_view_id > 0u32 {
+                                            state.pending_close_view_ids.push(state.focused_view_id)
+                                        }
+                                    }
+                                    .Reload => {
+                                        state.ipc.broadcast("{\"type\":\"shell.reload\"}", false)
+                                    }
+                                    .Lock => {
+                                        state.lock_power.request_lock(now_ms)
+                                        state.needs_render = true
+                                    }
+                                    .Shell(name) => {
+                                        state.ipc.broadcast("{\"type\":\"keybind\",\"action\":\"${escape_json(name)}\"}", false)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
-                    rt.display.flush()
+                    if !consumed {
+                        let ser = rt.next_wl_serial
+                        rt.next_wl_serial += 1u32
+                        for ki in 0..rt.wl_keyboards.len() {
+                            vein.wl.post_event(
+                                rt.wl_keyboards[ki],
+                                vein.proto.EV_WL_KEYBOARD_KEY,
+                                [
+                                    vein.wl.RawArg.uint(ser),
+                                    vein.wl.RawArg.uint(ev.raw.time_ms),
+                                    vein.wl.RawArg.uint(ev.raw.key),
+                                    vein.wl.RawArg.uint(ev.raw.state),
+                                ],
+                                []
+                            )
+                        }
+                        rt.display.flush()
+                    }
                 }
                 .Modifiers => {
+                    state.input.modifiers = xkb_mods_to_bind_mask(ev.raw.mods_depressed)
                     let ser = rt.next_wl_serial
                     rt.next_wl_serial += 1u32
                     for ki in 0..rt.wl_keyboards.len() {

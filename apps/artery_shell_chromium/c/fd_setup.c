@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -296,4 +297,81 @@ int artery_chromium_parse_wayland_fd(const char *env_val)
         return -1;
     }
     return (int)v;
+}
+
+/* Spawn Chromium from a NUL-separated flat argument buffer (each arg NUL-terminated).
+ * Sets O_NONBLOCK on *out_read_fd so the Blood poll loop never blocks on partial reads. */
+int artery_chromium_spawn_flat(
+    const char *binary,
+    const uint8_t *args_nul,
+    size_t args_len,
+    int orig_wayland_fd,
+    int32_t *out_pid,
+    int *out_write_fd,
+    int *out_read_fd)
+{
+    if (binary == NULL || binary[0] == '\0') {
+        return -EINVAL;
+    }
+    char *copy = NULL;
+    size_t argc = 1;
+    if (args_nul != NULL && args_len > 0) {
+        copy = (char *)malloc(args_len + 1);
+        if (!copy) return -ENOMEM;
+        memcpy(copy, args_nul, args_len);
+        copy[args_len] = '\0';
+        size_t pos = 0;
+        while (pos < args_len) {
+            argc++;
+            size_t slen = strlen(copy + pos);
+            pos += slen + 1;
+        }
+    }
+    char **argv = (char **)calloc(argc + 1, sizeof(char *));
+    if (!argv) {
+        free(copy);
+        return -ENOMEM;
+    }
+    argv[0] = (char *)binary;
+    size_t idx = 1;
+    if (copy != NULL) {
+        size_t pos = 0;
+        while (pos < args_len && idx < argc) {
+            argv[idx++] = copy + pos;
+            pos += strlen(copy + pos) + 1;
+        }
+    }
+    argv[idx] = NULL;
+    int rc = artery_chromium_spawn(binary, argv, orig_wayland_fd, out_pid, out_write_fd, out_read_fd);
+    free(argv);
+    free(copy);
+    if (rc == 0 && out_read_fd && *out_read_fd >= 0) {
+        int fl = fcntl(*out_read_fd, F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(*out_read_fd, F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    return rc;
+}
+
+/* Poll two fds simultaneously. Returns bitmask:
+ *   bit 0 (1): fd_a readable, bit 1 (2): fd_b readable,
+ *   bit 2 (4): fd_a hup/err,  bit 3 (8): fd_b hup/err. */
+int artery_chromium_poll_two(int fd_a, int fd_b, int timeout_ms)
+{
+    struct pollfd pfds[2];
+    pfds[0].fd = fd_a;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = fd_b;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    int r = poll(pfds, 2, timeout_ms);
+    if (r <= 0) return 0;
+    int mask = 0;
+    if (pfds[0].revents & POLLIN) mask |= 1;
+    if (pfds[1].revents & POLLIN) mask |= 2;
+    if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 4;
+    if (pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) mask |= 8;
+    return mask;
 }

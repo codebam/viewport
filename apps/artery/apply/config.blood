@@ -1,6 +1,40 @@
 /// SPDX-License-Identifier: GPL-3.0-or-later
 namespace artery.apply.config
 
+priv fn parse_bind_action(raw: str) -> artery.input.binding.Action {
+    let s = raw.trim()
+    if s == "close" { return .Close }
+    if s == "exit" || s == "quit" { return .Exit }
+    if s == "reload" { return .Reload }
+    if s == "lock" { return .Lock }
+    if s == "blank" { return .Blank }
+    if s == "lock-blank" { return .LockBlank }
+    if s == "appearance" { return .Appearance }
+    if s == "game-mode" { return .GameMode }
+    if s == "background" { return .Background }
+    if s.starts_with("exec ") { return .Exec(s[5..].trim().clone()) }
+    if s.starts_with("focus ") { return .Focus(s[6..].trim().clone()) }
+    if s.starts_with("mode ") { return .Mode(s[5..].trim().clone()) }
+    if s.starts_with("shell ") { return .Shell(s[6..].trim().clone()) }
+    if s.starts_with("shell:") { return .Shell(s[6..].trim().clone()) }
+    .Exec(s.clone())
+}
+
+priv fn add_or_replace_bind(mut list: Vec<artery.input.binding.Binding>, chord: str, action_str: str) {
+    if artery.input.binding.parse_chord(chord) is .Ok((mods, keysym)) {
+        let act = parse_bind_action(action_str)
+        let kept: Vec<artery.input.binding.Binding> = []
+        for i in 0..list.len() {
+            if list[i].modifiers == mods && list[i].keysym == keysym && list[i].mode == "" {
+                continue
+            }
+            kept.push(list[i].clone())
+        }
+        kept.push(artery.input.binding.Binding { modifiers: mods, keysym, action: act })
+        list = move kept
+    }
+}
+
 /// Apply a loaded `ConfigFile` onto live `ArteryState` (marks `auto_hdr_pending` and `needs_render`).
 pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.ConfigFile) {
     if cfg.layout is .Some(l) {
@@ -44,6 +78,20 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
             state.multigpu.mode = mode
         }
     }
+    // Populate default keybindings, then overlay user binds from config.
+    let binds: Vec<artery.input.binding.Binding> = []
+    add_or_replace_bind(mut binds, "Mod4+Return", "exec foot")
+    add_or_replace_bind(mut binds, "Mod4+d", "exec fuzzel")
+    add_or_replace_bind(mut binds, "Mod4+q", "close")
+    add_or_replace_bind(mut binds, "Mod4+Shift+q", "exit")
+    add_or_replace_bind(mut binds, "Mod4+Shift+e", "exit")
+    add_or_replace_bind(mut binds, "Mod4+Shift+r", "reload")
+    add_or_replace_bind(mut binds, "Mod4+Escape", "lock")
+    for i in 0..cfg.binds.len() {
+        let pair = cfg.binds[i]
+        add_or_replace_bind(mut binds, pair.0, pair.1)
+    }
+    state.input.bindings = move binds
     state.config = cfg.clone()
     state.needs_render = true
 }

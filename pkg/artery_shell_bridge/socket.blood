@@ -281,6 +281,21 @@ pub fn close_fd(fd: i32) needs { BridgeSys } {
     }
 }
 
+pub fn connect_socket(path: str) -> i32 needs { BridgeSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -1i32 }
+        BridgeSys.connect(cs)
+    }
+}
+
+pub fn write_fd(fd: i32, buf: [u8]) -> i64 needs { BridgeSys } {
+    BridgeSys.write_batch(fd, buf)
+}
+
+pub fn read_fd_chunk(fd: i32, mut buf: [u8], mut out_n: std.ffi.CSize) -> i32 needs { BridgeSys } {
+    BridgeSys.read_chunk(fd, mut buf, mut out_n)
+}
+
 /// Shut down the write half of a socket descriptor.
 pub fn shutdown_write(fd: i32) needs { BridgeSys } {
     if fd >= 0 {
