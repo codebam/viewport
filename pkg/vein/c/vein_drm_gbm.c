@@ -20,6 +20,26 @@
 #define VEIN_MAX_GBM_BOS   256u
 #define VEIN_FLIP_RING_CAP 64u
 #define VEIN_MAX_PROP_SNAP 512u
+#define VEIN_MAX_DUMB_OUTS 8u
+
+typedef struct {
+    uint32_t handle;
+    uint32_t fb_id;
+    uint32_t pitch;
+    uint64_t size;
+    uint8_t *map;
+} DumbBuf;
+
+typedef struct {
+    uint32_t in_use;
+    uint32_t connector_id;
+    uint32_t crtc_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t modeset_done;
+    uint32_t cur_buf;
+    DumbBuf  bufs[2];
+} DumbOutSlot;
 
 typedef struct {
     uint32_t obj_id;
@@ -38,15 +58,7 @@ typedef struct {
     uint32_t flip_head;
     uint32_t flip_tail;
     uint32_t flip_count;
-    uint32_t dumb_handle;
-    uint32_t dumb_fb_id;
-    uint32_t dumb_w;
-    uint32_t dumb_h;
-    uint32_t dumb_pitch;
-    uint64_t dumb_size;
-    uint8_t *dumb_map;
-    uint32_t dumb_crtc_id;
-    uint32_t dumb_conn_id;
+    DumbOutSlot dumb_outs[VEIN_MAX_DUMB_OUTS];
 } VeinDrmCtx;
 
 typedef struct {
@@ -768,6 +780,188 @@ int32_t vein_drm_drop_master_safe(uint64_t drm_id) {
     return -errno;
 }
 
+static void destroy_dumb_buf(int fd, DumbBuf *b) {
+    if (b->map && b->map != MAP_FAILED) {
+        munmap(b->map, (size_t)b->size);
+    }
+    if (b->fb_id != 0u) {
+        drmModeRmFB(fd, b->fb_id);
+    }
+    if (b->handle != 0u) {
+        struct drm_mode_destroy_dumb dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = b->handle;
+        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    }
+    memset(b, 0, sizeof(*b));
+}
+
+static int create_dumb_buf(int fd, uint32_t width, uint32_t height, DumbBuf *b) {
+    memset(b, 0, sizeof(*b));
+    struct drm_mode_create_dumb creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.width = width;
+    creq.height = height;
+    creq.bpp = 32;
+    if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
+        return -errno;
+    }
+    uint32_t fb_id = 0;
+    if (drmModeAddFB(fd, width, height, 24, 32, creq.pitch, creq.handle, &fb_id) != 0) {
+        int err = errno ? errno : EIO;
+        struct drm_mode_destroy_dumb dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = creq.handle;
+        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return -err;
+    }
+    struct drm_mode_map_dumb mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.handle = creq.handle;
+    if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        int err = errno ? errno : EIO;
+        drmModeRmFB(fd, fb_id);
+        struct drm_mode_destroy_dumb dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = creq.handle;
+        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return -err;
+    }
+    void *map = mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)mreq.offset);
+    if (map == MAP_FAILED) {
+        int err = errno ? errno : ENOMEM;
+        drmModeRmFB(fd, fb_id);
+        struct drm_mode_destroy_dumb dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.handle = creq.handle;
+        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return -err;
+    }
+    b->handle = creq.handle;
+    b->fb_id = fb_id;
+    b->pitch = creq.pitch;
+    b->size = creq.size;
+    b->map = (uint8_t *)map;
+    return 0;
+}
+
+int32_t vein_drm_present_dumb_region(
+    uint64_t drm_id,
+    uint32_t connector_id,
+    uint32_t crtc_id,
+    uint32_t mode_index,
+    const uint8_t *bgra,
+    uint32_t fb_width,
+    uint32_t fb_height,
+    uint32_t fb_stride,
+    uint32_t src_x,
+    uint32_t src_y,
+    uint32_t out_w,
+    uint32_t out_h
+) {
+    VeinDrmCtx *ctx = drm_lookup(drm_id);
+    if (!ctx || ctx->fd < 0 || !bgra || out_w == 0 || out_h == 0 || fb_stride < fb_width * 4u) {
+        return -EINVAL;
+    }
+
+    DumbOutSlot *slot = NULL;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->dumb_outs[i].in_use && ctx->dumb_outs[i].connector_id == connector_id && ctx->dumb_outs[i].crtc_id == crtc_id) {
+            slot = &ctx->dumb_outs[i];
+            break;
+        }
+    }
+    if (!slot) {
+        for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+            if (!ctx->dumb_outs[i].in_use) {
+                slot = &ctx->dumb_outs[i];
+                memset(slot, 0, sizeof(*slot));
+                slot->in_use = 1u;
+                slot->connector_id = connector_id;
+                slot->crtc_id = crtc_id;
+                break;
+            }
+        }
+    }
+    if (!slot) return -ENOSPC;
+
+    if (slot->bufs[0].fb_id == 0u || slot->width != out_w || slot->height != out_h) {
+        destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
+        destroy_dumb_buf(ctx->fd, &slot->bufs[1]);
+        int rc0 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[0]);
+        if (rc0 != 0) return rc0;
+        int rc1 = create_dumb_buf(ctx->fd, out_w, out_h, &slot->bufs[1]);
+        if (rc1 != 0) {
+            destroy_dumb_buf(ctx->fd, &slot->bufs[0]);
+            return rc1;
+        }
+        slot->width = out_w;
+        slot->height = out_h;
+        slot->modeset_done = 0u;
+        slot->cur_buf = 0u;
+    }
+
+    uint32_t next = slot->cur_buf ^ 1u;
+    DumbBuf *dst = &slot->bufs[next];
+    uint32_t copy_w = out_w;
+    if (src_x >= fb_width) {
+        copy_w = 0u;
+    } else if (src_x + copy_w > fb_width) {
+        copy_w = fb_width - src_x;
+    }
+    size_t copy_bytes = (size_t)copy_w * 4u;
+    for (uint32_t y = 0; y < out_h; y++) {
+        uint8_t *dst_row = dst->map + (size_t)y * dst->pitch;
+        if (copy_bytes > 0 && src_y + y < fb_height) {
+            const uint8_t *src_row = bgra + (size_t)(src_y + y) * fb_stride + (size_t)src_x * 4u;
+            memcpy(dst_row, src_row, copy_bytes);
+            if (copy_bytes < dst->pitch) {
+                memset(dst_row + copy_bytes, 0, dst->pitch - copy_bytes);
+            }
+        } else {
+            memset(dst_row, 0, dst->pitch);
+        }
+    }
+
+    if (!slot->modeset_done) {
+        drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
+        if (!conn || conn->count_modes <= 0) {
+            if (conn) drmModeFreeConnector(conn);
+            return -ENODEV;
+        }
+        uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
+        uint32_t cid = connector_id;
+        int rc = drmModeSetCrtc(ctx->fd, crtc_id, dst->fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
+        int err = errno;
+        drmModeFreeConnector(conn);
+        if (rc != 0) {
+            return -(err ? err : EIO);
+        }
+        slot->modeset_done = 1u;
+        slot->cur_buf = next;
+        return 0;
+    }
+
+    int frc = drmModePageFlip(ctx->fd, crtc_id, dst->fb_id, 0, NULL);
+    if (frc == 0) {
+        slot->cur_buf = next;
+        return 0;
+    }
+    if (errno == EBUSY) {
+        return 0;
+    }
+    /* Fallback to SetCrtc on drivers that reject async PageFlip without event */
+    drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
+    if (conn && conn->count_modes > 0) {
+        uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
+        uint32_t cid = connector_id;
+        (void)drmModeSetCrtc(ctx->fd, crtc_id, dst->fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
+        slot->cur_buf = next;
+    }
+    if (conn) drmModeFreeConnector(conn);
+    return 0;
+}
+
 int32_t vein_drm_present_dumb(
     uint64_t drm_id,
     uint32_t connector_id,
@@ -778,112 +972,11 @@ int32_t vein_drm_present_dumb(
     uint32_t height,
     uint32_t stride
 ) {
-    VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || ctx->fd < 0 || !bgra || width == 0 || height == 0 || stride < width * 4u) {
-        return -EINVAL;
-    }
-
-    if (ctx->dumb_fb_id == 0u || ctx->dumb_w != width || ctx->dumb_h != height) {
-        if (ctx->dumb_map && ctx->dumb_map != MAP_FAILED) {
-            munmap(ctx->dumb_map, (size_t)ctx->dumb_size);
-            ctx->dumb_map = NULL;
-        }
-        if (ctx->dumb_fb_id != 0u) {
-            drmModeRmFB(ctx->fd, ctx->dumb_fb_id);
-            ctx->dumb_fb_id = 0u;
-        }
-        if (ctx->dumb_handle != 0u) {
-            struct drm_mode_destroy_dumb dreq;
-            memset(&dreq, 0, sizeof(dreq));
-            dreq.handle = ctx->dumb_handle;
-            drmIoctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-            ctx->dumb_handle = 0u;
-        }
-
-        struct drm_mode_create_dumb creq;
-        memset(&creq, 0, sizeof(creq));
-        creq.width = width;
-        creq.height = height;
-        creq.bpp = 32;
-        if (drmIoctl(ctx->fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
-            return -errno;
-        }
-
-        uint32_t fb_id = 0;
-        if (drmModeAddFB(ctx->fd, width, height, 24, 32, creq.pitch, creq.handle, &fb_id) != 0) {
-            int err = errno ? errno : EIO;
-            struct drm_mode_destroy_dumb dreq;
-            memset(&dreq, 0, sizeof(dreq));
-            dreq.handle = creq.handle;
-            drmIoctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-            return -err;
-        }
-
-        struct drm_mode_map_dumb mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        mreq.handle = creq.handle;
-        if (drmIoctl(ctx->fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
-            int err = errno ? errno : EIO;
-            drmModeRmFB(ctx->fd, fb_id);
-            struct drm_mode_destroy_dumb dreq;
-            memset(&dreq, 0, sizeof(dreq));
-            dreq.handle = creq.handle;
-            drmIoctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-            return -err;
-        }
-
-        void *map = mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->fd, (off_t)mreq.offset);
-        if (map == MAP_FAILED) {
-            int err = errno ? errno : ENOMEM;
-            drmModeRmFB(ctx->fd, fb_id);
-            struct drm_mode_destroy_dumb dreq;
-            memset(&dreq, 0, sizeof(dreq));
-            dreq.handle = creq.handle;
-            drmIoctl(ctx->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-            return -err;
-        }
-
-        ctx->dumb_handle = creq.handle;
-        ctx->dumb_fb_id = fb_id;
-        ctx->dumb_w = width;
-        ctx->dumb_h = height;
-        ctx->dumb_pitch = creq.pitch;
-        ctx->dumb_size = creq.size;
-        ctx->dumb_map = (uint8_t *)map;
-        ctx->dumb_crtc_id = 0u;
-        ctx->dumb_conn_id = 0u;
-    }
-
-    size_t row_bytes = (size_t)width * 4u;
-    for (uint32_t y = 0; y < height; y++) {
-        memcpy(ctx->dumb_map + (size_t)y * ctx->dumb_pitch, bgra + (size_t)y * stride, row_bytes);
-    }
-
-    if (ctx->dumb_crtc_id != crtc_id || ctx->dumb_conn_id != connector_id) {
-        drmModeConnector *conn = drmModeGetConnector(ctx->fd, connector_id);
-        if (!conn || conn->count_modes <= 0) {
-            if (conn) drmModeFreeConnector(conn);
-            return -ENODEV;
-        }
-        uint32_t mi = mode_index < (uint32_t)conn->count_modes ? mode_index : 0u;
-        uint32_t cid = connector_id;
-        int rc = drmModeSetCrtc(ctx->fd, crtc_id, ctx->dumb_fb_id, 0, 0, &cid, 1, &conn->modes[mi]);
-        int err = errno;
-        drmModeFreeConnector(conn);
-        if (rc != 0) {
-            return -(err ? err : EIO);
-        }
-        ctx->dumb_crtc_id = crtc_id;
-        ctx->dumb_conn_id = connector_id;
-    } else {
-        drmModeClip clip;
-        clip.x1 = 0;
-        clip.y1 = 0;
-        clip.x2 = (unsigned short)width;
-        clip.y2 = (unsigned short)height;
-        (void)drmModeDirtyFB(ctx->fd, ctx->dumb_fb_id, &clip, 1);
-    }
-    return 0;
+    return vein_drm_present_dumb_region(
+        drm_id, connector_id, crtc_id, mode_index,
+        bgra, width, height, stride,
+        0u, 0u, width, height
+    );
 }
 
 uint64_t vein_gbm_create_device(int32_t drm_fd) {

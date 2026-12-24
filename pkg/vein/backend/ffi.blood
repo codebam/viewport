@@ -261,6 +261,20 @@ pub shareable extern service VeinBackendSys {
         height: u32,
         stride: u32,
     ) -> i32 = "vein_drm_present_dumb"
+    fn drm_present_dumb_region(
+        drm_id: u64,
+        connector_id: u32,
+        crtc_id: u32,
+        mode_index: u32,
+        @ptr bgra: [u8],
+        fb_width: u32,
+        fb_height: u32,
+        fb_stride: u32,
+        src_x: u32,
+        src_y: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> i32 = "vein_drm_present_dumb_region"
     fn drm_parse_edid(@ptr edid: [u8], len: std.ffi.CSize, mut out_info: RawDrmConnectorInfo) -> i32 = "vein_drm_parse_edid"
 
     // libgbm

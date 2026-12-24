@@ -310,3 +310,24 @@ pub fn DrmDevice.present_dumb(
 ) -> i32 needs { VeinBackendSys } {
     VeinBackendSys.drm_present_dumb(d.handle, connector_id, crtc_id, mode_index, bgra, width, height, stride)
 }
+
+pub fn DrmDevice.present_dumb_region(
+    d: DrmDevice,
+    connector_id: u32,
+    crtc_id: u32,
+    mode_index: u32,
+    bgra: [u8],
+    fb_width: u32,
+    fb_height: u32,
+    fb_stride: u32,
+    src_x: u32,
+    src_y: u32,
+    out_w: u32,
+    out_h: u32,
+) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_present_dumb_region(
+        d.handle, connector_id, crtc_id, mode_index,
+        bgra, fb_width, fb_height, fb_stride,
+        src_x, src_y, out_w, out_h
+    )
+}

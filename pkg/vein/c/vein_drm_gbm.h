@@ -140,6 +140,20 @@ int32_t  vein_drm_present_dumb(
     uint32_t height,
     uint32_t stride
 );
+int32_t  vein_drm_present_dumb_region(
+    uint64_t drm_id,
+    uint32_t connector_id,
+    uint32_t crtc_id,
+    uint32_t mode_index,
+    const uint8_t *bgra,
+    uint32_t fb_width,
+    uint32_t fb_height,
+    uint32_t fb_stride,
+    uint32_t src_x,
+    uint32_t src_y,
+    uint32_t out_w,
+    uint32_t out_h
+);
 
 // libgbm buffer objects
 uint64_t vein_gbm_create_device(int32_t drm_fd);

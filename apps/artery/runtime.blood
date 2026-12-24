@@ -47,6 +47,18 @@ pub struct X11ViewLink {
     pub announced: bool = false
 }
 
+pub struct DrmOutputSlot {
+    pub connector_id: u32
+    pub crtc_id: u32
+    pub mode_idx: u32
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub refresh_mhz: i32
+    pub name: str
+}
+
 pub struct ArteryRuntime {
     pub display: vein.wl.Display
     pub socket_name: str
@@ -69,6 +81,7 @@ pub struct ArteryRuntime {
     pub drm_conn_id: u32 = 0
     pub drm_crtc_id: u32 = 0
     pub drm_mode_idx: u32 = 0
+    pub drm_outputs: Vec<DrmOutputSlot> = []
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
     pub shell_surface_id: u64 = 0
@@ -1042,12 +1055,10 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
 
     let opened_dev: Option<vein.backend.SeatDeviceHandle> = .None
     let opened_drm: Option<vein.backend.DrmDevice> = .None
-    let chosen_conn: u32 = 0u32
-    let chosen_crtc: u32 = 0u32
-    let chosen_mode: u32 = 0u32
-    let chosen_w: u32 = rt.fb_width
-    let chosen_h: u32 = rt.fb_height
-    let chosen_refresh: i32 = 60000i32
+    let drm_outs: Vec<DrmOutputSlot> = []
+    let total_w: u32 = 0u32
+    let max_h: u32 = 0u32
+    let primary_refresh: i32 = 60000i32
 
     for pi in 0..card_paths.len() {
         let dev = seat.open_device(card_paths[pi]) catch {
@@ -1055,8 +1066,11 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         }
         let drm_opt = vein.backend.DrmDevice.open_fd(dev.fd)
         if drm_opt is .Some(d) {
+            let cbuf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(16u64, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
+            let nc = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, 16u64), 16u32)
+            let crtc_count = if nc > 0i32 { nc.to_u64() } else { 0u64 }
+            let used_crtcs: Vec<u32> = []
             let conns = d.connectors()
-            let found = false
             for ki in 0..conns.len() {
                 let c = conns[ki]
                 if c.connected && !c.non_desktop && c.mode_count > 0u32 {
@@ -1070,29 +1084,52 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                             }
                         }
                         let m = modes[mi.to_u64()]
-                        chosen_conn = c.connector_id
-                        chosen_crtc = c.crtc_id
-                        if chosen_crtc == 0u32 {
-                            let cbuf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(16u64, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
-                            let nc = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, 16u64), 16u32)
-                            if nc > 0i32 {
-                                chosen_crtc = cbuf[0].crtc_id
+                        let crtc = c.crtc_id
+                        let crtc_taken = false
+                        for ui in 0..used_crtcs.len() {
+                            if used_crtcs[ui] == crtc { crtc_taken = true; break }
+                        }
+                        if crtc == 0u32 || crtc_taken {
+                            crtc = 0u32
+                            for ci in 0..crtc_count {
+                                let cand = cbuf[ci].crtc_id
+                                let in_use = false
+                                for ui in 0..used_crtcs.len() {
+                                    if used_crtcs[ui] == cand { in_use = true; break }
+                                }
+                                if !in_use && cand != 0u32 {
+                                    crtc = cand
+                                    break
+                                }
                             }
                         }
-                        chosen_mode = mi
-                        chosen_w = m.width
-                        chosen_h = m.height
-                        chosen_refresh = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
-                        found = true
-                        break
+                        if crtc != 0u32 {
+                            used_crtcs.push(crtc)
+                            let r_mhz = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
+                            let oname = "DRM-${c.connector_id}"
+                            drm_outs.push(DrmOutputSlot {
+                                connector_id: c.connector_id,
+                                crtc_id: crtc,
+                                mode_idx: mi,
+                                x: total_w,
+                                y: 0u32,
+                                width: m.width,
+                                height: m.height,
+                                refresh_mhz: r_mhz,
+                                name: oname,
+                            })
+                            artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${m.width}x${m.height} at +${total_w}+0")
+                            total_w += m.width
+                            if m.height > max_h { max_h = m.height }
+                            if drm_outs.len() == 1u64 { primary_refresh = r_mhz }
+                        }
                     }
                 }
             }
-            if found && chosen_crtc != 0u32 {
+            if !drm_outs.is_empty() {
                 let _ = d.snapshot_state()
                 opened_dev = .Some(dev)
                 opened_drm = .Some(move d)
-                artery.sys.log_err("drm: using ${card_paths[pi]} connector=$chosen_conn crtc=$chosen_crtc mode=${chosen_w}x${chosen_h}")
                 break
             } else {
                 d.close()
@@ -1103,7 +1140,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         }
     }
 
-    if opened_drm is .None {
+    if opened_drm is .None || drm_outs.is_empty() {
         seat.close()
         return .Err("no connected DRM display found")
     }
@@ -1111,16 +1148,24 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     let li_opt = vein.backend.LibInputContext.create(seat.handle, seat_name)
     let xkb_opt = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
 
-    rt.fb_width = chosen_w
-    rt.fb_height = chosen_h
-    rt.framebuffer = std.Vec.filled(chosen_w.to_u64() * chosen_h.to_u64() * 4u64, 0u8)
-    vein.VeinSys.wl_set_default_output(rt.display.handle, chosen_w.to_i32(), chosen_h.to_i32(), chosen_refresh)
-    if state.outputs.list.len() > 0 {
-        state.outputs.list[0].width = chosen_w
-        state.outputs.list[0].height = chosen_h
+    rt.fb_width = total_w
+    rt.fb_height = max_h
+    rt.framebuffer = std.Vec.filled(total_w.to_u64() * max_h.to_u64() * 4u64, 0u8)
+    vein.VeinSys.wl_set_default_output(rt.display.handle, total_w.to_i32(), max_h.to_i32(), primary_refresh)
+    state.outputs.list = []
+    for oi in 0..drm_outs.len() {
+        let o = drm_outs[oi]
+        state.outputs.list.push(artery.state.outputs.OutputInfo {
+            name: o.name.clone(),
+            x: o.x.to_i32(),
+            y: o.y.to_i32(),
+            width: o.width,
+            height: o.height,
+            active: true,
+        })
     }
-    state.input.pointer_x = (chosen_w / 2u32).to_f64()
-    state.input.pointer_y = (chosen_h / 2u32).to_f64()
+    state.input.pointer_x = (drm_outs[0].width / 2u32).to_f64()
+    state.input.pointer_y = (drm_outs[0].height / 2u32).to_f64()
 
     let sfd = seat.fd()
     if sfd >= 0i32 {
@@ -1138,9 +1183,10 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     rt.seat = .Some(move seat)
     rt.drm_dev_handle = opened_dev
     rt.drm = move opened_drm
-    rt.drm_conn_id = chosen_conn
-    rt.drm_crtc_id = chosen_crtc
-    rt.drm_mode_idx = chosen_mode
+    rt.drm_conn_id = drm_outs[0].connector_id
+    rt.drm_crtc_id = drm_outs[0].crtc_id
+    rt.drm_mode_idx = drm_outs[0].mode_idx
+    rt.drm_outputs = move drm_outs
     state.needs_render = true
     .Ok(())
 }
@@ -1223,6 +1269,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 let cx = if nx < 0.0 { 0.0 } else if nx > max_x { max_x } else { nx }
                 let cy = if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
                 rt.dispatch_pointer_motion(mut state, cx, cy, tms, now_ms)
+                state.needs_render = true
             } else if ev.kind == vein.backend.IN_POINTER_BUTTON {
                 rt.dispatch_pointer_button(mut state, ev.code, ev.state, tms, now_ms)
             }
@@ -1246,16 +1293,45 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
         }
     }
     rt.composite_framebuffer(state, false)
+    // Draw a crisp 10x10 software cursor (white core with black outline) at pointer_x/pointer_y.
+    let cx = state.input.pointer_x.to_i32()
+    let cy = state.input.pointer_y.to_i32()
+    let fw = rt.fb_width.to_i32()
+    let fh = rt.fb_height.to_i32()
+    for dy in 0i32..12i32 {
+        let sy = cy + dy
+        if sy < 0 || sy >= fh { continue }
+        for dx in 0i32..(12i32 - dy) {
+            let sx = cx + dx
+            if sx < 0 || sx >= fw { continue }
+            let border = dx == 0i32 || dy == 0i32 || dx == (11i32 - dy)
+            let col: u8 = if border { 0x00u8 } else { 0xffu8 }
+            let off = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
+            if off + 3 < rt.framebuffer.len() {
+                rt.framebuffer[off] = col
+                rt.framebuffer[off + 1] = col
+                rt.framebuffer[off + 2] = col
+                rt.framebuffer[off + 3] = 0xffu8
+            }
+        }
+    }
     if rt.drm is .Some(d) {
-        let _ = d.present_dumb(
-            rt.drm_conn_id,
-            rt.drm_crtc_id,
-            rt.drm_mode_idx,
-            rt.framebuffer.view_of(),
-            rt.fb_width,
-            rt.fb_height,
-            rt.fb_width * 4u32
-        )
+        for oi in 0..rt.drm_outputs.len() {
+            let o = rt.drm_outputs[oi]
+            let _ = d.present_dumb_region(
+                o.connector_id,
+                o.crtc_id,
+                o.mode_idx,
+                rt.framebuffer.view_of(),
+                rt.fb_width,
+                rt.fb_height,
+                rt.fb_width * 4u32,
+                o.x,
+                o.y,
+                o.width,
+                o.height
+            )
+        }
     }
 }
 
