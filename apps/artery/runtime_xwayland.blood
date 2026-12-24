@@ -354,11 +354,12 @@ priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mime: str, byte
     }
 }
 
-priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool, mimes: [str], clear: bool) needs { vein.VeinSys } {
+priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool, mimes: [str], clear: bool, include_wl_data_devices: bool) needs { vein.VeinSys } {
     // wlr data control devices
     for i in 0..rt.xw.wlr_dc_devices.len() {
         let dev = rt.xw.wlr_dc_devices[i]
         let cid = vein.VeinSys.wl_obj_client(dev)
+        if cid == 0u64 { continue }
         if clear || mimes.len() == 0u64 {
             let op = if is_primary { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_SELECTION }
             vein.wl.post_event(dev, op, [vein.wl.RawArg.obj(0u64)], [])
@@ -381,6 +382,7 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
     for i in 0..rt.xw.ext_dc_devices.len() {
         let dev = rt.xw.ext_dc_devices[i]
         let cid = vein.VeinSys.wl_obj_client(dev)
+        if cid == 0u64 { continue }
         if clear || mimes.len() == 0u64 {
             let op = if is_primary { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION }
             vein.wl.post_event(dev, op, [vein.wl.RawArg.obj(0u64)], [])
@@ -399,44 +401,49 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
             }
         }
     }
-    // wl_data_device (clipboard only)
-    if !is_primary {
-        for i in 0..rt.xw.wl_data_devices.len() {
-            let dev = rt.xw.wl_data_devices[i]
-            let cid = vein.VeinSys.wl_obj_client(dev)
-            if clear || mimes.len() == 0u64 {
-                vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_SELECTION, [vein.wl.RawArg.obj(0u64)], [])
-            } else {
-                let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_OFFER, 3u32)
-                if offer != 0u64 {
-                    rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: false })
-                    vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
-                    for mi in 0..mimes.len() {
-                        let p: Vec<u8> = []
-                        let ma = push_str_arg(mut p, mimes[mi])
-                        vein.wl.post_event(offer, vein.proto.EV_WL_DATA_OFFER_OFFER, [ma], p.view_of())
+    // wl_data_device / zwp_primary_selection_device (only when bridging from X11 or internal paste;
+    // Wayland-to-Wayland offers are already dispatched by SelectionState without ping-ponging XWayland).
+    if include_wl_data_devices {
+        if !is_primary {
+            for i in 0..rt.xw.wl_data_devices.len() {
+                let dev = rt.xw.wl_data_devices[i]
+                let cid = vein.VeinSys.wl_obj_client(dev)
+                if cid == 0u64 { continue }
+                if clear || mimes.len() == 0u64 {
+                    vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_SELECTION, [vein.wl.RawArg.obj(0u64)], [])
+                } else {
+                    let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_OFFER, 3u32)
+                    if offer != 0u64 {
+                        rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: false })
+                        vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                        for mi in 0..mimes.len() {
+                            let p: Vec<u8> = []
+                            let ma = push_str_arg(mut p, mimes[mi])
+                            vein.wl.post_event(offer, vein.proto.EV_WL_DATA_OFFER_OFFER, [ma], p.view_of())
+                        }
+                        vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_SELECTION, [vein.wl.RawArg.obj(offer)], [])
                     }
-                    vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_SELECTION, [vein.wl.RawArg.obj(offer)], [])
                 }
             }
-        }
-    } else {
-        for i in 0..rt.xw.zwp_prim_devices.len() {
-            let dev = rt.xw.zwp_prim_devices[i]
-            let cid = vein.VeinSys.wl_obj_client(dev)
-            if clear || mimes.len() == 0u64 {
-                vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(0u64)], [])
-            } else {
-                let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1, 1u32)
-                if offer != 0u64 {
-                    rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: true })
-                    vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
-                    for mi in 0..mimes.len() {
-                        let p: Vec<u8> = []
-                        let ma = push_str_arg(mut p, mimes[mi])
-                        vein.wl.post_event(offer, vein.proto.EV_ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER, [ma], p.view_of())
+        } else {
+            for i in 0..rt.xw.zwp_prim_devices.len() {
+                let dev = rt.xw.zwp_prim_devices[i]
+                let cid = vein.VeinSys.wl_obj_client(dev)
+                if cid == 0u64 { continue }
+                if clear || mimes.len() == 0u64 {
+                    vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(0u64)], [])
+                } else {
+                    let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1, 1u32)
+                    if offer != 0u64 {
+                        rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: true })
+                        vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                        for mi in 0..mimes.len() {
+                            let p: Vec<u8> = []
+                            let ma = push_str_arg(mut p, mimes[mi])
+                            vein.wl.post_event(offer, vein.proto.EV_ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER, [ma], p.view_of())
+                        }
+                        vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(offer)], [])
                     }
-                    vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(offer)], [])
                 }
             }
         }
@@ -446,10 +453,13 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
 
 pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
     if is_primary {
+        if rt.xw.primary_active && !bytes.is_empty() && rt.xw.wl_primary_bytes == bytes {
+            return
+        }
         rt.xw.wl_primary_mimes = mimes.clone()
         rt.xw.wl_primary_bytes = bytes.clone()
         rt.xw.primary_active = !bytes.is_empty() || !mimes.is_empty()
-        rt.broadcast_wl_offer(true, mimes.view_of(), !rt.xw.primary_active)
+        rt.broadcast_wl_offer(true, mimes.view_of(), !rt.xw.primary_active, from_x11)
         if !from_x11 {
             if rt.x11wm.is_some() {
                 let taken = rt.x11wm.clone()
@@ -462,6 +472,9 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
             }
         }
     } else {
+        if rt.xw.clip_active && !bytes.is_empty() && rt.xw.wl_clip_bytes == bytes {
+            return
+        }
         rt.xw.wl_clip_mimes = mimes.clone()
         rt.xw.wl_clip_bytes = bytes.clone()
         rt.xw.clip_is_x11 = from_x11
@@ -470,7 +483,7 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
             let m0 = if mimes.len() > 0u64 { mimes[0] } else { "text/plain;charset=utf-8" }
             rt.record_clip_history(m0, bytes.view_of())
         }
-        rt.broadcast_wl_offer(false, mimes.view_of(), !rt.xw.clip_active)
+        rt.broadcast_wl_offer(false, mimes.view_of(), !rt.xw.clip_active, from_x11)
         if !from_x11 {
             if rt.x11wm.is_some() {
                 let taken = rt.x11wm.clone()
@@ -490,7 +503,7 @@ pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) ne
         rt.xw.wl_primary_mimes = []
         rt.xw.wl_primary_bytes = []
         rt.xw.primary_active = false
-        rt.broadcast_wl_offer(true, [], true)
+        rt.broadcast_wl_offer(true, [], true, true)
         if rt.x11wm.is_some() {
             let taken = rt.x11wm.clone()
             rt.x11wm = .None
@@ -505,7 +518,7 @@ pub fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) ne
         rt.xw.wl_clip_bytes = []
         rt.xw.clip_active = false
         rt.xw.clip_is_x11 = false
-        rt.broadcast_wl_offer(false, [], true)
+        rt.broadcast_wl_offer(false, [], true, true)
         if rt.x11wm.is_some() {
             let taken = rt.x11wm.clone()
             rt.x11wm = .None
@@ -641,6 +654,15 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
     now_ms: u64
 ) -> bool needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let r = ev.raw
+
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        rt.xw.wl_data_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
+        rt.xw.wlr_dc_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
+        rt.xw.ext_dc_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
+        rt.xw.zwp_prim_devices.retain { d => vein.VeinSys.wl_obj_client(d) != r.client_id && vein.VeinSys.wl_obj_client(d) != 0u64 }
+        rt.xw.clip_offers.retain { o => vein.VeinSys.wl_obj_client(o.obj_id) != r.client_id && vein.VeinSys.wl_obj_client(o.obj_id) != 0u64 }
+        return false
+    }
 
     if r.kind == vein.wl.EV_GLOBAL_BIND {
         if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
@@ -1050,7 +1072,76 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
         return
     }
     if req_type == "shell.overlay" {
-        // Update overlay state; NEVER re-hit-test or send motion while pointer is locked!
+        // Parse exact overlay rects from the shell (launcher, bar, notifications, settings, etc.)
+        // so only real overlay widgets float above views — no hardcoded wallpaper cutout.
+        let parsed: Vec<artery.state.render_frame.ShellOverlayRect> = []
+        let rkey = line.find("\"rects\"") catch { NotFound => line.len() }
+        if rkey < line.len() {
+            let tail = line[rkey..]
+            let open_a = tail.find("[") catch { NotFound => tail.len() }
+            if open_a < tail.len() {
+                let pos: u64 = rkey + open_a + 1u64
+                while pos < line.len() && line.byte(pos) != ']' {
+                    if line.byte(pos) == '{' {
+                        let start = pos
+                        let depth: i32 = 0i32
+                        let end = pos
+                        while end < line.len() {
+                            let c = line.byte(end)
+                            if c == '{' { depth += 1i32 }
+                            else if c == '}' {
+                                depth -= 1i32
+                                if depth == 0i32 { break }
+                            }
+                            end += 1u64
+                        }
+                        if end < line.len() && depth == 0i32 {
+                            let obj_bytes = std.bytes.of_str(line[start..end + 1u64])
+                            let ocur = std.json.Cursor.new(obj_bytes.view_of())
+                            let ox = (try { (ocur.field("x")?).as_i64()? } catch { std.json.Bad { .. } => 0i64 }).to_i32()
+                            let oy = (try { (ocur.field("y")?).as_i64()? } catch { std.json.Bad { .. } => 0i64 }).to_i32()
+                            let ow = (try { (ocur.field("width")?).as_i64()? } catch { std.json.Bad { .. } => 0i64 }).to_i32()
+                            let oh = (try { (ocur.field("height")?).as_i64()? } catch { std.json.Bad { .. } => 0i64 }).to_i32()
+                            let oblur = try { (ocur.field("blur")?).as_bool()? } catch { std.json.Bad { .. } => false }
+                            let okf = try { (ocur.field("keep_focus")?).as_bool()? } catch { std.json.Bad { .. } => false }
+                            let opt = try { (ocur.field("passthrough")?).as_bool()? } catch { std.json.Bad { .. } => false }
+                            if ow > 0i32 && oh > 0i32 {
+                                parsed.push(artery.state.render_frame.ShellOverlayRect {
+                                    rect: artery.state.views.Rect { x: ox, y: oy, width: ow, height: oh },
+                                    blur: oblur,
+                                    keep_focus: okf,
+                                    passthrough: opt,
+                                })
+                            }
+                            pos = end + 1u64
+                            continue
+                        }
+                        break
+                    }
+                    pos += 1u64
+                }
+            }
+        }
+        let had_focus_overlay = false
+        for oi in 0..state.overlays.len() {
+            if !state.overlays[oi].keep_focus && !state.overlays[oi].passthrough {
+                had_focus_overlay = true
+                break
+            }
+        }
+        let has_focus_overlay = false
+        for oi in 0..parsed.len() {
+            if !parsed[oi].keep_focus && !parsed[oi].passthrough {
+                has_focus_overlay = true
+                break
+            }
+        }
+        state.overlays = move parsed
+        rt.shell_overlay_open = has_focus_overlay
+        if has_focus_overlay && !had_focus_overlay && rt.shell_surface_id != 0u64 {
+            rt.focus_wl_surface(rt.shell_surface_id)
+        }
+        // NEVER re-hit-test or send motion while pointer is locked!
         state.needs_render = true
         return
     }
@@ -1087,7 +1178,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.xw.wl_clip_bytes = []
                 rt.xw.wl_clip_mimes = []
                 rt.handlers.selection.clear_clipboard()
-                rt.broadcast_wl_offer(false, [], true)
+                rt.broadcast_wl_offer(false, [], true, true)
             }
             if prim_changed {
                 rt.publish_clipboard_bytes(true, prim_mimes, prim_bytes, true)
@@ -1095,7 +1186,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.Vei
                 rt.xw.primary_active = false
                 rt.xw.wl_primary_bytes = []
                 rt.xw.wl_primary_mimes = []
-                rt.broadcast_wl_offer(true, [], true)
+                rt.broadcast_wl_offer(true, [], true, true)
             }
         }
     }

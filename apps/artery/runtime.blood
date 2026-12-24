@@ -131,6 +131,7 @@ pub struct ArteryRuntime {
     pub focused_wl_surface: u64 = 0
     pub pointer_wl_surface: u64 = 0
     pub ptr_clients: Map<u64, u64> = Map.new()
+    pub entered_pointers: Map<u64, u64> = Map.new()
     pub xwayland: Option<vein.xwayland.XwaylandProcess> = .None
     pub x11wm: Option<vein.xwayland.X11Wm> = .None
     pub surface_pixels: Vec<ShmSurfacePixels> = []
@@ -1082,12 +1083,14 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     let ly: f64 = state.input.pointer_y
     let hit_layer = false
     let builtin_locked = state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked
-    // Check Overlay/Top layer-shell surfaces first (e.g. slurp for screenshot-select).
+    // Check Overlay/Top layer-shell surfaces first (e.g. slurp for screenshot-select),
+    // only after they have a committed buffer (unmapped pre-configure surfaces must not steal input).
     if !builtin_locked {
         for lmi in 0..rt.space.layer_maps.len() {
             for li in 0..rt.space.layer_maps[lmi].layers.len() {
                 let ls = rt.space.layer_maps[lmi].layers[li]
-                if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
+                let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
+                if ls.mapped && has_buf && (ls.level == .Overlay || ls.level == .Top) {
                     let rx = ls.configured_rect.x.to_f64()
                     let ry = ls.configured_rect.y.to_f64()
                     let rw = ls.configured_rect.width.to_f64()
@@ -1102,6 +1105,24 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                 }
             }
             if hit_layer { break }
+        }
+    }
+    // Interactive shell overlays (launcher, notifications, settings, etc.) sit above normal views.
+    if !builtin_locked && !hit_layer && rt.shell_surface_id != 0u64 {
+        for oi in 0..state.overlays.len() {
+            let ov = state.overlays[oi]
+            if ov.passthrough { continue }
+            let rx = ov.rect.x.to_f64()
+            let ry = ov.rect.y.to_f64()
+            let rw = ov.rect.width.to_f64()
+            let rh = ov.rect.height.to_f64()
+            if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
+                hit_surf = rt.shell_surface_id
+                lx = state.input.pointer_x
+                ly = state.input.pointer_y
+                hit_layer = true
+                break
+            }
         }
     }
     if !builtin_locked && !hit_layer {
@@ -1148,24 +1169,28 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     }
     if hit_surf != rt.pointer_wl_surface {
         if rt.pointer_wl_surface != 0u64 {
-            let old_pcid = rt.surface_client_id(rt.pointer_wl_surface)
+            let old_surf = rt.pointer_wl_surface
             let ser_l = rt.next_wl_serial
             rt.next_wl_serial += 1u32
             for pi in 0..rt.wl_pointers.len() {
                 let p = rt.wl_pointers[pi]
-                if old_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(old_pcid) {
-                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(rt.pointer_wl_surface)], [])
+                if rt.entered_pointers.get_cloned(p) == .Some(old_surf) {
+                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(old_surf)], [])
+                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    let _ = rt.entered_pointers.remove(p)
                 }
             }
         }
         rt.pointer_wl_surface = hit_surf
-        if hit_surf != 0u64 {
-            let new_pcid = rt.surface_client_id(hit_surf)
-            let ser_e = rt.next_wl_serial
-            rt.next_wl_serial += 1u32
-            for pi in 0..rt.wl_pointers.len() {
-                let p = rt.wl_pointers[pi]
-                if new_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(new_pcid) {
+    }
+    if hit_surf != 0u64 {
+        let pcid = rt.surface_client_id(hit_surf)
+        for pi in 0..rt.wl_pointers.len() {
+            let p = rt.wl_pointers[pi]
+            if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) {
+                if rt.entered_pointers.get_cloned(p) != .Some(hit_surf) {
+                    let ser_e = rt.next_wl_serial
+                    rt.next_wl_serial += 1u32
                     vein.wl.post_event(
                         p,
                         vein.proto.EV_WL_POINTER_ENTER,
@@ -1173,21 +1198,16 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                         []
                     )
                     vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    rt.entered_pointers.insert(p, hit_surf)
+                } else {
+                    vein.wl.post_event(
+                        p,
+                        vein.proto.EV_WL_POINTER_MOTION,
+                        [vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
+                        []
+                    )
+                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
                 }
-            }
-        }
-    } else if hit_surf != 0u64 {
-        let pcid = rt.surface_client_id(hit_surf)
-        for pi in 0..rt.wl_pointers.len() {
-            let p = rt.wl_pointers[pi]
-            if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) {
-                vein.wl.post_event(
-                    p,
-                    vein.proto.EV_WL_POINTER_MOTION,
-                    [vein.wl.RawArg.uint(time_ms), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
-                    []
-                )
-                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
             }
         }
     }
@@ -1280,7 +1300,8 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             for lmi in 0..rt.space.layer_maps.len() {
                 for li in 0..rt.space.layer_maps[lmi].layers.len() {
                     let ls = rt.space.layer_maps[lmi].layers[li]
-                    if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
+                    let has_buf = rt.lc.surface_has_committed_buf.get_cloned(ls.surface_id) ?? false
+                    if ls.mapped && has_buf && (ls.level == .Overlay || ls.level == .Top) {
                         let rx = ls.configured_rect.x.to_f64()
                         let ry = ls.configured_rect.y.to_f64()
                         let rw = ls.configured_rect.width.to_f64()
@@ -1295,6 +1316,23 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                     }
                 }
                 if hit_layer { break }
+            }
+        }
+        if !builtin_locked && !hit_layer && rt.shell_surface_id != 0u64 {
+            for oi in 0..state.overlays.len() {
+                let ov = state.overlays[oi]
+                if ov.passthrough { continue }
+                let rx = ov.rect.x.to_f64()
+                let ry = ov.rect.y.to_f64()
+                let rw = ov.rect.width.to_f64()
+                let rh = ov.rect.height.to_f64()
+                if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                    clicked_surf = rt.shell_surface_id
+                    clicked_lx = px
+                    clicked_ly = py
+                    hit_layer = true
+                    break
+                }
             }
         }
         if !builtin_locked && !hit_layer {
@@ -1353,25 +1391,29 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             rt.focus_wl_surface(clicked_surf)
             if clicked_surf != rt.pointer_wl_surface {
                 if rt.pointer_wl_surface != 0u64 {
-                    let old_pcid = rt.surface_client_id(rt.pointer_wl_surface)
+                    let old_surf = rt.pointer_wl_surface
                     let ser_l = rt.next_wl_serial
                     rt.next_wl_serial += 1u32
                     for pi in 0..rt.wl_pointers.len() {
                         let p = rt.wl_pointers[pi]
-                        if old_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(old_pcid) {
-                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(rt.pointer_wl_surface)], [])
+                        if rt.entered_pointers.get_cloned(p) == .Some(old_surf) {
+                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(old_surf)], [])
+                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                            let _ = rt.entered_pointers.remove(p)
                         }
                     }
                 }
                 rt.pointer_wl_surface = clicked_surf
-                let new_pcid = rt.surface_client_id(clicked_surf)
-                let ser_e = rt.next_wl_serial
-                rt.next_wl_serial += 1u32
-                let cfx = (clicked_lx * 256.0).to_i32()
-                let cfy = (clicked_ly * 256.0).to_i32()
-                for pi in 0..rt.wl_pointers.len() {
-                    let p = rt.wl_pointers[pi]
-                    if new_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(new_pcid) {
+            }
+            let new_pcid = rt.surface_client_id(clicked_surf)
+            let cfx = (clicked_lx * 256.0).to_i32()
+            let cfy = (clicked_ly * 256.0).to_i32()
+            for pi in 0..rt.wl_pointers.len() {
+                let p = rt.wl_pointers[pi]
+                if new_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(new_pcid) {
+                    if rt.entered_pointers.get_cloned(p) != .Some(clicked_surf) {
+                        let ser_e = rt.next_wl_serial
+                        rt.next_wl_serial += 1u32
                         vein.wl.post_event(
                             p,
                             vein.proto.EV_WL_POINTER_ENTER,
@@ -1379,6 +1421,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                             []
                         )
                         vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                        rt.entered_pointers.insert(p, clicked_surf)
                     }
                 }
             }
@@ -1407,7 +1450,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
     rt.next_wl_serial += 1u32
     for pi in 0..rt.wl_pointers.len() {
         let p = rt.wl_pointers[pi]
-        if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) {
+        if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) && rt.entered_pointers.get_cloned(p) == .Some(rt.pointer_wl_surface) {
             vein.wl.post_event(
                 p,
                 vein.proto.EV_WL_POINTER_BUTTON,
@@ -2217,46 +2260,22 @@ priv fn ArteryRuntime.draw_gles_surface_tree(
             }
         }
         if tex_id != 0u64 && bw > 0i32 && bh > 0i32 {
-            let eff_src_x: f32 = (src_x * scale_i).to_f32()
-            let eff_src_y: f32 = (src_y * scale_i).to_f32()
-            let eff_src_w: f32 = (bw - src_x * scale_i).to_f32()
-            let eff_src_h: f32 = (bh - src_y * scale_i).to_f32()
-            let eff_dst_w: i32 = (bw / scale_i) - src_x
-            let eff_dst_h: i32 = (bh / scale_i) - src_y
-            if vp_src is .Some(vs) {
-                eff_src_x = vs.x.to_f32() + (src_x * scale_i).to_f32()
-                eff_src_y = vs.y.to_f32() + (src_y * scale_i).to_f32()
-                eff_src_w = vs.w.to_f32()
-                eff_src_h = vs.h.to_f32()
-            }
-            if vp_dst is .Some(vd) {
-                let full_dw = vd.w
-                let full_dh = vd.h
-                if src_x > 0 && full_dw > src_x {
-                    eff_src_x = eff_src_x
-                    eff_src_w = eff_src_w * ((full_dw - src_x).to_f32() / full_dw.to_f32())
-                    eff_dst_w = full_dw - src_x
-                } else {
-                    eff_dst_w = full_dw
-                }
-                if src_y > 0 && full_dh > src_y {
-                    eff_src_y = eff_src_y
-                    eff_src_h = eff_src_h * ((full_dh - src_y).to_f32() / full_dh.to_f32())
-                    eff_dst_h = full_dh - src_y
-                } else {
-                    eff_dst_h = full_dh
-                }
-            }
-            if max_w > 0 && max_h > 0 {
-                if eff_dst_w > max_w {
-                    eff_src_w = eff_src_w * (max_w.to_f32() / eff_dst_w.to_f32())
-                    eff_dst_w = max_w
-                }
-                if eff_dst_h > max_h {
-                    eff_src_h = eff_src_h * (max_h.to_f32() / eff_dst_h.to_f32())
-                    eff_dst_h = max_h
-                }
-            }
+            let full_dw: f32 = if vp_dst is .Some(vd) { vd.w.to_f32() } else { bw.to_f32() / scale_i.to_f32() }
+            let full_dh: f32 = if vp_dst is .Some(vd) { vd.h.to_f32() } else { bh.to_f32() / scale_i.to_f32() }
+            let base_sx: f32 = if vp_src is .Some(vs) { vs.x.to_f32() } else { 0.0f32 }
+            let base_sy: f32 = if vp_src is .Some(vs) { vs.y.to_f32() } else { 0.0f32 }
+            let base_sw: f32 = if vp_src is .Some(vs) { vs.w.to_f32() } else { bw.to_f32() }
+            let base_sh: f32 = if vp_src is .Some(vs) { vs.h.to_f32() } else { bh.to_f32() }
+            let sx_px: f32 = if full_dw > 0.0f32 { base_sw / full_dw } else { scale_i.to_f32() }
+            let sy_px: f32 = if full_dh > 0.0f32 { base_sh / full_dh } else { scale_i.to_f32() }
+            let eff_dst_w: i32 = full_dw.to_i32() - src_x
+            let eff_dst_h: i32 = full_dh.to_i32() - src_y
+            if max_w > 0 && eff_dst_w > max_w { eff_dst_w = max_w }
+            if max_h > 0 && eff_dst_h > max_h { eff_dst_h = max_h }
+            let eff_src_x: f32 = base_sx + src_x.to_f32() * sx_px
+            let eff_src_y: f32 = base_sy + src_y.to_f32() * sy_px
+            let eff_src_w: f32 = eff_dst_w.to_f32() * sx_px
+            let eff_src_h: f32 = eff_dst_h.to_f32() * sy_px
             if eff_dst_w > 0 && eff_dst_h > 0 && eff_src_w > 0.0f32 && eff_src_h > 0.0f32 {
                 let ux = eff_src_x / bw.to_f32()
                 let uy = eff_src_y / bh.to_f32()
@@ -2343,44 +2362,22 @@ priv fn ArteryRuntime.push_vk_surface_tree(
             }
         }
         if tex_id != 0u64 && bw > 0i32 && bh > 0i32 {
-            let eff_src_x: f32 = (src_x * scale_i).to_f32()
-            let eff_src_y: f32 = (src_y * scale_i).to_f32()
-            let eff_src_w: f32 = (bw - src_x * scale_i).to_f32()
-            let eff_src_h: f32 = (bh - src_y * scale_i).to_f32()
-            let eff_dst_w: i32 = (bw / scale_i) - src_x
-            let eff_dst_h: i32 = (bh / scale_i) - src_y
-            if vp_src is .Some(vs) {
-                eff_src_x = vs.x.to_f32() + (src_x * scale_i).to_f32()
-                eff_src_y = vs.y.to_f32() + (src_y * scale_i).to_f32()
-                eff_src_w = vs.w.to_f32()
-                eff_src_h = vs.h.to_f32()
-            }
-            if vp_dst is .Some(vd) {
-                let full_dw = vd.w
-                let full_dh = vd.h
-                if src_x > 0 && full_dw > src_x {
-                    eff_src_w = eff_src_w * ((full_dw - src_x).to_f32() / full_dw.to_f32())
-                    eff_dst_w = full_dw - src_x
-                } else {
-                    eff_dst_w = full_dw
-                }
-                if src_y > 0 && full_dh > src_y {
-                    eff_src_h = eff_src_h * ((full_dh - src_y).to_f32() / full_dh.to_f32())
-                    eff_dst_h = full_dh - src_y
-                } else {
-                    eff_dst_h = full_dh
-                }
-            }
-            if max_w > 0 && max_h > 0 {
-                if eff_dst_w > max_w {
-                    eff_src_w = eff_src_w * (max_w.to_f32() / eff_dst_w.to_f32())
-                    eff_dst_w = max_w
-                }
-                if eff_dst_h > max_h {
-                    eff_src_h = eff_src_h * (max_h.to_f32() / eff_dst_h.to_f32())
-                    eff_dst_h = max_h
-                }
-            }
+            let full_dw: f32 = if vp_dst is .Some(vd) { vd.w.to_f32() } else { bw.to_f32() / scale_i.to_f32() }
+            let full_dh: f32 = if vp_dst is .Some(vd) { vd.h.to_f32() } else { bh.to_f32() / scale_i.to_f32() }
+            let base_sx: f32 = if vp_src is .Some(vs) { vs.x.to_f32() } else { 0.0f32 }
+            let base_sy: f32 = if vp_src is .Some(vs) { vs.y.to_f32() } else { 0.0f32 }
+            let base_sw: f32 = if vp_src is .Some(vs) { vs.w.to_f32() } else { bw.to_f32() }
+            let base_sh: f32 = if vp_src is .Some(vs) { vs.h.to_f32() } else { bh.to_f32() }
+            let sx_px: f32 = if full_dw > 0.0f32 { base_sw / full_dw } else { scale_i.to_f32() }
+            let sy_px: f32 = if full_dh > 0.0f32 { base_sh / full_dh } else { scale_i.to_f32() }
+            let eff_dst_w: i32 = full_dw.to_i32() - src_x
+            let eff_dst_h: i32 = full_dh.to_i32() - src_y
+            if max_w > 0 && eff_dst_w > max_w { eff_dst_w = max_w }
+            if max_h > 0 && eff_dst_h > max_h { eff_dst_h = max_h }
+            let eff_src_x: f32 = base_sx + src_x.to_f32() * sx_px
+            let eff_src_y: f32 = base_sy + src_y.to_f32() * sy_px
+            let eff_src_w: f32 = eff_dst_w.to_f32() * sx_px
+            let eff_src_h: f32 = eff_dst_h.to_f32() * sy_px
             if eff_dst_w > 0 && eff_dst_h > 0 && eff_src_w > 0.0f32 && eff_src_h > 0.0f32 {
                 let ux = eff_src_x / bw.to_f32()
                 let uy = eff_src_y / bh.to_f32()
@@ -2591,14 +2588,16 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                             rt.push_vk_surface_tree(mut frame, pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, 0i32, 0i32, pop.geometry.width, pop.geometry.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                         }
                         if rt.shell_surface_id != 0u64 {
-                            if rt.shell_overlay_open {
-                                let px_i = state.input.pointer_x.to_i32()
-                                if px_i >= ox && px_i < ox + ow {
-                                    let pw = if ow > 640i32 { 640i32 } else { ow }
-                                    let ph = if oh > 640i32 { 640i32 } else { oh }
-                                    let rx = ox + (ow - pw) / 2i32
-                                    let ry = (oh - ph) / 2i32
-                                    rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, rx, ry, rx, ry, pw, ph, 10.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                            if !state.overlays.is_empty() {
+                                for ovi in 0..state.overlays.len() {
+                                    let ov = state.overlays[ovi]
+                                    let x0 = std.num.max(ov.rect.x, ox)
+                                    let y0 = std.num.max(ov.rect.y, oy)
+                                    let x1 = std.num.min(ov.rect.x + ov.rect.width, ox + ow)
+                                    let y1 = std.num.min(ov.rect.y + ov.rect.height, oy + oh)
+                                    if x1 > x0 && y1 > y0 {
+                                        rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, x0, y0, x0, y0, x1 - x0, y1 - y0, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                                    }
                                 }
                             } else if logo_held {
                                 rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, ox, oy, ox, oy, ow, 36i32, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
@@ -2767,14 +2766,16 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                             rt.draw_gles_surface_tree(gles, pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, 0i32, 0i32, pop.geometry.width, pop.geometry.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
                         }
                         if rt.shell_surface_id != 0u64 {
-                            if rt.shell_overlay_open {
-                                let px_i = state.input.pointer_x.to_i32()
-                                if px_i >= ox && px_i < ox + ow {
-                                    let pw = if ow > 640i32 { 640i32 } else { ow }
-                                    let ph = if oh > 640i32 { 640i32 } else { oh }
-                                    let rx = ox + (ow - pw) / 2i32
-                                    let ry = (oh - ph) / 2i32
-                                    rt.draw_gles_surface_tree(gles, rt.shell_surface_id, rx, ry, rx, ry, pw, ph, 10.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                            if !state.overlays.is_empty() {
+                                for ovi in 0..state.overlays.len() {
+                                    let ov = state.overlays[ovi]
+                                    let x0 = std.num.max(ov.rect.x, ox)
+                                    let y0 = std.num.max(ov.rect.y, oy)
+                                    let x1 = std.num.min(ov.rect.x + ov.rect.width, ox + ow)
+                                    let y1 = std.num.min(ov.rect.y + ov.rect.height, oy + oh)
+                                    if x1 > x0 && y1 > y0 {
+                                        rt.draw_gles_surface_tree(gles, rt.shell_surface_id, x0, y0, x0, y0, x1 - x0, y1 - y0, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                                    }
                                 }
                             } else if logo_held {
                                 rt.draw_gles_surface_tree(gles, rt.shell_surface_id, ox, oy, ox, oy, ow, 36i32, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
@@ -4037,45 +4038,31 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
         rt.composite_surface_tree(pop.surface_id, px_off + pop.geometry.x, py_off + pop.geometry.y, pop.geometry.width, pop.geometry.height, 0i32)
     }
 
-    // Float shell bar / active overlay (launcher, clipboard, notifications) ABOVE views.
+    // Float shell bar / exact `shell.overlay` rects (launcher, clipboard, notifications) ABOVE views.
     if rt.shell_surface_id != 0u64 {
         let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
-        if rt.shell_overlay_open {
-            // Blit only the centered overlay panel region on the active output so tiled
-            // windows remain visible around the picker instead of being covered by the
-            // opaque shell background.
-            let out_x: i32 = 0i32
-            let out_w: i32 = fw
-            let out_h: i32 = fh
-            let px = state.input.pointer_x.to_i32()
-            for oi in 0..rt.drm_outputs.len() {
-                let o = rt.drm_outputs[oi]
-                let ox = o.x.to_i32()
-                let ow = o.width.to_i32()
-                if px >= ox && px < ox + ow {
-                    out_x = ox
-                    out_w = ow
-                    out_h = o.height.to_i32()
-                    break
+        if !state.overlays.is_empty() {
+            for ovi in 0..state.overlays.len() {
+                let ov = state.overlays[ovi]
+                let rx = std.num.max(ov.rect.x, 0i32)
+                let ry = std.num.max(ov.rect.y, 0i32)
+                let rw = std.num.min(ov.rect.x + ov.rect.width, fw) - rx
+                let rh = std.num.min(ov.rect.y + ov.rect.height, fh) - ry
+                if rw <= 0i32 || rh <= 0i32 { continue }
+                if rt.find_surface_pixels(rt.shell_surface_id) is .Some(spi) {
+                    let sp = rt.surface_pixels[spi]
+                    artery.runtime_lock_clip.blend_surface_onto(
+                        mut rt.framebuffer, fw, fh, sp.pixels.view_of(), rw, rh, sp.stride, sp.format, rx, ry, rx, ry
+                    )
                 }
-            }
-            let pw = if out_w > 640i32 { 640i32 } else { out_w }
-            let ph = if out_h > 640i32 { 640i32 } else { out_h }
-            let rx = out_x + (out_w - pw) / 2i32
-            let ry = (out_h - ph) / 2i32
-            if rt.find_surface_pixels(rt.shell_surface_id) is .Some(spi) {
-                let sp = rt.surface_pixels[spi]
-                artery.runtime_lock_clip.blend_surface_onto(
-                    mut rt.framebuffer, fw, fh, sp.pixels.view_of(), pw, ph, sp.stride, sp.format, rx, ry, rx, ry
-                )
-            }
-            if rt.compositor.subcompositor.children_of.get_cloned(rt.shell_surface_id) is .Some(children) {
-                for ci in 0..children.len() {
-                    if rt.find_surface_pixels(children[ci]) is .Some(cpi) {
-                        let csp = rt.surface_pixels[cpi]
-                        artery.runtime_lock_clip.blend_surface_onto(
-                            mut rt.framebuffer, fw, fh, csp.pixels.view_of(), pw, ph, csp.stride, csp.format, rx, ry, rx, ry
-                        )
+                if rt.compositor.subcompositor.children_of.get_cloned(rt.shell_surface_id) is .Some(children) {
+                    for ci in 0..children.len() {
+                        if rt.find_surface_pixels(children[ci]) is .Some(cpi) {
+                            let csp = rt.surface_pixels[cpi]
+                            artery.runtime_lock_clip.blend_surface_onto(
+                                mut rt.framebuffer, fw, fh, csp.pixels.view_of(), rw, rh, csp.stride, csp.format, rx, ry, rx, ry
+                            )
+                        }
                     }
                 }
             }
@@ -4271,6 +4258,12 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             let _ = rt.handlers.layer.on_client_disconnect(r.client_id, mut rt.space)
             let _ = rt.handlers.xdg.on_client_disconnect(r.client_id, mut rt.space)
+            for pi in 0..rt.wl_pointers.len() {
+                let pid = rt.wl_pointers[pi]
+                if rt.ptr_clients.get_cloned(pid) == .Some(r.client_id) {
+                    let _ = rt.entered_pointers.remove(pid)
+                }
+            }
             rt.wl_pointers.retain { pid => rt.ptr_clients.get_cloned(pid) != .Some(r.client_id) }
             rt.wl_keyboards.retain { kid => rt.lc.kbd_clients.get_cloned(kid) != .Some(r.client_id) }
             rt.wl_outputs.retain { pair => rt.wl_output_clients.get_cloned(pair.0) != .Some(r.client_id) }
@@ -4459,9 +4452,6 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                                     if ls.surface_id == r.obj_id {
                                         if ls.keyboard_interactivity != .None {
                                             rt.focus_wl_surface(r.obj_id)
-                                        }
-                                        if ls.level == .Overlay || ls.level == .Top {
-                                            rt.dispatch_pointer_motion(mut state, state.input.pointer_x, state.input.pointer_y, now_ms.to_u32(), now_ms)
                                         }
                                         break
                                     }

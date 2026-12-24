@@ -70,6 +70,7 @@ pub struct ShellOverlayRect {
     pub rect: artery.state.views.Rect
     pub blur: bool = false
     pub keep_focus: bool = false
+    pub passthrough: bool = false
 }
 
 pub fn effective_opacity(
