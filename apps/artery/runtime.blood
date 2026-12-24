@@ -140,6 +140,7 @@ pub struct ArteryRuntime {
     pub links: Vec<ViewLink> = []
     pub x11_links: Vec<X11ViewLink> = []
     pub wl_outputs: Vec<(u64, u64)> = []
+    pub wl_output_clients: Map<u64, u64> = Map.new()
     pub xdg_outputs: Vec<(u64, u64)> = []
     pub wl_seats: Vec<u64> = []
     pub wl_keyboards: Vec<u64> = []
@@ -858,8 +859,10 @@ priv fn ArteryRuntime.dispatch_key_press(
     time_ms: u32,
     now_ms: u64
 ) needs { vein.VeinSys, artery.sys.ArterySys } {
-    rt.lc.last_activity_ms = now_ms
-    state.input.idle.notify_activity(now_ms)
+    artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
+    if state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked && rt.shell_surface_id != 0u64 {
+        rt.focus_wl_surface(rt.shell_surface_id)
+    }
     let consumed = false
     if is_pressed {
         let ks = evdev_to_keysym(evdev_key)
@@ -892,7 +895,15 @@ priv fn ArteryRuntime.dispatch_key_press(
                         state.ipc.broadcast("{\"type\":\"shell.reload\"}", false)
                     }
                     .Lock => {
-                        state.lock_power.request_lock(now_ms)
+                        state.lock_power.perform_lock_now()
+                        let _ = state.capture.reap_on_lock()
+                        state.input.release_grabs()
+                        if state.lock_power.lock_owned_by_shell && rt.shell_surface_id != 0u64 {
+                            let gen = state.lock_power.lock_generation
+                            state.lock_power.lock_broadcast_generation = gen
+                            state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
+                            rt.focus_wl_surface(rt.shell_surface_id)
+                        }
                         state.needs_render = true
                     }
                     .Blank => {
@@ -900,8 +911,16 @@ priv fn ArteryRuntime.dispatch_key_press(
                         state.needs_render = true
                     }
                     .LockBlank => {
-                        state.lock_power.request_lock(now_ms)
+                        state.lock_power.perform_lock_now()
                         state.lock_power.outputs_blanked = true
+                        let _ = state.capture.reap_on_lock()
+                        state.input.release_grabs()
+                        if state.lock_power.lock_owned_by_shell && rt.shell_surface_id != 0u64 {
+                            let gen = state.lock_power.lock_generation
+                            state.lock_power.lock_broadcast_generation = gen
+                            state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
+                            rt.focus_wl_surface(rt.shell_surface_id)
+                        }
                         state.needs_render = true
                     }
                     .Mode(m) => {
@@ -1015,10 +1034,27 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     abs_y: f64,
     time_ms: u32,
     now_ms: u64
-) needs { vein.VeinSys } {
-    rt.lc.last_activity_ms = now_ms
-    state.input.idle.notify_activity(now_ms)
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
     state.input.move_pointer(abs_x, abs_y, now_ms)
+    // Track active output from pointer position so `output.query` / `screenshot` freeze the right monitor.
+    let active_out_name = ""
+    for oi in 0..state.outputs.list.len() {
+        let o = state.outputs.list[oi]
+        let ox = o.x.to_f64()
+        let oy = o.y.to_f64()
+        let ow = o.width.to_f64()
+        let oh = o.height.to_f64()
+        if state.input.pointer_x >= ox && state.input.pointer_x < ox + ow && state.input.pointer_y >= oy && state.input.pointer_y < oy + oh {
+            if !o.active {
+                active_out_name = o.name.clone()
+            }
+            break
+        }
+    }
+    if !active_out_name.is_empty() {
+        let _ = state.outputs.set_active(active_out_name)
+    }
     // Interactive drag-move (1) or drag-resize (2) via Mod4+Left/Right drag or xdg_toplevel.move/resize.
     if rt.interactive_grab_kind != 0u32 && rt.interactive_grab_view_id != 0u32 {
         if state.views.find_index(rt.interactive_grab_view_id) is .Some(vidx) {
@@ -1045,27 +1081,30 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     let lx: f64 = state.input.pointer_x
     let ly: f64 = state.input.pointer_y
     let hit_layer = false
+    let builtin_locked = state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked
     // Check Overlay/Top layer-shell surfaces first (e.g. slurp for screenshot-select).
-    for lmi in 0..rt.space.layer_maps.len() {
-        for li in 0..rt.space.layer_maps[lmi].layers.len() {
-            let ls = rt.space.layer_maps[lmi].layers[li]
-            if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
-                let rx = ls.configured_rect.x.to_f64()
-                let ry = ls.configured_rect.y.to_f64()
-                let rw = ls.configured_rect.width.to_f64()
-                let rh = ls.configured_rect.height.to_f64()
-                if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
-                    hit_surf = ls.surface_id
-                    lx = state.input.pointer_x - rx
-                    ly = state.input.pointer_y - ry
-                    hit_layer = true
-                    break
+    if !builtin_locked {
+        for lmi in 0..rt.space.layer_maps.len() {
+            for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                let ls = rt.space.layer_maps[lmi].layers[li]
+                if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
+                    let rx = ls.configured_rect.x.to_f64()
+                    let ry = ls.configured_rect.y.to_f64()
+                    let rw = ls.configured_rect.width.to_f64()
+                    let rh = ls.configured_rect.height.to_f64()
+                    if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
+                        hit_surf = ls.surface_id
+                        lx = state.input.pointer_x - rx
+                        ly = state.input.pointer_y - ry
+                        hit_layer = true
+                        break
+                    }
                 }
             }
+            if hit_layer { break }
         }
-        if hit_layer { break }
     }
-    if !hit_layer {
+    if !builtin_locked && !hit_layer {
         let si = state.stack_order.len()
         while si > 0 {
             si -= 1
@@ -1077,7 +1116,19 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                     let ry = v.box_rect.y.to_f64()
                     let rw = v.box_rect.width.to_f64()
                     let rh = v.box_rect.height.to_f64()
-                    if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
+                    let hit_x0 = rx
+                    let hit_y0 = ry
+                    let hit_x1 = rx + rw
+                    let hit_y1 = ry + rh
+                    if v.clip is .Some(cr) {
+                        if cr.width <= 0 || cr.height <= 0 { continue }
+                        hit_x0 = std.num.max(hit_x0, cr.x.to_f64())
+                        hit_y0 = std.num.max(hit_y0, cr.y.to_f64())
+                        hit_x1 = std.num.min(hit_x1, (cr.x + cr.width).to_f64())
+                        hit_y1 = std.num.min(hit_y1, (cr.y + cr.height).to_f64())
+                        if hit_x1 <= hit_x0 || hit_y1 <= hit_y0 { continue }
+                    }
+                    if state.input.pointer_x >= hit_x0 && state.input.pointer_x < hit_x1 && state.input.pointer_y >= hit_y0 && state.input.pointer_y < hit_y1 {
                         hit_surf = v.surface_id
                         lx = state.input.pointer_x - rx
                         ly = state.input.pointer_y - ry
@@ -1150,9 +1201,8 @@ priv fn ArteryRuntime.dispatch_pointer_button(
     btn_state: u32,
     time_ms: u32,
     now_ms: u64
-) needs { vein.VeinSys, artery.sys.ArterySys } {
-    rt.lc.last_activity_ms = now_ms
-    state.input.idle.notify_activity(now_ms)
+) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
     if btn_state == 0u32 && rt.interactive_grab_kind != 0u32 {
         rt.interactive_grab_kind = 0u32
         rt.interactive_grab_view_id = 0u32
@@ -1222,25 +1272,32 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         }
         let clicked_vid: Option<u32> = .None
         let clicked_surf: u64 = rt.shell_surface_id
+        let clicked_lx: f64 = px
+        let clicked_ly: f64 = py
         let hit_layer = false
-        for lmi in 0..rt.space.layer_maps.len() {
-            for li in 0..rt.space.layer_maps[lmi].layers.len() {
-                let ls = rt.space.layer_maps[lmi].layers[li]
-                if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
-                    let rx = ls.configured_rect.x.to_f64()
-                    let ry = ls.configured_rect.y.to_f64()
-                    let rw = ls.configured_rect.width.to_f64()
-                    let rh = ls.configured_rect.height.to_f64()
-                    if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                        clicked_surf = ls.surface_id
-                        hit_layer = true
-                        break
+        let builtin_locked = state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked
+        if !builtin_locked {
+            for lmi in 0..rt.space.layer_maps.len() {
+                for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                    let ls = rt.space.layer_maps[lmi].layers[li]
+                    if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
+                        let rx = ls.configured_rect.x.to_f64()
+                        let ry = ls.configured_rect.y.to_f64()
+                        let rw = ls.configured_rect.width.to_f64()
+                        let rh = ls.configured_rect.height.to_f64()
+                        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                            clicked_surf = ls.surface_id
+                            clicked_lx = px - rx
+                            clicked_ly = py - ry
+                            hit_layer = true
+                            break
+                        }
                     }
                 }
+                if hit_layer { break }
             }
-            if hit_layer { break }
         }
-        if !hit_layer {
+        if !builtin_locked && !hit_layer {
             let si = state.stack_order.len()
             while si > 0 {
                 si -= 1
@@ -1252,9 +1309,23 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                         let ry = v.box_rect.y.to_f64()
                         let rw = v.box_rect.width.to_f64()
                         let rh = v.box_rect.height.to_f64()
-                        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                        let hit_x0 = rx
+                        let hit_y0 = ry
+                        let hit_x1 = rx + rw
+                        let hit_y1 = ry + rh
+                        if v.clip is .Some(cr) {
+                            if cr.width <= 0 || cr.height <= 0 { continue }
+                            hit_x0 = std.num.max(hit_x0, cr.x.to_f64())
+                            hit_y0 = std.num.max(hit_y0, cr.y.to_f64())
+                            hit_x1 = std.num.min(hit_x1, (cr.x + cr.width).to_f64())
+                            hit_y1 = std.num.min(hit_y1, (cr.y + cr.height).to_f64())
+                            if hit_x1 <= hit_x0 || hit_y1 <= hit_y0 { continue }
+                        }
+                        if px >= hit_x0 && px < hit_x1 && py >= hit_y0 && py < hit_y1 {
                             clicked_vid = .Some(vid)
                             clicked_surf = v.surface_id
+                            clicked_lx = px - rx
+                            clicked_ly = py - ry
                             break
                         }
                     }
@@ -1265,9 +1336,52 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             rt.shell_overlay_open = false
             state.focused_view_id = cvid
             state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$cvid}", false)
+            if state.views.find_index(cvid) is .Some(vidx) {
+                let cv = state.views.items[vidx]
+                if cv.is_x11 && cv.x11_win != 0u32 && rt.x11wm.is_some() {
+                    let taken = rt.x11wm.clone()
+                    rt.x11wm = .None
+                    if taken is .Some(wm_in) {
+                        let wm = wm_in.clone()
+                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: cv.x11_win }, 0u32)
+                        rt.x11wm = .Some(move wm)
+                    }
+                }
+            }
         }
         if clicked_surf != 0u64 {
             rt.focus_wl_surface(clicked_surf)
+            if clicked_surf != rt.pointer_wl_surface {
+                if rt.pointer_wl_surface != 0u64 {
+                    let old_pcid = rt.surface_client_id(rt.pointer_wl_surface)
+                    let ser_l = rt.next_wl_serial
+                    rt.next_wl_serial += 1u32
+                    for pi in 0..rt.wl_pointers.len() {
+                        let p = rt.wl_pointers[pi]
+                        if old_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(old_pcid) {
+                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(rt.pointer_wl_surface)], [])
+                        }
+                    }
+                }
+                rt.pointer_wl_surface = clicked_surf
+                let new_pcid = rt.surface_client_id(clicked_surf)
+                let ser_e = rt.next_wl_serial
+                rt.next_wl_serial += 1u32
+                let cfx = (clicked_lx * 256.0).to_i32()
+                let cfy = (clicked_ly * 256.0).to_i32()
+                for pi in 0..rt.wl_pointers.len() {
+                    let p = rt.wl_pointers[pi]
+                    if new_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(new_pcid) {
+                        vein.wl.post_event(
+                            p,
+                            vein.proto.EV_WL_POINTER_ENTER,
+                            [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(clicked_surf), vein.wl.RawArg.fixed_raw(cfx), vein.wl.RawArg.fixed_raw(cfy)],
+                            []
+                        )
+                        vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    }
+                }
+            }
         }
         // Dismiss grabbed xdg_popups when clicking a different client's surface.
         let ccid = rt.surface_client_id(clicked_surf)
@@ -1751,7 +1865,8 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             y: o.y.to_i32(),
             width: o.width,
             height: o.height,
-            active: true,
+            refresh_mhz: o.refresh_mhz.to_u32(),
+            active: oi == 0u64,
         })
     }
     state.input.pointer_x = (drm_outs[0].width / 2u32).to_f64()
@@ -1793,7 +1908,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     .Ok(())
 }
 
-pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     if rt.seat is .None {
         return
     }
@@ -2322,8 +2437,8 @@ pub fn ArteryRuntime.complete_presentation_feedbacks(
         let entry = rt.compositor.presentation.pending[pi]
         let out_obj_id: u64 = 0u64
         for oi in 0..rt.wl_outputs.len() {
-            let (cid, oid) = rt.wl_outputs[oi]
-            if cid == entry.client_id {
+            let (oid, _) = rt.wl_outputs[oi]
+            if rt.wl_output_clients.get_cloned(oid) == .Some(entry.client_id) {
                 out_obj_id = oid
                 break
             }
@@ -2387,7 +2502,9 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                     }
                     let frame = vein.render.OutputFrame.new(oi + 1u64, fctx)
                     if locked {
-                        if rt.handlers.session_lock.locked || state.lock_power.locked {
+                        if !state.lock_power.outputs_blanked && state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked && state.lock_power.is_drawing() && rt.shell_surface_id != 0u64 {
+                            rt.push_vk_surface_tree(mut frame, rt.shell_surface_id, 0i32, 0i32, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32(), 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                        } else if rt.handlers.session_lock.locked || state.lock_power.locked {
                             for lsi in 0..rt.handlers.session_lock.surfaces.len() {
                                 let ls = rt.handlers.session_lock.surfaces[lsi]
                                 if ls.acked && ls.has_buffer && !ls.stale {
@@ -2431,10 +2548,27 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                     break
                                 }
                             }
+                            let vx = v.box_rect.x
+                            let vy = v.box_rect.y
+                            let vw = v.box_rect.width
+                            let vh = v.box_rect.height
+                            if v.clip is .Some(cr) {
+                                let x0 = std.num.max(vx, cr.x)
+                                let y0 = std.num.max(vy, cr.y)
+                                let x1 = std.num.min(vx + vw, cr.x + cr.width)
+                                let y1 = std.num.min(vy + vh, cr.y + cr.height)
+                                if x1 <= x0 || y1 <= y0 { continue }
+                                gx += x0 - vx
+                                gy += y0 - vy
+                                vx = x0
+                                vy = y0
+                                vw = x1 - x0
+                                vh = y1 - y0
+                            }
                             let eff_op = v.opacity * v.rule_opacity
                             let op_c = if eff_op < 0.0f32 { 0.0f32 } else if eff_op > 1.0f32 { 1.0f32 } else { eff_op }
                             let rad = if v.fullscreen || v.square { 0.0f32 } else { state.corner_radius.to_f32() }
-                            rt.push_vk_surface_tree(mut frame, v.surface_id, v.box_rect.x, v.box_rect.y, gx, gy, v.box_rect.width, v.box_rect.height, rad, op_c, ox, oy, ow, oh, 0i32)
+                            rt.push_vk_surface_tree(mut frame, v.surface_id, vx, vy, gx, gy, vw, vh, rad, op_c, ox, oy, ow, oh, 0i32)
                         }
                         for pi in 0..rt.space.popups.popups.len() {
                             let pop = rt.space.popups.popups[pi]
@@ -2543,7 +2677,9 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                     }
                     if locked {
                         vein.render.VeinRenderSys.gles_clear(gles.handle, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
-                        if rt.handlers.session_lock.locked || state.lock_power.locked {
+                        if !state.lock_power.outputs_blanked && state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked && state.lock_power.is_drawing() && rt.shell_surface_id != 0u64 {
+                            rt.draw_gles_surface_tree(gles, rt.shell_surface_id, 0i32, 0i32, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32(), 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
+                        } else if rt.handlers.session_lock.locked || state.lock_power.locked {
                             for lsi in 0..rt.handlers.session_lock.surfaces.len() {
                                 let ls = rt.handlers.session_lock.surfaces[lsi]
                                 if ls.acked && ls.has_buffer && !ls.stale {
@@ -2588,10 +2724,27 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                                     break
                                 }
                             }
+                            let vx = v.box_rect.x
+                            let vy = v.box_rect.y
+                            let vw = v.box_rect.width
+                            let vh = v.box_rect.height
+                            if v.clip is .Some(cr) {
+                                let x0 = std.num.max(vx, cr.x)
+                                let y0 = std.num.max(vy, cr.y)
+                                let x1 = std.num.min(vx + vw, cr.x + cr.width)
+                                let y1 = std.num.min(vy + vh, cr.y + cr.height)
+                                if x1 <= x0 || y1 <= y0 { continue }
+                                gx += x0 - vx
+                                gy += y0 - vy
+                                vx = x0
+                                vy = y0
+                                vw = x1 - x0
+                                vh = y1 - y0
+                            }
                             let eff_op = v.opacity * v.rule_opacity
                             let op_c = if eff_op < 0.0f32 { 0.0f32 } else if eff_op > 1.0f32 { 1.0f32 } else { eff_op }
                             let rad = if v.fullscreen || v.square { 0.0f32 } else { state.corner_radius.to_f32() }
-                            rt.draw_gles_surface_tree(gles, v.surface_id, v.box_rect.x, v.box_rect.y, gx, gy, v.box_rect.width, v.box_rect.height, rad, op_c, ox, oy, ow, oh, 0i32)
+                            rt.draw_gles_surface_tree(gles, v.surface_id, vx, vy, gx, gy, vw, vh, rad, op_c, ox, oy, ow, oh, 0i32)
                         }
                         for pi in 0..rt.space.popups.popups.len() {
                             let pop = rt.space.popups.popups[pi]
@@ -3757,7 +3910,9 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
             rt.framebuffer[px + 3] = 0xffu8
             px += 4
         }
-        if rt.handlers.session_lock.locked || state.lock_power.locked {
+        if !state.lock_power.outputs_blanked && state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked && state.lock_power.is_drawing() && rt.shell_surface_id != 0u64 {
+            rt.composite_surface_tree(rt.shell_surface_id, 0i32, 0i32, fw, fh, 0i32)
+        } else if rt.handlers.session_lock.locked || state.lock_power.locked {
             for lsi in 0..rt.handlers.session_lock.surfaces.len() {
                 let ls = rt.handlers.session_lock.surfaces[lsi]
                 if ls.acked && ls.has_buffer && !ls.stale {
@@ -3797,16 +3952,27 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
         if !v.mapped || !v.visible || v.minimized {
             continue
         }
-        // Zero-area crop hides the window cleanly instead of drawing it unclipped.
-        if v.clip is .Some(cr) {
-            if cr.width <= 0 || cr.height <= 0 {
-                continue
-            }
-        }
         let dst_x = v.box_rect.x
         let dst_y = v.box_rect.y
         let dst_w = v.box_rect.width
         let dst_h = v.box_rect.height
+        let clip_dx: i32 = 0i32
+        let clip_dy: i32 = 0i32
+        if v.clip is .Some(cr) {
+            let x0 = std.num.max(dst_x, cr.x)
+            let y0 = std.num.max(dst_y, cr.y)
+            let x1 = std.num.min(dst_x + dst_w, cr.x + cr.width)
+            let y1 = std.num.min(dst_y + dst_h, cr.y + cr.height)
+            if x1 <= x0 || y1 <= y0 {
+                continue
+            }
+            clip_dx = x0 - dst_x
+            clip_dy = y0 - dst_y
+            dst_x = x0
+            dst_y = y0
+            dst_w = x1 - x0
+            dst_h = y1 - y0
+        }
         if redact_private && !v.capture_allowed {
             for row in 0..dst_h {
                 let sy = dst_y + row
@@ -3830,13 +3996,13 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
                     )
                 }
                 // Apply xdg_surface.set_window_geometry offset (strips GTK3/Firefox CSD shadow margins).
-                let gx: i32 = 0i32
-                let gy: i32 = 0i32
+                let gx: i32 = clip_dx
+                let gy: i32 = clip_dy
                 for xsi in 0..rt.handlers.xdg.surfaces.len() {
                     let xs = rt.handlers.xdg.surfaces[xsi]
                     if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
-                        gx = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
-                        gy = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+                        if xs.geometry.x > 0i32 { gx += xs.geometry.x }
+                        if xs.geometry.y > 0i32 { gy += xs.geometry.y }
                         break
                     }
                 }
@@ -4066,7 +4232,7 @@ priv fn ArteryRuntime.complete_pending_captures(mut rt: ArteryRuntime, state: ar
                 break
             }
             if !handled_window {
-                rt.composite_framebuffer(state, true)
+                rt.capture_framebuffer(state, true)
                 let rc = vein.VeinSys.wl_shm_write_buffer(
                     f.buffer_id,
                     rt.framebuffer.view_of(),
@@ -4103,6 +4269,11 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             if rt.handlers.session_lock.on_client_disconnect(r.client_id) {
                 artery.sys.log_err("session lock client exited without unlocking; session stays locked")
             }
+            let _ = rt.handlers.layer.on_client_disconnect(r.client_id, mut rt.space)
+            let _ = rt.handlers.xdg.on_client_disconnect(r.client_id, mut rt.space)
+            rt.wl_pointers.retain { pid => rt.ptr_clients.get_cloned(pid) != .Some(r.client_id) }
+            rt.wl_keyboards.retain { kid => rt.lc.kbd_clients.get_cloned(kid) != .Some(r.client_id) }
+            rt.wl_outputs.retain { pair => rt.wl_output_clients.get_cloned(pair.0) != .Some(r.client_id) }
             if rt.pointer_wl_surface != 0u64 && rt.surface_client_id(rt.pointer_wl_surface) == r.client_id {
                 rt.pointer_wl_surface = 0u64
             }
@@ -4123,6 +4294,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         if r.kind == vein.wl.EV_GLOBAL_BIND {
             if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
                 let oid = vein.VeinSys.wl_obj_output_id(r.obj_id)
+                rt.wl_output_clients.insert(r.obj_id, r.client_id)
                 if oid != 0u64 {
                     rt.wl_outputs.push((r.obj_id, oid))
                 } else {
@@ -4284,8 +4456,13 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             for lmi in 0..rt.space.layer_maps.len() {
                                 for lj in 0..rt.space.layer_maps[lmi].layers.len() {
                                     let ls = rt.space.layer_maps[lmi].layers[lj]
-                                    if ls.surface_id == r.obj_id && ls.keyboard_interactivity != .None {
-                                        rt.focus_wl_surface(r.obj_id)
+                                    if ls.surface_id == r.obj_id {
+                                        if ls.keyboard_interactivity != .None {
+                                            rt.focus_wl_surface(r.obj_id)
+                                        }
+                                        if ls.level == .Overlay || ls.level == .Top {
+                                            rt.dispatch_pointer_motion(mut state, state.input.pointer_x, state.input.pointer_y, now_ms.to_u32(), now_ms)
+                                        }
                                         break
                                     }
                                 }
@@ -4528,6 +4705,13 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
     artery.runtime_lock_clip.sync_lock_keyboard_focus(mut rt.lc, mut rt.handlers.session_lock, rt.wl_keyboards.view_of())
     artery.runtime_lock_clip.tick_lock_idle_and_heal(mut rt.lc, mut state, mut rt.handlers.session_lock, mut rt.handlers.input_ext, rt.space, now_ms)
+    if state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked && rt.shell_surface_id != 0u64 {
+        rt.focus_wl_surface(rt.shell_surface_id)
+        if state.lock_power.lock_drawn_generation == state.lock_power.lock_generation && state.lock_power.lock_drawn_frames == 0u64 {
+            state.lock_power.on_frame_presented()
+            state.needs_render = true
+        }
+    }
     rt.complete_pending_captures(state, now_ns)
     rt.display.flush()
 }

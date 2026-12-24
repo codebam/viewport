@@ -77,3 +77,9 @@ Tracking 100% feature parity between **`artery`** (zero-Rust Blood compositor bu
 - [x] **Shell & `wp_presentation` polish**:
   - [x] Kept `rt.evdev_mods` authoritative for `Mod4` bar & `Mod4+d` overlay (`poll_drm` + seat-switch reset), fixed post-`vp_dst` `max_w`/`max_h` cropping on GPU, zero-swizzle `GL_BGRA_EXT` SHM upload fast path
   - [x] Emitted `wp_presentation.clock_id(CLOCK_MONOTONIC)` on bind + unified per-client `sync_output` + monotonic sequence completion across `present_drm` and `poll_drm_flips`
+- [x] **Multi-monitor workspace, scrolling clip, XWayland input, lockscreen & screenshot fixes**:
+  - [x] `view.layout` restores `visible = true` when switching back to a workspace (matching `origin/main`)
+  - [x] Enforced `v.clip` rect cropping across Vulkan, GLES3, software compositing, and pointer hit-testing (hides scrolled windows crossing monitor boundaries)
+  - [x] Fixed `send_wl_output_info_scaled` & `send_xdg_output_info_scaled` to resolve real per-output geometry by `wl_obj_output_id` so XWayland windows on secondary monitors (`DP-3` / `+2560+0`) receive clicks, plus X11 `set_focus` on click
+  - [x] Wired built-in shell lockscreen rendering (`rt.shell_surface_id` in Vulkan/GLES3/software once `session.lock.drawn` lands), `session.lock` broadcast on keybind/idle lock, exclusive keyboard/pointer routing to the shell while locked, and unblanking on real hardware input
+  - [x] Fixed `slurp` / screenshot & Discord (Phoenix) Wayland client crashes: gated `vein_wl_post_event` on each event's protocol `since` version vs `wl_resource_get_version` (eliminates `libwayland-client` `wl_abort` on v4 `wl_pointer` / v3 `xdg_toplevel`), single `active` output tracking from pointer position, immediate pointer enter on overlay layer commit + button click, and `LayerShellState`/`XdgShellState` `on_client_disconnect` cleanup so exited overlays/apps never leave zombie hit regions or frozen ghost windows

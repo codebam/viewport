@@ -692,6 +692,9 @@ pub fn record_user_activity(
         lc.last_delay_deadline_logged = 0u64
         artery.sys.log_err("lock: cancelled by user activity")
         state.needs_render = true
+    } else if state.lock_power.outputs_blanked {
+        state.lock_power.outputs_blanked = false
+        state.needs_render = true
     }
 }
 
@@ -732,6 +735,11 @@ pub fn tick_lock_idle_and_heal(
             }
             .BuiltIn => {
                 let _ = sl.supersede_for_builtin()
+                let gen = state.lock_power.lock_generation
+                if state.lock_power.lock_broadcast_generation != gen {
+                    state.lock_power.lock_broadcast_generation = gen
+                    state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
+                }
                 artery.sys.log_err("the shell draws the lock screen")
             }
         }

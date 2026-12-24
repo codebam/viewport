@@ -182,7 +182,16 @@ pub fn ArteryRuntime.send_wl_output_info_scaled(rt: ArteryRuntime, obj_id: u64) 
     if rt.space.outputs.len() == 0u64 {
         return
     }
+    let target_oid = vein.VeinSys.wl_obj_output_id(obj_id)
     let o = rt.space.outputs[0]
+    if target_oid != 0u64 {
+        for oi in 0..rt.space.outputs.len() {
+            if rt.space.outputs[oi].id == target_oid {
+                o = rt.space.outputs[oi]
+                break
+            }
+        }
+    }
     let m = o.physical_mode()
     let sc = rt.client_scale_for_obj(obj_id)
     let mw = m.width * sc
@@ -238,7 +247,16 @@ pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64)
     if rt.space.outputs.len() == 0u64 {
         return
     }
+    let target_oid = vein.VeinSys.wl_obj_output_id(obj_id)
     let o = rt.space.outputs[0]
+    if target_oid != 0u64 {
+        for oi in 0..rt.space.outputs.len() {
+            if rt.space.outputs[oi].id == target_oid {
+                o = rt.space.outputs[oi]
+                break
+            }
+        }
+    }
     let (lw, lh) = o.logical_size()
     let sc = rt.client_scale_for_obj(obj_id)
     let ver = vein.VeinSys.wl_obj_version(obj_id)

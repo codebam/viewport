@@ -1017,6 +1017,22 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
     ObjSlot *os = get_obj(obj_id);
     if (!os || !os->wl) return -1;
     if (arg_count > VEIN_MAX_ARGS) return -1;
+    // Never emit an event whose protocol `since` version exceeds the client's
+    // bound resource version (prevents libwayland-client wl_abort in slurp,
+    // Discord/Electron, GTK, etc.).
+    if (os->iface_idx < VEIN_WL_IFACE_COUNT) {
+        const struct wl_interface *iface = vein_wl_ifaces[os->iface_idx].iface;
+        if (iface && opcode < (uint32_t)iface->event_count) {
+            const char *sig = iface->events[opcode].signature;
+            if (sig && sig[0] >= '0' && sig[0] <= '9') {
+                int min_ver = atoi(sig);
+                int res_ver = wl_resource_get_version(os->wl);
+                if (min_ver > 1 && res_ver < min_ver) {
+                    return 0;
+                }
+            }
+        }
+    }
     union wl_argument wl_args[VEIN_MAX_ARGS];
     char *str_temps[VEIN_MAX_ARGS] = {0};
     struct wl_array arr_temps[VEIN_MAX_ARGS] = {0};

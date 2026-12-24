@@ -593,6 +593,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             let _ = state.capture.reap_on_lock()
             state.input.release_grabs()
             let gen = state.lock_power.lock_generation
+            state.lock_power.lock_broadcast_generation = gen
             state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
         }
         state.needs_render = true

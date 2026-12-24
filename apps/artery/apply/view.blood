@@ -98,6 +98,7 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
         })
     }
     state.views.items[idx].placed = true
+    state.views.items[idx].visible = true
     state.views.items[idx].placed_at_ms = .Some(now_ms)
     if !state.stack_order.contains(id) {
         state.stack_order.push(id)

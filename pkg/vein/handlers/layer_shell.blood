@@ -5,6 +5,7 @@ namespace vein.handlers
 pub struct LayerSurfaceRecord {
     pub obj_id: u64
     pub surface_id: u64
+    pub client_id: u64
     pub output_id: u64
     pub last_serial: u32
     pub acked_serial: u32
@@ -134,6 +135,7 @@ pub fn LayerShellState.handle_event(
             s.surfaces.push(LayerSurfaceRecord {
                 obj_id: r.new_obj_id,
                 surface_id: surf_id,
+                client_id: r.client_id,
                 output_id: target_out,
                 last_serial: 0u32,
                 acked_serial: 0u32,
@@ -257,4 +259,28 @@ pub fn LayerShellState.handle_event(
     }
 
     false
+}
+
+/// Remove all layer surfaces owned by a disconnected client (e.g. `slurp` exiting
+/// without calling `zwlr_layer_surface_v1.destroy`) so zombie overlays never block input.
+pub fn LayerShellState.on_client_disconnect(
+    mut s: LayerShellState,
+    client_id: u64,
+    mut space: vein.desktop.Space,
+) -> bool {
+    let removed = false
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].client_id == client_id {
+            let oid = s.surfaces[i].obj_id
+            for j in 0..space.layer_maps.len() {
+                space.layer_maps[j].remove(oid)
+            }
+            removed = true
+        }
+    }
+    if removed {
+        s.surfaces.retain { rec => rec.client_id != client_id }
+        space.arrange_layers()
+    }
+    removed
 }

@@ -9,6 +9,7 @@ namespace vein.handlers
 pub struct XdgSurfaceRecord {
     pub obj_id: u64
     pub surface_id: u64
+    pub client_id: u64
     pub wm_base_id: u64
     pub window_id: u64
     pub pending_serial: u32
@@ -19,6 +20,7 @@ pub struct XdgSurfaceRecord {
 
 pub struct XdgToplevelRecord {
     pub obj_id: u64
+    pub client_id: u64
     pub xdg_surface_id: u64
     pub window_id: u64
     pub title: str
@@ -43,6 +45,7 @@ pub struct XdgPositionerRecord {
 
 pub struct XdgPopupRecord {
     pub obj_id: u64
+    pub client_id: u64
     pub xdg_surface_id: u64
     pub parent_xdg_surface_id: u64
     pub popup_id: u64
@@ -262,6 +265,7 @@ pub fn XdgShellState.handle_event(
             s.surfaces.push(XdgSurfaceRecord {
                 obj_id: r.new_obj_id,
                 surface_id: r.args[1].obj_id,
+                client_id: r.client_id,
                 wm_base_id: r.obj_id,
                 window_id: 0u64,
                 pending_serial: 0u32,
@@ -335,6 +339,7 @@ pub fn XdgShellState.handle_event(
                     space.map_window(move win, true)
                     s.toplevels.push(XdgToplevelRecord {
                         obj_id: r.new_obj_id,
+                        client_id: r.client_id,
                         xdg_surface_id: r.obj_id,
                         window_id: wid,
                         title: "",
@@ -382,6 +387,7 @@ pub fn XdgShellState.handle_event(
                     })
                     s.popups.push(XdgPopupRecord {
                         obj_id: pid,
+                        client_id: r.client_id,
                         xdg_surface_id: r.obj_id,
                         parent_xdg_surface_id: parent_xdg,
                         popup_id: pid,
@@ -801,4 +807,33 @@ pub fn XdgShellState.handle_event(
     }
 
     false
+}
+
+/// Remove all xdg_shell toplevels, popups, and surfaces belonging to a disconnected
+/// client so exited/crashed apps never leave frozen ghost windows on screen.
+pub fn XdgShellState.on_client_disconnect(
+    mut s: XdgShellState,
+    client_id: u64,
+    mut space: vein.desktop.Space,
+) -> bool {
+    let removed = false
+    for i in 0..s.toplevels.len() {
+        if s.toplevels[i].client_id == client_id {
+            let wid = s.toplevels[i].window_id
+            space.unmap_window(wid)
+            removed = true
+        }
+    }
+    for i in 0..s.popups.len() {
+        if s.popups[i].client_id == client_id {
+            space.popups.remove(s.popups[i].popup_id)
+            removed = true
+        }
+    }
+    if removed {
+        s.toplevels.retain { t => t.client_id != client_id }
+        s.popups.retain { p => p.client_id != client_id }
+    }
+    s.surfaces.retain { sf => sf.client_id != client_id }
+    removed
 }
