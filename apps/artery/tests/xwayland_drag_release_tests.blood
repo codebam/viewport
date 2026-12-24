@@ -20,8 +20,9 @@ test "xwayland view focus tags X11 keyboard focus and drag release answers outpu
         state.input.release_grabs()
         dispatch_json(mut state, shell, "{\"type\":\"output.query\"}")
         let lines = take_client_lines(mut state, shell)
-        assert lines.len() == 1
-        assert lines[0].contains("output.layout")
+        assert lines.len() == 2
+        assert lines[0].contains("view.focused")
+        assert lines[1].contains("output.layout")
         assert !state.restack_pending
         assert !state.input.grab_active
     }

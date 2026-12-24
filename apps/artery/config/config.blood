@@ -79,6 +79,12 @@ pub struct ConfigFile {
     pub shell_backend: Option<str> = .None
     pub lid_action: Option<str> = .None
     pub corner_radius: Option<i32> = .None
+    pub clipboard_history: u64 = 50
+    pub gaps_inner: i32 = 0
+    pub gaps_outer: i32 = 0
+    pub gaps_smart: bool = false
+    pub border_width: i32 = 0
+    pub border_smart: bool = false
     pub keyboard: KeyboardConfig = KeyboardConfig {}
     pub idle: IdleConfig = IdleConfig {}
     pub motion: MotionConfig = MotionConfig {}
@@ -180,6 +186,9 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     if read_opt_i64(root, "corner_radius") is .Some(cr) {
         cfg.corner_radius = .Some(cr.to_i32())
     }
+    if read_opt_u64(root, "clipboard_history") is .Some(ch) {
+        cfg.clipboard_history = ch
+    }
     if (try { Option<std.json.Cursor>.Some(root.field("keyboard")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(kb) {
         cfg.keyboard.layout = read_opt_str(kb, "layout")
         cfg.keyboard.variant = read_opt_str(kb, "variant")
@@ -245,6 +254,10 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                         rule.confine_pointer = read_opt_bool(rc, "confine_pointer")
                         rule.decorate = read_opt_bool(rc, "decorate")
                         rule.floating = read_opt_bool(rc, "floating")
+                        if read_opt_i64(rc, "x") is .Some(rx) { rule.x = .Some(rx.to_i32()) }
+                        if read_opt_i64(rc, "y") is .Some(ry) { rule.y = .Some(ry.to_i32()) }
+                        if read_opt_i64(rc, "width") is .Some(rw) { rule.width = .Some(rw.to_i32()) }
+                        if read_opt_i64(rc, "height") is .Some(rh) { rule.height = .Some(rh.to_i32()) }
                         if read_opt_f64(rc, "opacity") is .Some(rop) {
                             rule.opacity = .Some(rop.to_f32())
                         }

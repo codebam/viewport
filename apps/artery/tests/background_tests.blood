@@ -20,9 +20,13 @@ test "wallpaper background layer never appears in view registry or view.query" {
         assert state.layers.len() == 1
         dispatch_json(mut state, client, "{\"type\":\"view.query\"}")
         let lines = take_client_lines(mut state, client)
-        assert lines.len() == 1
-        assert lines[0].contains("artery.snapshot.complete")
-        assert !lines[0].contains("view.added")
+        assert lines.len() == 3
+        assert lines[0].contains("\"type\":\"config\"")
+        assert lines[1].contains("\"type\":\"screencast.active\"")
+        assert lines[2].contains("artery.snapshot.complete")
+        for li in 0..lines.len() {
+            assert !lines[li].contains("view.added")
+        }
     }
 }
 

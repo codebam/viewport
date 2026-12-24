@@ -46,6 +46,22 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
     if opt_i64(cur, "y") is .Some(y) { state.views.items[idx].box_rect.y = y.to_i32() }
     if opt_i64(cur, "width") is .Some(w) { if w > 0 { state.views.items[idx].box_rect.width = w.to_i32() } }
     if opt_i64(cur, "height") is .Some(h) { if h > 0 { state.views.items[idx].box_rect.height = h.to_i32() } }
+    let mw = state.views.items[idx].min_width
+    let mh = state.views.items[idx].min_height
+    let clamped = false
+    if mw > 0 && state.views.items[idx].box_rect.width < mw {
+        state.views.items[idx].box_rect.width = mw
+        clamped = true
+    }
+    if mh > 0 && state.views.items[idx].box_rect.height < mh {
+        state.views.items[idx].box_rect.height = mh
+        clamped = true
+    }
+    if clamped {
+        let cw = state.views.items[idx].box_rect.width
+        let ch = state.views.items[idx].box_rect.height
+        state.ipc.broadcast("{\"type\":\"view.configured\",\"id\":$id,\"width\":$cw,\"height\":$ch}", false)
+    }
     if opt_f64(cur, "scale") is .Some(sc) { if sc > 0.0 { state.views.items[idx].scale = sc } }
     if opt_bool(cur, "floating") is .Some(fl) { state.views.items[idx].floating = fl }
     if opt_bool(cur, "square") is .Some(sq) { state.views.items[idx].square = sq }
@@ -54,9 +70,23 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
         let cy = opt_i64(c, "y") ?? state.views.items[idx].box_rect.y.to_i64()
         let cw = opt_i64(c, "width") ?? state.views.items[idx].box_rect.width.to_i64()
         let ch = opt_i64(c, "height") ?? state.views.items[idx].box_rect.height.to_i64()
-        state.views.items[idx].clip = .Some(artery.state.views.Rect {
+        let cr = artery.state.views.Rect {
             x: cx.to_i32(), y: cy.to_i32(), width: cw.to_i32(), height: ch.to_i32()
-        })
+        }
+        let br = state.views.items[idx].box_rect
+        if cr.width > 0 && cr.height > 0 && br.width > 0 && br.height > 0 {
+            let misses = cr.x >= br.x + br.width || cr.x + cr.width <= br.x || cr.y >= br.y + br.height || cr.y + cr.height <= br.y
+            if misses {
+                state.views.items[idx].clip = .None
+                artery.sys.log_err("view $id: crop ${cr.width}x${cr.height}+${cr.x}+${cr.y} does not meet it; dropping")
+            } else {
+                state.views.items[idx].clip = .Some(cr)
+            }
+        } else {
+            state.views.items[idx].clip = .Some(cr)
+        }
+    } else {
+        state.views.items[idx].clip = .None
     }
     if (try { Option<std.json.Cursor>.Some(cur.field("frame")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
         let fx = opt_i64(f, "x") ?? 0
@@ -91,6 +121,9 @@ pub fn dispatch(
     match req_type {
         "view.query" => {
             let trusted = state.ipc.is_client_trusted(client_id)
+            let out_name = if state.outputs.list.len() > 0 { state.outputs.list[0].name.clone() } else { "HEADLESS-1" }
+            state.ipc.send_to(client_id, artery.apply.config.format_config_event(state))
+            state.ipc.send_to(client_id, "{\"type\":\"screencast.active\",\"active\":false}")
             for i in 0..state.views.items.len() {
                 let v = state.views.items[i]
                 if !v.mapped { continue }
@@ -102,10 +135,20 @@ pub fn dispatch(
                 let vis = if v.visible { "true" } else { "false" }
                 let min = if v.minimized { "true" } else { "false" }
                 let cap = if v.capture_allowed { "true" } else { "false" }
+                let foc = if v.id == state.focused_view_id { "true" } else { "false" }
                 state.ipc.send_to(
                     client_id,
-                    "{\"type\":\"view.added\",\"id\":${v.id},\"app_id\":\"${v.app_id}\",\"title\":\"${v.title}\",\"visible\":$vis,\"minimized\":$min,\"capture\":$cap$extra}"
+                    "{\"type\":\"view.added\",\"id\":${v.id},\"app_id\":\"${v.app_id}\",\"title\":\"${v.title}\",\"output\":\"$out_name\",\"visible\":$vis,\"minimized\":$min,\"focused\":$foc,\"replay\":true,\"min_width\":${v.min_width},\"min_height\":${v.min_height},\"capture\":$cap$extra}"
                 )
+                if v.fullscreen {
+                    state.ipc.send_to(client_id, "{\"type\":\"window.fullscreen.set\",\"id\":${v.id},\"fullscreen\":true}")
+                }
+                if v.maximized {
+                    state.ipc.send_to(client_id, "{\"type\":\"window.maximized.set\",\"id\":${v.id},\"maximized\":true}")
+                }
+                if v.minimized {
+                    state.ipc.send_to(client_id, "{\"type\":\"window.minimized.set\",\"id\":${v.id},\"minimized\":true}")
+                }
             }
             state.ipc.send_to(client_id, "{\"type\":\"artery.snapshot.complete\"}")
         }
@@ -125,6 +168,8 @@ pub fn dispatch(
                 let fs = opt_bool(cur, "fullscreen") ?? true
                 state.views.items[idx].fullscreen = fs
                 state.views.items[idx].acked_fullscreen = fs
+                let fstr = if fs { "true" } else { "false" }
+                state.ipc.broadcast("{\"type\":\"window.fullscreen.set\",\"id\":$id,\"fullscreen\":$fstr}", false)
                 // Transition path: `view.fullscreen`
                 state.auto_hdr_pending = true
                 state.needs_render = true
@@ -133,14 +178,24 @@ pub fn dispatch(
         "view.maximized" => {
             let id = (opt_u64(cur, "id") ?? 0).to_u32()
             if state.views.find_index(id) is .Some(idx) {
-                state.views.items[idx].maximized = opt_bool(cur, "maximized") ?? true
+                let mx = opt_bool(cur, "maximized") ?? true
+                state.views.items[idx].maximized = mx
+                let mstr = if mx { "true" } else { "false" }
+                state.ipc.broadcast("{\"type\":\"window.maximized.set\",\"id\":$id,\"maximized\":$mstr}", false)
                 state.needs_render = true
             }
         }
         "view.minimized" => {
             let id = (opt_u64(cur, "id") ?? 0).to_u32()
             if state.views.find_index(id) is .Some(idx) {
-                state.views.items[idx].minimized = opt_bool(cur, "minimized") ?? true
+                let mn = opt_bool(cur, "minimized") ?? true
+                state.views.items[idx].minimized = mn
+                let nstr = if mn { "true" } else { "false" }
+                state.ipc.broadcast("{\"type\":\"window.minimized.set\",\"id\":$id,\"minimized\":$nstr}", false)
+                if mn && state.focused_view_id == id {
+                    state.focused_view_id = 0
+                    state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":0}", false)
+                }
                 // Transition path: `view.minimized`
                 state.auto_hdr_pending = true
                 state.needs_render = true
@@ -156,12 +211,24 @@ pub fn dispatch(
                     state.input.keyboard_focus = .Wayland { surface_id: state.views.items[idx].surface_id, view_id: id }
                 }
                 state.raise_view(id)
+                state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$id}", false)
                 state.needs_render = true
             }
         }
         "view.close" => {
             let id = (opt_u64(cur, "id") ?? 0).to_u32()
-            artery.handlers.policy.on_view_closed(mut state, id, now_ms)
+            if state.views.find_index(id).is_some() {
+                state.pending_close_view_ids.push(id)
+                artery.handlers.policy.on_view_closed(mut state, id, now_ms)
+                state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$id}", false)
+            }
+        }
+        "view.decorations" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].rule_decorate = opt_bool(cur, "decorate")
+                state.needs_render = true
+            }
         }
         "view.opacity" => {
             let id = (opt_u64(cur, "id") ?? 0).to_u32()

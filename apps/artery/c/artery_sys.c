@@ -909,3 +909,84 @@ void artery_sys_eprint_raw(const char *msg, size_t len) {
     fwrite(msg, 1, len, stderr);
     fflush(stderr);
 }
+
+int32_t artery_sys_pipe(int32_t *out_fds) {
+    if (!out_fds) return -EINVAL;
+    int fds[2] = { -1, -1 };
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return -errno;
+    }
+    out_fds[0] = (int32_t)fds[0];
+    out_fds[1] = (int32_t)fds[1];
+    return 0;
+}
+
+int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
+    if (!cmd || !cmd[0] || !out_pid) return -EINVAL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -errno;
+    }
+    if (pid == 0) {
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
+        execv("/bin/sh", argv);
+        execvp("sh", argv);
+        _exit(127);
+    }
+    *out_pid = (int32_t)pid;
+    return 0;
+}
+
+int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len) {
+    if (fd < 0) return -EINVAL;
+    if (!buf || len == 0) return 0;
+    size_t off = 0;
+    int retries = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            retries = 0;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && retries < 20) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            (void)poll(&pfd, 1, 50);
+            retries++;
+            continue;
+        }
+        return n < 0 ? -errno : -EIO;
+    }
+    return 0;
+}
+
+int32_t artery_sys_file_exists(const char *path) {
+    if (!path || !path[0]) return 0;
+    struct stat st;
+    return stat(path, &st) == 0 ? 1 : 0;
+}
+
+int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) {
+    if (!path || !path[0]) return -EINVAL;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -errno;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            close(fd);
+            return -err;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}

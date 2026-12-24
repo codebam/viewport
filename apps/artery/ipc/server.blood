@@ -218,6 +218,44 @@ priv fn extract_type_field(line: str) -> Option<str> {
     .Some(s)
 }
 
+priv fn esc_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\\' { b.push_str("\\\\") }
+        else if ch == '\n' { b.push_str("\\n") }
+        else if ch == '\r' { b.push_str("\\r") }
+        else if ch == '\t' { b.push_str("\\t") }
+        else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn validate_session_state_json(s: str) -> bool {
+    let t = s.trim()
+    if !t.starts_with("{") || !t.ends_with("}") {
+        return false
+    }
+    let raw = std.bytes.of_str(t)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let vf = cur.field("version") catch { std.json.Bad { .. } => return false }
+    let v = vf.as_u64() catch { std.json.Bad { .. } => return false }
+    v == 1u64
+}
+
+priv fn validate_bind_chord(chord: str) -> bool {
+    let t = chord.trim()
+    if t.is_empty() || t.contains(" ") {
+        return false
+    }
+    true
+}
+
+priv fn valid_volume_target(t: str) -> bool {
+    t == "sink" || t == "source" || t == "mic"
+}
+
 /// Dispatch one framed JSON request through trust/lock gates and `apply/*`.
 pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: str) needs { artery.sys.ArterySys } {
     let req_type = match extract_type_field(line) {
@@ -272,6 +310,75 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         artery.apply.output.dispatch(mut state, req_type, cur, client_id)
     } else if req_type.starts_with("config.") || req_type == "settings.apply" {
         artery.apply.config.dispatch(mut state, req_type, cur, client_id)
+    } else if req_type == "bind.add" {
+        let chord = (cur.field("chord") catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"bind.add\",\"message\":\"bind.add: missing chord\"}"); state.dispatch_client = 0; return } }).as_str() catch { std.json.Bad { .. } => "" }
+        let action = (cur.field("action") catch { std.json.Bad { .. } => { state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"bind.add\",\"message\":\"bind.add: missing action\"}"); state.dispatch_client = 0; return } }).as_str() catch { std.json.Bad { .. } => "" }
+        if !validate_bind_chord(chord) {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"bind.add\",\"message\":\"bind.add: invalid chord\"}")
+        } else {
+            let formatted_act = if action.starts_with("shell.") { "shell $action" } else { action.clone() }
+            let replaced = false
+            for bi in 0..state.config.binds.len() {
+                if state.config.binds[bi].0 == chord {
+                    state.config.binds[bi] = (chord.clone(), formatted_act.clone())
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                state.config.binds.push((chord.clone(), formatted_act))
+            }
+        }
+    } else if req_type == "shell.exec" {
+        let cmd = (try { (cur.field("command")?).as_str()? } catch { std.json.Bad { .. } => "" })
+        if !cmd.is_empty() {
+            let _ = artery.sys.spawn_sh(cmd)
+        }
+    } else if req_type == "shell.focus" {
+        state.focused_view_id = 0
+        state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":0}", false)
+    } else if req_type == "shell.overview" {
+        state.needs_render = true
+    } else if req_type == "screencast.rect" {
+        state.needs_render = true
+    } else if req_type == "gesture.capture" {
+        // Accepted (validates gesture kinds in msg CLI too).
+    } else if req_type == "status.refresh" {
+        // Accepted; status sampling runs out-of-band.
+    } else if req_type == "status.volume" {
+        let tgt = (try { (cur.field("target")?).as_str()? } catch { std.json.Bad { .. } => "" })
+        if !valid_volume_target(tgt) {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"status.volume\",\"message\":\"status.volume: no such target $tgt\"}")
+        }
+    } else if req_type == "launcher.query" {
+        state.launcher_gen += 1u64
+        let gen = state.launcher_gen
+        state.ipc.send_to(client_id, "{\"type\":\"launcher.list\",\"generation\":$gen,\"apps\":[]}")
+    } else if req_type == "launcher.launch" {
+        let req_gen = (try { (cur.field("generation")?).as_u64()? } catch { std.json.Bad { .. } => 0u64 })
+        if req_gen != state.launcher_gen {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"launcher.launch\",\"message\":\"the list $req_gen is no longer current\"}")
+        } else {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"launcher.launch\",\"message\":\"no such application\"}")
+        }
+    } else if req_type == "clipboard.query" {
+        state.ipc.send_to(client_id, state.clipboard_history_json.clone())
+    } else if req_type == "clipboard.paste" {
+        let id = (try { (cur.field("id")?).as_u64()? } catch { std.json.Bad { .. } => 0u64 })
+        state.pending_clip_paste_id = .Some(id)
+    } else if req_type == "clipboard.forget" {
+        state.pending_clip_forget = true
+        state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+    } else if req_type == "session.save" {
+        let st = (try { (cur.field("state")?).as_str()? } catch { std.json.Bad { .. } => "" })
+        if !validate_session_state_json(st) {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"session.save\",\"message\":\"session.save: state must be a JSON object with version 1\"}")
+        } else {
+            state.saved_session = .Some(st)
+        }
+    } else if req_type == "session.query" {
+        let blob = state.saved_session ?? ""
+        state.ipc.send_to(client_id, "{\"type\":\"session.restore\",\"state\":\"${esc_json_str(blob)}\"}")
     } else if req_type == "session.lock" {
         let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
         state.lock_power.request_lock(now_ms)
@@ -279,7 +386,7 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             let _ = state.capture.reap_on_lock()
             state.input.release_grabs()
             let gen = state.lock_power.lock_generation
-            state.ipc.broadcast("{\"type\":\"session.lock\",\"locked\":true,\"generation\":$gen,\"can_unlock\":true}", false)
+            state.ipc.broadcast("{\"locked\":true,\"generation\":$gen,\"can_unlock\":true,\"can_authenticate\":true,\"type\":\"session.lock\"}", false)
         }
         state.needs_render = true
     } else if req_type == "session.lock.query" {
@@ -291,21 +398,33 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             .Ok(f) => f.as_u64() catch { std.json.Bad { .. } => 0 }
             .Err(_) => state.lock_power.lock_generation,
         }
-        state.lock_power.mark_drawn(gen)
-        state.needs_render = true
+        if !state.lock_power.locked || gen != state.lock_power.lock_generation {
+            artery.sys.log_err("the shell says it drew lock $gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
+        } else {
+            state.lock_power.mark_drawn(gen)
+            artery.sys.log_err("the shell has drawn lock $gen")
+            state.needs_render = true
+        }
     } else if req_type == "session.unlock" {
+        let has_gen = false
+        let req_gen = state.lock_power.lock_generation
+        if (try { Option<std.json.Cursor>.Some(cur.field("generation")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(gf) {
+            req_gen = gf.as_u64() catch { std.json.Bad { .. } => 0 }
+            has_gen = true
+        }
+        if has_gen && req_gen != state.lock_power.lock_generation {
+            artery.sys.log_err("a password arrived for lock $req_gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
+            state.dispatch_client = 0
+            return
+        }
         let pw = match (try { Result<std.json.Cursor, ()>.Ok(cur.field("password")?) } catch { std.json.Bad { .. } => Result<std.json.Cursor, ()>.Err(()) }) {
             .Ok(f) => f.as_str() catch { std.json.Bad { .. } => "" }
             .Err(_) => "",
         }
-        let v = state.lock_power.auth.verify(state.lock_power.lock_generation, pw)
-        if v.ok {
-            state.lock_power.unlock()
-            state.needs_render = true
-        } else {
-            let msg = v.message ?? "authentication failed"
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"session.unlock\",\"message\":\"$msg\"}")
-        }
+        let cur_gen = state.lock_power.lock_generation
+        state.pending_unlock = .Some((cur_gen, pw))
+    } else if req_type == "input.key" || req_type == "input.button" || req_type == "input.pointer" || req_type == "input.scroll" {
+        // Accepted when unlocked (locked requests already rejected by gates above).
     } else if req_type == "workspace.list" {
         // Handled by ArteryRuntime after dispatch_line so ext-workspace-v1 updates live.
     } else if req_type == "quit" {

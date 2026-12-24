@@ -475,7 +475,7 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
         }
     }
 
-    if (meta->is_destructor) {
+    if (meta->is_destructor && iface_idx != VEIN_IFACE_ext_session_lock_v1) {
         wl_resource_destroy(res);
     }
     return 0;

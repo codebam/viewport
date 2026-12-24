@@ -39,8 +39,9 @@ pub fn format_output_layout(state: artery.state.ArteryState) -> str {
         if i > 0 { out.push_byte(',') }
         let o = state.outputs.list[i]
         let en = if o.enabled { "true" } else { "false" }
+        let act = if o.active { "true" } else { "false" }
         let hdr = if o.hdr { "true" } else { "false" }
-        out.push_str("{\"name\":\"${o.name}\",\"width\":${o.width},\"height\":${o.height},\"x\":${o.x},\"y\":${o.y},\"scale\":${o.scale},\"transform\":\"${o.transform}\",\"enabled\":$en,\"hdr\":$hdr}")
+        out.push_str("{\"name\":\"${o.name}\",\"width\":${o.width},\"height\":${o.height},\"x\":${o.x},\"y\":${o.y},\"scale\":${o.scale},\"transform\":\"${o.transform}\",\"enabled\":$en,\"active\":$act,\"hdr\":$hdr}")
     }
     out.push_str("]}")
     out.to_str() ?? "{\"type\":\"output.layout\",\"outputs\":[]}"
@@ -97,6 +98,46 @@ pub fn dispatch(
             }
             state.outputs.list.push(artery.state.outputs.OutputInfo { name, width: w, height: h, x: next_x, refresh_mhz: refresh })
             // Hotplug transition path for cm_auto_hdr.
+            state.auto_hdr_pending = true
+            state.needs_render = true
+            broadcast_output_layout(mut state)
+        }
+        "output.active" => {
+            let name = opt_str(cur, "name") ?? ""
+            if state.outputs.find_index(name) is .Some(idx) {
+                for i in 0..state.outputs.list.len() {
+                    state.outputs.list[i].active = (i == idx)
+                }
+                broadcast_output_layout(mut state)
+            } else {
+                state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.active\",\"message\":\"output.active: no such output $name\"}")
+            }
+        }
+        "output.hdr" => {
+            let name = opt_str(cur, "name") ?? ""
+            if state.outputs.find_index(name) is .None {
+                state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.hdr\",\"message\":\"output.hdr: no such output $name\"}")
+                return
+            }
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.hdr\",\"message\":\"output.hdr: no colour pipeline\"}")
+        }
+        "output.test_remove" => {
+            let name = opt_str(cur, "name") ?? ""
+            if state.outputs.find_index(name) is .None {
+                state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.test_remove\",\"message\":\"output.test_remove: no such output $name\"}")
+                return
+            }
+            if state.outputs.list.len() <= 1 {
+                state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.test_remove\",\"message\":\"output.test_remove: cannot remove the last output\"}")
+                return
+            }
+            let keep: Vec<artery.state.outputs.OutputInfo> = []
+            for i in 0..state.outputs.list.len() {
+                if state.outputs.list[i].name != name {
+                    keep.push(state.outputs.list[i].clone())
+                }
+            }
+            state.outputs.list = keep
             state.auto_hdr_pending = true
             state.needs_render = true
             broadcast_output_layout(mut state)

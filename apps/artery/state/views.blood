@@ -169,6 +169,8 @@ pub struct View {
     pub rule_idle_inhibit: bool = false
     pub rule_confine_pointer: bool = false
     pub rule_decorate: Option<bool> = .None
+    pub min_width: i32 = 0
+    pub min_height: i32 = 0
     pub placed_at_ms: Option<u64> = .None
     pub drawn_at_ms: Option<u64> = .None
     pub zero_opacity_at_ms: Option<u64> = .None

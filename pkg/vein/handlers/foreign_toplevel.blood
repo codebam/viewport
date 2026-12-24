@@ -11,6 +11,7 @@ pub struct ForeignToplevelHandle {
 pub struct ForeignToplevelState {
     pub ext_lists: Vec<u64>
     pub wlr_managers: Vec<u64>
+    pub manager_clients: Map<u64, u64>
     pub handles: Vec<ForeignToplevelHandle>
 }
 
@@ -18,6 +19,7 @@ pub fn ForeignToplevelState.new() -> ForeignToplevelState {
     ForeignToplevelState {
         ext_lists: [],
         wlr_managers: [],
+        manager_clients: Map.new(),
         handles: [],
     }
 }
@@ -85,6 +87,47 @@ pub fn ForeignToplevelState.sync_window_to_handle(handle_obj: u64, is_ext: bool,
     }
 }
 
+pub fn ForeignToplevelState.notify_window_mapped(mut s: ForeignToplevelState, w: vein.desktop.Window) needs { vein.VeinSys } {
+    for mgr in s.ext_lists {
+        let already = false
+        for h in s.handles {
+            if h.window_id == w.id && h.is_ext {
+                if vein.VeinSys.wl_obj_client(h.obj_id) == (s.manager_clients.get_cloned(mgr) ?? 0u64) {
+                    already = true
+                    break
+                }
+            }
+        }
+        if already { continue }
+        let cid = s.manager_clients.get_cloned(mgr) ?? vein.VeinSys.wl_obj_client(mgr)
+        if cid == 0u64 { continue }
+        let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, 1u32)
+        if h == 0u64 { continue }
+        vein.wl.post_event(mgr, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_LIST_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
+        s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: true })
+        ForeignToplevelState.sync_window_to_handle(h, true, w)
+    }
+    for mgr in s.wlr_managers {
+        let already = false
+        for h in s.handles {
+            if h.window_id == w.id && !h.is_ext {
+                if vein.VeinSys.wl_obj_client(h.obj_id) == (s.manager_clients.get_cloned(mgr) ?? 0u64) {
+                    already = true
+                    break
+                }
+            }
+        }
+        if already { continue }
+        let cid = s.manager_clients.get_cloned(mgr) ?? vein.VeinSys.wl_obj_client(mgr)
+        if cid == 0u64 { continue }
+        let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
+        if h == 0u64 { continue }
+        vein.wl.post_event(mgr, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
+        s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: false })
+        ForeignToplevelState.sync_window_to_handle(h, false, w)
+    }
+}
+
 pub fn ForeignToplevelState.notify_window_changed(s: ForeignToplevelState, w: vein.desktop.Window) needs { vein.VeinSys } {
     for h in s.handles {
         if h.window_id == w.id {
@@ -100,9 +143,26 @@ pub fn ForeignToplevelState.handle_event(
 ) -> bool needs { vein.VeinSys } {
     let r = ev.raw
 
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        let keep_ext: Vec<u64> = []
+        for id in s.ext_lists {
+            if (s.manager_clients.get_cloned(id) ?? 0u64) != r.client_id { keep_ext.push(id) }
+            else { let _ = s.manager_clients.remove(id) }
+        }
+        s.ext_lists = keep_ext
+        let keep_wlr: Vec<u64> = []
+        for id in s.wlr_managers {
+            if (s.manager_clients.get_cloned(id) ?? 0u64) != r.client_id { keep_wlr.push(id) }
+            else { let _ = s.manager_clients.remove(id) }
+        }
+        s.wlr_managers = keep_wlr
+        return false
+    }
+
     if r.kind == vein.wl.EV_GLOBAL_BIND {
         if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_LIST_V1 {
             s.ext_lists.push(r.obj_id)
+            s.manager_clients.insert(r.obj_id, r.client_id)
             for w in space.windows {
                 if !w.mapped { continue }
                 let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, 1u32)
@@ -114,6 +174,7 @@ pub fn ForeignToplevelState.handle_event(
             return true
         } else if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 {
             s.wlr_managers.push(r.obj_id)
+            s.manager_clients.insert(r.obj_id, r.client_id)
             for w in space.windows {
                 if !w.mapped { continue }
                 let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
