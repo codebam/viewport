@@ -29,6 +29,21 @@ typedef struct {
 } QueuedWlEvent;
 
 #define MAX_DISPATCH_TL_SNAPS 64u
+#define MAX_OUTPUT_DESCS      16u
+
+typedef struct {
+    uint64_t output_id;
+    int32_t  x;
+    int32_t  y;
+    int32_t  w;
+    int32_t  h;
+    int32_t  refresh_mhz;
+    int32_t  phys_w_mm;
+    int32_t  phys_h_mm;
+    char     name[64];
+    char     desc[128];
+    uint8_t  in_use;
+} VeinOutputDesc;
 
 typedef struct {
     uint64_t win_id;
@@ -52,6 +67,7 @@ typedef struct {
     int32_t  out_w;
     int32_t  out_h;
     int32_t  out_refresh_mhz;
+    VeinOutputDesc outputs[MAX_OUTPUT_DESCS];
     ToplevelSnap snaps[MAX_DISPATCH_TL_SNAPS];
 } DispSlot;
 
@@ -77,6 +93,7 @@ typedef struct {
     uint8_t  in_use;
     uint8_t  suppress_destroy_ev;
     uint64_t window_id;
+    uint64_t output_id;
     uint32_t tl_state_mask;
 } ObjSlot;
 
@@ -87,6 +104,7 @@ typedef struct {
     uint32_t version;
     uint32_t required_caps;
     uint32_t forbidden_caps;
+    uint64_t output_id;
     uint8_t  in_use;
 } GlobalSlot;
 
@@ -121,6 +139,16 @@ static ObjSlot *get_obj(uint64_t h) {
     uint32_t gen = handle_gen(h);
     if (h == 0 || idx >= MAX_OBJS || !g_objs[idx].in_use || g_objs[idx].gen != gen) return NULL;
     return &g_objs[idx];
+}
+
+static const VeinOutputDesc *find_output_desc(const DispSlot *d, uint64_t output_id) {
+    if (!d || output_id == 0u) return NULL;
+    for (uint32_t i = 0; i < MAX_OUTPUT_DESCS; i++) {
+        if (d->outputs[i].in_use && d->outputs[i].output_id == output_id) {
+            return &d->outputs[i];
+        }
+    }
+    return NULL;
 }
 
 static void push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payload, uint32_t payload_len) {
@@ -234,6 +262,7 @@ static void on_obj_destroy(struct wl_listener *listener, void *data) {
     os->in_use = 0;
     os->suppress_destroy_ev = 0;
     os->window_id = 0;
+    os->output_id = 0;
     os->tl_state_mask = 0;
     os->gen++;
 }
@@ -251,6 +280,9 @@ static uint64_t alloc_obj_slot(uint32_t disp_idx, uint64_t client_id, uint32_t i
             g_objs[i].client_id = client_id;
             g_objs[i].iface_idx = iface_idx;
             g_objs[i].suppress_destroy_ev = 0;
+            g_objs[i].window_id = 0;
+            g_objs[i].output_id = 0;
+            g_objs[i].tl_state_mask = 0;
             g_objs[i].destroy_listener.notify = on_obj_destroy;
             wl_resource_add_destroy_listener(res, &g_objs[i].destroy_listener);
             uint64_t oid = make_handle(g_objs[i].gen, i);
@@ -287,6 +319,9 @@ static uint64_t lookup_obj_for_resource(uint32_t disp_idx, struct wl_resource *r
             g_objs[i].client_id = client_id;
             g_objs[i].iface_idx = iface_idx;
             g_objs[i].suppress_destroy_ev = 0;
+            g_objs[i].window_id = 0;
+            g_objs[i].output_id = 0;
+            g_objs[i].tl_state_mask = 0;
             g_objs[i].destroy_listener.notify = on_obj_destroy;
             wl_resource_add_destroy_listener(res, &g_objs[i].destroy_listener);
             return make_handle(g_objs[i].gen, i);
@@ -434,16 +469,36 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
     if (iface_idx == VEIN_IFACE_zxdg_output_manager_v1 && opcode == 1u && ev.new_obj_id != 0u) {
         ObjSlot *xos = get_obj(ev.new_obj_id);
         if (xos && xos->wl) {
-            int32_t ow = d->out_w > 0 ? d->out_w : 1920;
-            int32_t oh = d->out_h > 0 ? d->out_h : 1080;
+            ObjSlot *wl_out = ev.arg_count >= 2u ? get_obj(ev.args[1].obj_id) : NULL;
+            const VeinOutputDesc *od = (wl_out && wl_out->output_id != 0u)
+                ? find_output_desc(d, wl_out->output_id) : NULL;
             uint32_t xover = (uint32_t)wl_resource_get_version(xos->wl);
-            wl_resource_post_event(xos->wl, 0u, 0, 0);        // logical_position
-            wl_resource_post_event(xos->wl, 1u, ow, oh);      // logical_size
-            if (xover >= 2u) {
-                wl_resource_post_event(xos->wl, 3u, "HEADLESS-1");      // name
-                wl_resource_post_event(xos->wl, 4u, "Headless Output"); // description
+            if (od) {
+                xos->output_id = wl_out->output_id;
+                int32_t ow = od->w > 0 ? od->w : (d->out_w > 0 ? d->out_w : 1920);
+                int32_t oh = od->h > 0 ? od->h : (d->out_h > 0 ? d->out_h : 1080);
+                const char *oname = od->name[0] ? od->name : "OUTPUT";
+                const char *odesc = od->desc[0] ? od->desc : oname;
+                wl_resource_post_event(xos->wl, 0u, od->x, od->y); // logical_position
+                wl_resource_post_event(xos->wl, 1u, ow, oh);       // logical_size
+                if (xover >= 2u) {
+                    wl_resource_post_event(xos->wl, 3u, oname);    // name
+                    wl_resource_post_event(xos->wl, 4u, odesc);    // description
+                }
+                if (xover < 3u) {
+                    wl_resource_post_event(xos->wl, 2u);           // done (deprecated in v3+)
+                }
+            } else {
+                int32_t ow = d->out_w > 0 ? d->out_w : 1920;
+                int32_t oh = d->out_h > 0 ? d->out_h : 1080;
+                wl_resource_post_event(xos->wl, 0u, 0, 0);        // logical_position
+                wl_resource_post_event(xos->wl, 1u, ow, oh);      // logical_size
+                if (xover >= 2u) {
+                    wl_resource_post_event(xos->wl, 3u, "HEADLESS-1");      // name
+                    wl_resource_post_event(xos->wl, 4u, "Headless Output"); // description
+                }
+                wl_resource_post_event(xos->wl, 2u);              // done
             }
-            wl_resource_post_event(xos->wl, 2u);              // done
         }
     } else if (iface_idx == VEIN_IFACE_zwp_linux_dmabuf_v1 && (opcode == 2u || opcode == 3u) && ev.new_obj_id != 0u) {
         ObjSlot *fbs = get_obj(ev.new_obj_id);
@@ -537,17 +592,42 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
             wl_resource_post_event(res, 1u, "seat0");
         }
     } else if (gs->iface_idx == VEIN_IFACE_wl_output) {
-        int32_t ow = disp->out_w > 0 ? disp->out_w : 1920;
-        int32_t oh = disp->out_h > 0 ? disp->out_h : 1080;
-        int32_t oref = disp->out_refresh_mhz > 0 ? disp->out_refresh_mhz : 60000;
-        wl_resource_post_event(res, 0u, 0, 0, 508, 286, 0, "Artery", "Headless Output", 0);
-        wl_resource_post_event(res, 1u, 3u, ow, oh, oref);
-        if (bound_ver >= 2u) wl_resource_post_event(res, 3u, 1);
-        if (bound_ver >= 4u) {
-            wl_resource_post_event(res, 4u, "HEADLESS-1");
-            wl_resource_post_event(res, 5u, "Headless Output");
+        const VeinOutputDesc *od = gs->output_id != 0u ? find_output_desc(disp, gs->output_id) : NULL;
+        if (od) {
+            ObjSlot *os = get_obj(oid);
+            if (os) os->output_id = gs->output_id;
+            int32_t ow = od->w > 0 ? od->w : (disp->out_w > 0 ? disp->out_w : 1920);
+            int32_t oh = od->h > 0 ? od->h : (disp->out_h > 0 ? disp->out_h : 1080);
+            int32_t oref = od->refresh_mhz > 0 ? od->refresh_mhz : (disp->out_refresh_mhz > 0 ? disp->out_refresh_mhz : 60000);
+            int32_t pw = od->phys_w_mm > 0 ? od->phys_w_mm : 508;
+            int32_t ph = od->phys_h_mm > 0 ? od->phys_h_mm : 286;
+            const char *oname = od->name[0] ? od->name : "OUTPUT";
+            const char *odesc = od->desc[0] ? od->desc : oname;
+            wl_resource_post_event(res, 0u, od->x, od->y, pw, ph, 0, "Vein", oname, 0);
+            wl_resource_post_event(res, 1u, 3u, ow, oh, oref);
+            if (bound_ver >= 2u) wl_resource_post_event(res, 3u, 1);
+            if (bound_ver >= 4u) {
+                wl_resource_post_event(res, 4u, oname);
+                wl_resource_post_event(res, 5u, odesc);
+            }
+            if (bound_ver >= 2u) wl_resource_post_event(res, 2u);
+        } else {
+            if (gs->output_id != 0u) {
+                ObjSlot *os = get_obj(oid);
+                if (os) os->output_id = gs->output_id;
+            }
+            int32_t ow = disp->out_w > 0 ? disp->out_w : 1920;
+            int32_t oh = disp->out_h > 0 ? disp->out_h : 1080;
+            int32_t oref = disp->out_refresh_mhz > 0 ? disp->out_refresh_mhz : 60000;
+            wl_resource_post_event(res, 0u, 0, 0, 508, 286, 0, "Artery", "Headless Output", 0);
+            wl_resource_post_event(res, 1u, 3u, ow, oh, oref);
+            if (bound_ver >= 2u) wl_resource_post_event(res, 3u, 1);
+            if (bound_ver >= 4u) {
+                wl_resource_post_event(res, 4u, "HEADLESS-1");
+                wl_resource_post_event(res, 5u, "Headless Output");
+            }
+            if (bound_ver >= 2u) wl_resource_post_event(res, 2u);
         }
-        if (bound_ver >= 2u) wl_resource_post_event(res, 2u);
     } else if (gs->iface_idx == VEIN_IFACE_ext_background_effect_manager_v1) {
         wl_resource_post_event(res, 0u, 1u); // CAPABILITY_BLUR
         return;
@@ -648,6 +728,7 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     for (uint32_t i = 0; i < MAX_GLOBALS; i++) {
         if (g_globals[i].in_use && g_globals[i].disp_idx == disp_idx) {
             g_globals[i].wl = NULL;
+            g_globals[i].output_id = 0;
             g_globals[i].in_use = 0;
         }
     }
@@ -661,6 +742,7 @@ void vein_wl_display_destroy(uint64_t disp_id) {
     d->queue = NULL;
     d->q_cap = 0;
     d->q_count = 0;
+    memset(d->outputs, 0, sizeof(d->outputs));
     d->wl = NULL;
     d->loop = NULL;
     d->in_use = 0;
@@ -737,6 +819,7 @@ uint32_t vein_wl_global_create(uint64_t disp_id, uint32_t iface_idx, uint32_t ve
             g_globals[i].version = ver;
             g_globals[i].required_caps = required_caps;
             g_globals[i].forbidden_caps = forbidden_caps;
+            g_globals[i].output_id = 0u;
             g_globals[i].wl = wl_global_create(d->wl, vein_wl_ifaces[iface_idx].iface, (int)ver, &g_globals[i], on_global_bind);
             if (!g_globals[i].wl) {
                 g_globals[i].in_use = 0;
@@ -755,6 +838,7 @@ void vein_wl_global_destroy(uint64_t disp_id, uint32_t global_id) {
     if (gs->in_use && gs->disp_idx == (uint32_t)(d - g_disps)) {
         if (gs->wl) wl_global_destroy(gs->wl);
         gs->wl = NULL;
+        gs->output_id = 0u;
         gs->in_use = 0;
     }
 }
@@ -765,6 +849,85 @@ void vein_wl_set_default_output(uint64_t disp_id, int32_t width, int32_t height,
     d->out_w = width;
     d->out_h = height;
     d->out_refresh_mhz = refresh_mhz;
+}
+
+uint64_t vein_wl_add_output_global(uint64_t disp_id, uint64_t output_id,
+                                   int32_t x, int32_t y, int32_t w, int32_t h,
+                                   int32_t refresh_mhz, int32_t phys_w_mm, int32_t phys_h_mm,
+                                   const char *name, const char *desc) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || output_id == 0u) return 0u;
+    uint32_t disp_idx = (uint32_t)(d - g_disps);
+
+    int desc_idx = -1;
+    int existed = 0;
+    for (uint32_t i = 0; i < MAX_OUTPUT_DESCS; i++) {
+        if (d->outputs[i].in_use && d->outputs[i].output_id == output_id) {
+            desc_idx = (int)i;
+            existed = 1;
+            break;
+        }
+        if (!d->outputs[i].in_use && desc_idx < 0) {
+            desc_idx = (int)i;
+        }
+    }
+    if (desc_idx < 0) return 0u;
+
+    VeinOutputDesc *od = &d->outputs[desc_idx];
+    od->output_id = output_id;
+    od->x = x;
+    od->y = y;
+    od->w = w;
+    od->h = h;
+    od->refresh_mhz = refresh_mhz;
+    od->phys_w_mm = phys_w_mm;
+    od->phys_h_mm = phys_h_mm;
+    snprintf(od->name, sizeof(od->name), "%s", name ? name : "");
+    snprintf(od->desc, sizeof(od->desc), "%s", desc ? desc : (name ? name : ""));
+    od->in_use = 1;
+
+    for (uint32_t i = 0; i < MAX_GLOBALS; i++) {
+        if (g_globals[i].in_use && g_globals[i].disp_idx == disp_idx
+            && g_globals[i].iface_idx == VEIN_IFACE_wl_output
+            && g_globals[i].output_id == output_id) {
+            return (uint64_t)(i + 1u);
+        }
+    }
+
+    uint32_t ver = vein_wl_ifaces[VEIN_IFACE_wl_output].max_version;
+    for (uint32_t i = 0; i < MAX_GLOBALS; i++) {
+        if (!g_globals[i].in_use) {
+            g_globals[i].in_use = 1;
+            g_globals[i].disp_idx = disp_idx;
+            g_globals[i].iface_idx = VEIN_IFACE_wl_output;
+            g_globals[i].version = ver;
+            g_globals[i].required_caps = 0u;
+            g_globals[i].forbidden_caps = 0u;
+            g_globals[i].output_id = output_id;
+            g_globals[i].wl = wl_global_create(
+                d->wl, vein_wl_ifaces[VEIN_IFACE_wl_output].iface, (int)ver, &g_globals[i], on_global_bind);
+            if (!g_globals[i].wl) {
+                g_globals[i].in_use = 0;
+                g_globals[i].output_id = 0u;
+                if (!existed) {
+                    od->in_use = 0;
+                    od->output_id = 0u;
+                }
+                return 0u;
+            }
+            return (uint64_t)(i + 1u);
+        }
+    }
+    if (!existed) {
+        od->in_use = 0;
+        od->output_id = 0u;
+    }
+    return 0u;
+}
+
+uint64_t vein_wl_obj_output_id(uint64_t obj_id) {
+    ObjSlot *os = get_obj(obj_id);
+    return os ? os->output_id : 0u;
 }
 
 void vein_wl_upsert_toplevel_snap(uint64_t disp_id, uint64_t win_id, const char *app_id, const char *title) {

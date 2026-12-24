@@ -12,6 +12,14 @@ priv fn parse_bind_action(raw: str) -> artery.input.binding.Action {
     if s == "appearance" { return .Appearance }
     if s == "game-mode" { return .GameMode }
     if s == "background" { return .Background }
+    if s == "volume-up" { return .Volume { source: false, delta: 5i32, mute: false } }
+    if s == "volume-down" { return .Volume { source: false, delta: -5i32, mute: false } }
+    if s == "volume-mute" { return .Volume { source: false, delta: 0i32, mute: true } }
+    if s == "mic-mute" { return .Volume { source: true, delta: 0i32, mute: true } }
+    if s == "brightness-up" { return .Brightness(5i32) }
+    if s == "brightness-down" { return .Brightness(-5i32) }
+    if s == "magnify-in" { return .MagnifyStep(0.1) }
+    if s == "magnify-out" { return .MagnifyStep(-0.1) }
     if s.starts_with("exec ") { return .Exec(s[5..].trim().clone()) }
     if s.starts_with("focus ") { return .Focus(s[6..].trim().clone()) }
     if s.starts_with("mode ") { return .Mode(s[5..].trim().clone()) }
@@ -20,19 +28,31 @@ priv fn parse_bind_action(raw: str) -> artery.input.binding.Action {
     .Exec(s.clone())
 }
 
-priv fn add_or_replace_bind(mut list: Vec<artery.input.binding.Binding>, chord: str, action_str: str) {
+priv fn add_or_replace_bind_full(
+    mut list: Vec<artery.input.binding.Binding>,
+    chord: str,
+    action_str: str,
+    mode: str,
+    allow_locked: bool
+) {
     if artery.input.binding.parse_chord(chord) is .Ok((mods, keysym)) {
         let act = parse_bind_action(action_str)
         let kept: Vec<artery.input.binding.Binding> = []
         for i in 0..list.len() {
-            if list[i].modifiers == mods && list[i].keysym == keysym && list[i].mode == "" {
+            if list[i].modifiers == mods
+                && artery.input.binding.keysym_matches(list[i].keysym, keysym)
+                && list[i].mode == mode {
                 continue
             }
             kept.push(list[i].clone())
         }
-        kept.push(artery.input.binding.Binding { modifiers: mods, keysym, action: act })
+        kept.push(artery.input.binding.Binding { modifiers: mods, keysym, action: act, mode: mode.clone(), allow_locked })
         list = move kept
     }
+}
+
+priv fn add_or_replace_bind(mut list: Vec<artery.input.binding.Binding>, chord: str, action_str: str) {
+    add_or_replace_bind_full(mut list, chord, action_str, "", false)
 }
 
 /// Apply a loaded `ConfigFile` onto live `ArteryState` (marks `auto_hdr_pending` and `needs_render`).
@@ -117,6 +137,12 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     add_or_replace_bind(mut binds, "Mod4+Shift+x", "lock")
     add_or_replace_bind(mut binds, "Mod4+Shift+b", "lock-blank")
     add_or_replace_bind(mut binds, "Mod4+Escape", "lock")
+    add_or_replace_bind_full(mut binds, "XF86AudioRaiseVolume", "volume-up", "", true)
+    add_or_replace_bind_full(mut binds, "XF86AudioLowerVolume", "volume-down", "", true)
+    add_or_replace_bind_full(mut binds, "XF86AudioMute", "volume-mute", "", true)
+    add_or_replace_bind_full(mut binds, "XF86AudioMicMute", "mic-mute", "", true)
+    add_or_replace_bind_full(mut binds, "XF86MonBrightnessUp", "brightness-up", "", true)
+    add_or_replace_bind_full(mut binds, "XF86MonBrightnessDown", "brightness-down", "", true)
     if is_scrolling {
         add_or_replace_bind(mut binds, "Mod4+comma", "shell layout.consume")
         add_or_replace_bind(mut binds, "Mod4+period", "shell layout.expel")

@@ -344,11 +344,18 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "gesture.capture" {
         // Accepted (validates gesture kinds in msg CLI too).
     } else if req_type == "status.refresh" {
-        // Accepted; status sampling runs out-of-band.
+        let payload = artery.sys.sample_status() ?? "{\"type\":\"status.update\"}"
+        state.ipc.send_to(client_id, payload)
     } else if req_type == "status.volume" {
         let tgt = (try { (cur.field("target")?).as_str()? } catch { std.json.Bad { .. } => "" })
         if !valid_volume_target(tgt) {
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"status.volume\",\"message\":\"status.volume: no such target $tgt\"}")
+        } else {
+            let delta = (try { (cur.field("delta")?).as_i64()? } catch { std.json.Bad { .. } => 0i64 })
+            let mute = (try { (cur.field("mute")?).as_bool()? } catch { std.json.Bad { .. } => false })
+            let _ = artery.sys.set_volume(tgt, delta.to_i32(), mute)
+            let payload = artery.sys.sample_status() ?? "{\"type\":\"status.update\"}"
+            state.ipc.broadcast(payload, false)
         }
     } else if req_type == "launcher.query" {
         state.launcher_gen += 1u64

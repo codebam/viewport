@@ -438,6 +438,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
     let last_vblank_ms: u64 = start_ms
+    let last_status_ms: u64 = 0u64
+    let last_sc_ns: u64 = 0u64
     rt.lc.last_activity_ms = start_ms
     state.input.idle.notify_activity(start_ms)
     loop {
@@ -482,6 +484,12 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if now_ms >= last_vblank_ms + 16u64 {
             last_vblank_ms = now_ms
             rt.flush_frame_callbacks(now_ms)
+        }
+        if last_status_ms == 0u64 || now_ms >= last_status_ms + 2000u64 {
+            last_status_ms = now_ms
+            if artery.sys.sample_status() is .Some(st_json) {
+                state.ipc.broadcast(st_json, false)
+            }
         }
 
         // Dispatch IPC control socket accepts/reads/writes.
@@ -613,6 +621,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             rt.present_nested(state)
             let drm_done = rt.present_drm(state)
             state.needs_render = !drm_done
+        }
+        if !rt.dbus_state.pw_streams.is_empty() && (last_sc_ns == 0u64 || now_ns >= last_sc_ns + artery.runtime_dbus.SCREENCAST_MIN_INTERVAL_NS) {
+            last_sc_ns = now_ns
+            artery.runtime_dbus.push_screencast_frames(mut rt, state, now_ns)
         }
     }
 

@@ -86,6 +86,7 @@ pub struct ScreencastStream {
     pub node_id: u32
     pub width: u32
     pub height: u32
+    pub last_push_ns: u64 = 0
 }
 
 pub fn ScreencastStream.create(
@@ -106,7 +107,7 @@ pub fn ScreencastStream.create(
     )
     if h.is_null() { return .None }
     let node_id = ArteryPwSys.video_node_id(h)
-    .Some(ScreencastStream { handle: h, node_id, width, height })
+    .Some(ScreencastStream { handle: h, node_id, width, height, last_push_ns: 0 })
 }
 
 pub fn ScreencastStream.push_shm(

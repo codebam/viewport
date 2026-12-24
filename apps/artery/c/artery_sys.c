@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -993,7 +994,7 @@ int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) 
     return 0;
 }
 
-void artery_sys_blit_surface(
+void artery_sys_blit_surface_alpha(
     uint8_t *dst,
     size_t dst_len,
     int32_t fw,
@@ -1007,10 +1008,12 @@ void artery_sys_blit_surface(
     int32_t dst_x,
     int32_t dst_y,
     int32_t src_x,
-    int32_t src_y
+    int32_t src_y,
+    uint8_t alpha
 ) {
-    if (!dst || !src || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0) return;
+    if (!dst || !src || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0 || alpha == 0u) return;
     int opaque = (fmt == 1u);
+    uint32_t ga = (uint32_t)alpha;
     int32_t y0 = dst_y < 0 ? -dst_y : 0;
     int32_t y1 = sh;
     if (dst_y + y1 > fh) y1 = fh - dst_y;
@@ -1026,9 +1029,22 @@ void artery_sys_blit_surface(
         size_t drow = ((size_t)(dst_y + row) * (size_t)fw + (size_t)(dst_x + x0)) * 4u;
         size_t count = (size_t)(x1 - x0);
         if (srow + count * 4u > src_len || drow + count * 4u > dst_len) continue;
-        if (opaque) {
+        if (opaque && ga == 255u) {
             memcpy(dst + drow, src + srow, count * 4u);
-        } else {
+        } else if (opaque) {
+            const uint8_t *sp = src + srow;
+            uint8_t *dp = dst + drow;
+            uint32_t inv = 255u - ga;
+            for (size_t i = 0; i < count; i++) {
+                uint32_t b = (sp[i * 4u + 0u] * ga + dp[i * 4u + 0u] * inv) / 255u;
+                uint32_t g = (sp[i * 4u + 1u] * ga + dp[i * 4u + 1u] * inv) / 255u;
+                uint32_t r = (sp[i * 4u + 2u] * ga + dp[i * 4u + 2u] * inv) / 255u;
+                dp[i * 4u + 0u] = b > 255u ? 255u : (uint8_t)b;
+                dp[i * 4u + 1u] = g > 255u ? 255u : (uint8_t)g;
+                dp[i * 4u + 2u] = r > 255u ? 255u : (uint8_t)r;
+                dp[i * 4u + 3u] = 0xffu;
+            }
+        } else if (ga == 255u) {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
             for (size_t i = 0; i < count; i++) {
@@ -1049,8 +1065,46 @@ void artery_sys_blit_surface(
                     dp[i * 4u + 3u] = 0xffu;
                 }
             }
+        } else {
+            const uint8_t *sp = src + srow;
+            uint8_t *dp = dst + drow;
+            for (size_t i = 0; i < count; i++) {
+                uint32_t sp_a = sp[i * 4u + 3u];
+                if (sp_a > 0u) {
+                    uint32_t sa = (sp_a * ga) / 255u;
+                    uint32_t inv = 255u - sa;
+                    uint32_t b = (sp[i * 4u + 0u] * ga + dp[i * 4u + 0u] * inv) / 255u;
+                    uint32_t g = (sp[i * 4u + 1u] * ga + dp[i * 4u + 1u] * inv) / 255u;
+                    uint32_t r = (sp[i * 4u + 2u] * ga + dp[i * 4u + 2u] * inv) / 255u;
+                    dp[i * 4u + 0u] = b > 255u ? 255u : (uint8_t)b;
+                    dp[i * 4u + 1u] = g > 255u ? 255u : (uint8_t)g;
+                    dp[i * 4u + 2u] = r > 255u ? 255u : (uint8_t)r;
+                    dp[i * 4u + 3u] = 0xffu;
+                }
+            }
         }
     }
+}
+
+void artery_sys_blit_surface(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    const uint8_t *src,
+    size_t src_len,
+    int32_t sw,
+    int32_t sh,
+    uint32_t stride,
+    uint32_t fmt,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t src_x,
+    int32_t src_y
+) {
+    artery_sys_blit_surface_alpha(
+        dst, dst_len, fw, fh, src, src_len, sw, sh, stride, fmt, dst_x, dst_y, src_x, src_y, 255u
+    );
 }
 
 static int str_contains_ci(const char *hay, const char *needle) {
@@ -1317,4 +1371,360 @@ void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint
     for (size_t i = 0; i < n; i++) {
         p[i] = px;
     }
+}
+
+/* ---- Status bar telemetry & PipeWire volume control ---- */
+
+static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t cap, int timeout_ms) {
+    int fds[2] = { -1, -1 };
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return -errno;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        close(fds[0]);
+        close(fds[1]);
+        return -err;
+    }
+    if (pid == 0) {
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(fds[1]);
+
+    size_t pos = 0;
+    if (out && cap > 0) out[0] = '\0';
+    uint64_t deadline_ns = artery_sys_monotonic_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 250) * 1000000ULL;
+    for (;;) {
+        uint64_t now_ns = artery_sys_monotonic_ns();
+        if (now_ns >= deadline_ns) {
+            kill(pid, SIGKILL);
+            break;
+        }
+        int rem_ms = (int)((deadline_ns - now_ns) / 1000000ULL);
+        if (rem_ms < 1) rem_ms = 1;
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            kill(pid, SIGKILL);
+            break;
+        }
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            char tmp[256];
+            ssize_t n = read(fds[0], tmp, sizeof(tmp));
+            if (n > 0) {
+                if (out && cap > 1 && pos < cap - 1) {
+                    size_t take = (size_t)n;
+                    if (take > cap - 1 - pos) take = cap - 1 - pos;
+                    memcpy(out + pos, tmp, take);
+                    pos += take;
+                    out[pos] = '\0';
+                }
+                continue;
+            }
+            if (n == 0) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR) continue;
+            break;
+        }
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return 0;
+    }
+    return -EIO;
+}
+
+static void read_wpctl_volume(const char *node, double *out_vol, int *out_muted) {
+    *out_vol = -1.0;
+    *out_muted = 0;
+    const char *argv[] = { "wpctl", "get-volume", node, NULL };
+    char buf[256];
+    if (run_cmd_capture_timeout(argv, buf, sizeof(buf), 250) != 0) {
+        return;
+    }
+    const char *vp = strstr(buf, "Volume:");
+    if (!vp) return;
+    double v = strtod(vp + 7, NULL);
+    if (v >= 0.0) {
+        *out_vol = v;
+    }
+    if (strstr(buf, "[MUTED]") != NULL) {
+        *out_muted = 1;
+    }
+}
+
+static double sample_cpu_pct(void) {
+    static int s_has_prev = 0;
+    static uint64_t s_prev_total = 0;
+    static uint64_t s_prev_idle = 0;
+
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return -1.0;
+    char line[512];
+    int ok = (fgets(line, sizeof(line), f) != NULL);
+    fclose(f);
+    if (!ok) return -1.0;
+
+    unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    int parsed = sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                        &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
+    if (parsed < 4) return -1.0;
+
+    uint64_t idle_all = (uint64_t)idle + (uint64_t)iowait;
+    uint64_t total = (uint64_t)user + (uint64_t)nice + (uint64_t)sys + idle_all
+                     + (uint64_t)irq + (uint64_t)softirq + (uint64_t)steal;
+    if (!s_has_prev) {
+        s_has_prev = 1;
+        s_prev_total = total;
+        s_prev_idle = idle_all;
+        return -1.0;
+    }
+    uint64_t dt = (total >= s_prev_total) ? (total - s_prev_total) : 0;
+    uint64_t di = (idle_all >= s_prev_idle) ? (idle_all - s_prev_idle) : 0;
+    s_prev_total = total;
+    s_prev_idle = idle_all;
+    if (dt == 0) return 0.0;
+    uint64_t busy = (dt >= di) ? (dt - di) : 0;
+    double pct = (double)busy * 100.0 / (double)dt;
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    return pct;
+}
+
+static void sample_meminfo(double *out_pct, double *out_used_mib, double *out_total_mib) {
+    *out_pct = -1.0;
+    *out_used_mib = 0.0;
+    *out_total_mib = 0.0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return;
+    unsigned long long mem_total = 0, mem_avail = 0, mem_free = 0;
+    int have_avail = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long val = 0;
+        if (sscanf(line, "MemTotal: %llu kB", &val) == 1) {
+            mem_total = val;
+        } else if (sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+            mem_avail = val;
+            have_avail = 1;
+        } else if (sscanf(line, "MemFree: %llu kB", &val) == 1) {
+            mem_free = val;
+        }
+    }
+    fclose(f);
+    if (mem_total == 0) return;
+    unsigned long long avail = have_avail ? mem_avail : mem_free;
+    unsigned long long used = (mem_total >= avail) ? (mem_total - avail) : 0;
+    *out_pct = (double)used * 100.0 / (double)mem_total;
+    *out_used_mib = (double)used / 1024.0;
+    *out_total_mib = (double)mem_total / 1024.0;
+}
+
+static void sample_loadavg(double *out_1m, double *out_5m, double *out_15m) {
+    *out_1m = 0.0;
+    *out_5m = 0.0;
+    *out_15m = 0.0;
+    FILE *f = fopen("/proc/loadavg", "r");
+    if (!f) return;
+    char line[128];
+    if (fgets(line, sizeof(line), f)) {
+        (void)sscanf(line, "%lf %lf %lf", out_1m, out_5m, out_15m);
+    }
+    fclose(f);
+}
+
+static void sample_net_rates(double *out_rx, double *out_tx) {
+    static int s_has_prev = 0;
+    static uint64_t s_prev_rx = 0;
+    static uint64_t s_prev_tx = 0;
+    static uint64_t s_prev_ns = 0;
+
+    *out_rx = 0.0;
+    *out_tx = 0.0;
+    FILE *f = fopen("/proc/net/dev", "r");
+    if (!f) return;
+    char line[512];
+    int line_no = 0;
+    uint64_t sum_rx = 0, sum_tx = 0;
+    while (fgets(line, sizeof(line), f)) {
+        line_no++;
+        if (line_no <= 2) continue;
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *iface = line;
+        while (*iface == ' ' || *iface == '\t') iface++;
+        char *end = iface + strlen(iface);
+        while (end > iface && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        if (strcmp(iface, "lo") == 0 || iface[0] == '\0') continue;
+        unsigned long long rx = 0, tx = 0, d = 0;
+        if (sscanf(colon + 1, "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &rx, &d, &d, &d, &d, &d, &d, &d, &tx) == 9) {
+            sum_rx += (uint64_t)rx;
+            sum_tx += (uint64_t)tx;
+        }
+    }
+    fclose(f);
+
+    uint64_t now_ns = artery_sys_monotonic_ns();
+    if (s_has_prev && now_ns > s_prev_ns) {
+        double dt = (double)(now_ns - s_prev_ns) / 1000000000.0;
+        if (dt > 0.0) {
+            *out_rx = (sum_rx >= s_prev_rx) ? (double)(sum_rx - s_prev_rx) / dt : 0.0;
+            *out_tx = (sum_tx >= s_prev_tx) ? (double)(sum_tx - s_prev_tx) / dt : 0.0;
+        }
+    }
+    s_prev_rx = sum_rx;
+    s_prev_tx = sum_tx;
+    s_prev_ns = now_ns;
+    s_has_prev = 1;
+}
+
+int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < 32) return -EINVAL;
+
+    double cpu = sample_cpu_pct();
+    double mem_pct = -1.0, mem_used_mib = 0.0, mem_total_mib = 0.0;
+    sample_meminfo(&mem_pct, &mem_used_mib, &mem_total_mib);
+    double load1 = 0.0, load5 = 0.0, load15 = 0.0;
+    sample_loadavg(&load1, &load5, &load15);
+    double net_rx = 0.0, net_tx = 0.0;
+    sample_net_rates(&net_rx, &net_tx);
+
+    struct stat st_root;
+    struct statvfs vfs_root;
+    int have_root = (stat("/", &st_root) == 0 && statvfs("/", &vfs_root) == 0);
+    long long root_free = -1;
+    long long root_total = -1;
+    double root_used_pct = 0.0;
+    if (have_root) {
+        unsigned long long tot = (unsigned long long)vfs_root.f_blocks * (unsigned long long)vfs_root.f_frsize;
+        unsigned long long avail = (unsigned long long)vfs_root.f_bavail * (unsigned long long)vfs_root.f_frsize;
+        root_free = (long long)avail;
+        root_total = (long long)tot;
+        root_used_pct = tot > 0 ? (double)(tot - avail) * 100.0 / (double)tot : 0.0;
+    }
+
+    struct stat st_games;
+    struct statvfs vfs_games;
+    int have_games = (have_root && stat("/games", &st_games) == 0
+                      && st_games.st_dev != st_root.st_dev
+                      && statvfs("/games", &vfs_games) == 0);
+    long long games_free = 0;
+    long long games_total = 0;
+    double games_used_pct = 0.0;
+    if (have_games) {
+        unsigned long long tot = (unsigned long long)vfs_games.f_blocks * (unsigned long long)vfs_games.f_frsize;
+        unsigned long long avail = (unsigned long long)vfs_games.f_bavail * (unsigned long long)vfs_games.f_frsize;
+        games_free = (long long)avail;
+        games_total = (long long)tot;
+        games_used_pct = tot > 0 ? (double)(tot - avail) * 100.0 / (double)tot : 0.0;
+    }
+
+    double vol = -1.0, mic_vol = -1.0;
+    int muted = 0, mic_muted = 0;
+    read_wpctl_volume("@DEFAULT_AUDIO_SINK@", &vol, &muted);
+    read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@", &mic_vol, &mic_muted);
+
+    char *dst = (char *)out_buf;
+    size_t pos = 0;
+    int w = snprintf(
+        dst + pos, out_cap - pos,
+        "{\"type\":\"status.update\",\"cpu\":%.1f,\"memory\":%.1f,"
+        "\"memory_used_mib\":%.1f,\"memory_total_mib\":%.1f,"
+        "\"load\":%.2f,\"load_5m\":%.2f,\"load_15m\":%.2f,"
+        "\"net_rx\":%.0f,\"net_tx\":%.0f,"
+        "\"disk_free\":%lld,\"disk_total\":%lld,\"disks\":[",
+        cpu, mem_pct, mem_used_mib, mem_total_mib,
+        load1, load5, load15, net_rx, net_tx,
+        root_free, root_total
+    );
+    if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+    pos += (size_t)w;
+
+    if (have_root) {
+        w = snprintf(dst + pos, out_cap - pos,
+                     "{\"path\":\"/\",\"used_pct\":%.1f,\"free\":%lld,\"total\":%lld}",
+                     root_used_pct, root_free, root_total);
+        if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+        pos += (size_t)w;
+    }
+    if (have_games) {
+        w = snprintf(dst + pos, out_cap - pos,
+                     "%s{\"path\":\"/games\",\"used_pct\":%.1f,\"free\":%lld,\"total\":%lld}",
+                     have_root ? "," : "", games_used_pct, games_free, games_total);
+        if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+        pos += (size_t)w;
+    }
+    w = snprintf(dst + pos, out_cap - pos, "],\"mounts\":[");
+    if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+    pos += (size_t)w;
+    if (have_root) {
+        w = snprintf(dst + pos, out_cap - pos,
+                     "{\"path\":\"/\",\"free\":%lld,\"total\":%lld}",
+                     root_free, root_total);
+        if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+        pos += (size_t)w;
+    }
+    if (have_games) {
+        w = snprintf(dst + pos, out_cap - pos,
+                     "%s{\"path\":\"/games\",\"free\":%lld,\"total\":%lld}",
+                     have_root ? "," : "", games_free, games_total);
+        if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+        pos += (size_t)w;
+    }
+    w = snprintf(
+        dst + pos, out_cap - pos,
+        "],\"volume\":%.2f,\"muted\":%s,\"volume_muted\":%s,"
+        "\"mic_volume\":%.2f,\"mic_muted\":%s}",
+        vol, muted ? "true" : "false", muted ? "true" : "false",
+        mic_vol, mic_muted ? "true" : "false"
+    );
+    if (w < 0 || (size_t)w >= out_cap - pos) return -ENOSPC;
+    pos += (size_t)w;
+    return (int32_t)pos;
+}
+
+int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mute_toggle) {
+    if (!target) return -EINVAL;
+    const char *node = NULL;
+    if (strcmp(target, "sink") == 0) {
+        node = "@DEFAULT_AUDIO_SINK@";
+    } else if (strcmp(target, "source") == 0 || strcmp(target, "mic") == 0) {
+        node = "@DEFAULT_AUDIO_SOURCE@";
+    } else {
+        return -EINVAL;
+    }
+    if (mute_toggle != 0) {
+        const char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL };
+        return run_cmd_capture_timeout(argv, NULL, 0, 500);
+    }
+    if (delta_pct != 0) {
+        int64_t mag = delta_pct < 0 ? -(int64_t)delta_pct : (int64_t)delta_pct;
+        if (mag > 100) mag = 100;
+        char step[32];
+        snprintf(step, sizeof(step), "%lld%%%c", (long long)mag, delta_pct > 0 ? '+' : '-');
+        const char *argv[] = { "wpctl", "set-volume", "-l", "1.0", node, step, NULL };
+        return run_cmd_capture_timeout(argv, NULL, 0, 500);
+    }
+    return 0;
 }

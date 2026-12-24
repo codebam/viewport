@@ -105,9 +105,49 @@ pub shareable extern service ArterySys {
         src_x: i32,
         src_y: i32
     ) = "artery_sys_blit_surface";
+    fn blit_surface_alpha(
+        @ptr mut dst: [u8],
+        dst_len: u64,
+        fw: i32,
+        fh: i32,
+        @ptr src: [u8],
+        src_len: u64,
+        sw: i32,
+        sh: i32,
+        stride: u32,
+        fmt: u32,
+        dst_x: i32,
+        dst_y: i32,
+        src_x: i32,
+        src_y: i32,
+        alpha: u8
+    ) = "artery_sys_blit_surface_alpha";
     fn scan_desktop_apps(filter: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_scan_desktop_apps";
     fn launch_desktop_app(app_id: std.ffi.CStr) -> i32 = "artery_sys_launch_desktop_app";
     fn fill_bg(@ptr mut dst: [u8], dst_len: u64, b: u8, g: u8, r: u8) = "artery_sys_fill_bg";
+    fn sample_status(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_sample_status";
+    fn set_volume(target: std.ffi.CStr, delta_pct: i32, mute_toggle: i32) -> i32 = "artery_sys_set_volume";
+}
+
+/// Safe wrapper sampling system telemetry JSON for `status.update`.
+pub fn sample_status() -> Option<str> needs { ArterySys } {
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let n = ArterySys.sample_status(mut buf.slice_mut(0u64, 4096u64), 4096u64)
+    if n > 0i32 {
+        let s = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch { std.Malformed { .. } => return .None }
+        .Some(s)
+    } else {
+        .None
+    }
+}
+
+/// Safe wrapper adjusting or toggling mute on PipeWire default sink/source.
+pub fn set_volume(target: str, delta_pct: i32, mute_toggle: bool) -> Result<(), i32> needs { ArterySys } {
+    let rc = provide { std.mem.Arena } {
+        let ct = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => return .Err(-22i32) }
+        ArterySys.set_volume(ct, delta_pct, if mute_toggle { 1i32 } else { 0i32 })
+    }
+    if rc == 0i32 { .Ok(()) } else { .Err(rc) }
 }
 
 /// Safe wrapper creating a nonblocking CLOEXEC pipe pair (a=read, b=write).

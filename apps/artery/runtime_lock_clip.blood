@@ -152,6 +152,43 @@ pub fn apply_box_blur_rgba(
     }
 }
 
+/// Alpha-blend a surface pixel buffer (`format`: 0=ARGB8888, 1=XRGB8888) onto `dst`
+/// with global window opacity `alpha` (`0..255`).
+pub fn blend_surface_onto_alpha(
+    mut dst: Vec<u8>,
+    fw: i32,
+    fh: i32,
+    src: [u8],
+    sw: i32,
+    sh: i32,
+    stride: u32,
+    fmt: u32,
+    dst_x: i32,
+    dst_y: i32,
+    src_x: i32,
+    src_y: i32,
+    alpha: u8,
+) needs { artery.sys.ArterySys } {
+    let dlen = dst.len()
+    artery.sys.ArterySys.blit_surface_alpha(
+        mut dst.slice_mut(0u64, dlen),
+        dlen,
+        fw,
+        fh,
+        src,
+        src.len(),
+        sw,
+        sh,
+        stride,
+        fmt,
+        dst_x,
+        dst_y,
+        src_x,
+        src_y,
+        alpha
+    )
+}
+
 /// Alpha-blend a surface pixel buffer (`format`: 0=ARGB8888, 1=XRGB8888) onto `dst`.
 pub fn blend_surface_onto(
     mut dst: Vec<u8>,
@@ -167,14 +204,11 @@ pub fn blend_surface_onto(
     src_x: i32,
     src_y: i32,
 ) needs { artery.sys.ArterySys } {
-    let dlen = dst.len()
-    artery.sys.ArterySys.blit_surface(
-        mut dst.slice_mut(0u64, dlen),
-        dlen,
+    blend_surface_onto_alpha(
+        mut dst,
         fw,
         fh,
         src,
-        src.len(),
         sw,
         sh,
         stride,
@@ -182,7 +216,8 @@ pub fn blend_surface_onto(
         dst_x,
         dst_y,
         src_x,
-        src_y
+        src_y,
+        255u8
     )
 }
 

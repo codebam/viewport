@@ -66,6 +66,29 @@ pub fn parse_chord(chord: str) -> Result<(u32, str), str> {
     .Ok((mask, key))
 }
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Compare two keysym names, case-insensitively for single ASCII letters (`"Q"` == `"q"`).
+pub fn keysym_matches(bind_ks: str, ev_ks: str) -> bool {
+    if bind_ks == ev_ks {
+        return true
+    }
+    if bind_ks.len() == 1u64 && ev_ks.len() == 1u64 {
+        return ascii_lower_byte(bind_ks.byte(0u64)) == ascii_lower_byte(ev_ks.byte(0u64))
+    }
+    false
+}
+
+priv fn mode_matches(bind_mode: str, active_mode: str) -> bool {
+    if bind_mode == active_mode {
+        return true
+    }
+    (bind_mode.is_empty() && active_mode == "default")
+        || (bind_mode == "default" && active_mode.is_empty())
+}
+
 /// Match a pressed key chord against registered bindings respecting mode and lock state.
 pub fn match_key(
     bindings: [Binding],
@@ -79,13 +102,13 @@ pub fn match_key(
         if b.button.is_some() || b.wheel.is_some() {
             continue
         }
-        if b.mode != active_mode {
+        if !mode_matches(b.mode, active_mode) {
             continue
         }
         if locked && !b.allow_locked {
             continue
         }
-        if b.modifiers == mods && b.keysym == keysym {
+        if b.modifiers == mods && keysym_matches(b.keysym, keysym) {
             return .Some(b.action.clone())
         }
     }
@@ -102,7 +125,7 @@ pub fn match_button(
 ) -> Option<Action> {
     for i in 0..bindings.len() {
         let b = bindings[i]
-        if b.mode != active_mode || (locked && !b.allow_locked) {
+        if !mode_matches(b.mode, active_mode) || (locked && !b.allow_locked) {
             continue
         }
         if b.button == .Some(button) && b.modifiers == mods {

@@ -221,9 +221,10 @@ pub fn dispatch(
         "view.close" => {
             let id = (opt_u64(cur, "id") ?? 0).to_u32()
             if state.views.find_index(id).is_some() {
-                state.pending_close_view_ids.push(id)
-                artery.handlers.policy.on_view_closed(mut state, id, now_ms)
-                state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$id}", false)
+                if !state.pending_close_view_ids.contains(id) {
+                    state.pending_close_view_ids.push(id)
+                }
+                state.needs_render = true
             }
         }
         "view.decorations" => {

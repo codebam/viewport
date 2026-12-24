@@ -410,13 +410,25 @@ static void on_ptr_frame(void *data, struct wl_proxy *p) {
     ev.kind = VEIN_NESTED_EV_FRAME;
     push_ev((NestedSlot *)data, &ev);
 }
-static void (*k_ptr_listener[6])(void) = {
+static void on_ptr_axis_source(void *d, struct wl_proxy *p, uint32_t axis_source) {
+    (void)d; (void)p; (void)axis_source;
+}
+static void on_ptr_axis_stop(void *d, struct wl_proxy *p, uint32_t time, uint32_t axis) {
+    (void)d; (void)p; (void)time; (void)axis;
+}
+static void on_ptr_axis_discrete(void *d, struct wl_proxy *p, uint32_t axis, int32_t discrete) {
+    (void)d; (void)p; (void)axis; (void)discrete;
+}
+static void (*k_ptr_listener[9])(void) = {
     (void (*)(void))on_ptr_enter,
     (void (*)(void))on_ptr_leave,
     (void (*)(void))on_ptr_motion,
     (void (*)(void))on_ptr_button,
     (void (*)(void))on_ptr_axis,
     (void (*)(void))on_ptr_frame,
+    (void (*)(void))on_ptr_axis_source,
+    (void (*)(void))on_ptr_axis_stop,
+    (void (*)(void))on_ptr_axis_discrete,
 };
 
 static void on_seat_caps(void *data, struct wl_proxy *seat, uint32_t caps) {

@@ -8,6 +8,7 @@ pub struct LayerSurfaceRecord {
     pub output_id: u64
     pub last_serial: u32
     pub acked_serial: u32
+    pub last_rect: vein.desktop.Rect
 }
 
 pub struct LayerShellState {
@@ -28,13 +29,28 @@ pub fn LayerShellState.configure_output(
     for lm in space.layer_maps {
         if lm.output_id == output_id {
             for ls in lm.layers {
+                let rect = ls.configured_rect
+                let skip = false
+                for i in 0..s.surfaces.len() {
+                    if s.surfaces[i].obj_id == ls.id {
+                        if s.surfaces[i].last_serial != 0u32 && s.surfaces[i].last_rect == rect {
+                            skip = true
+                        }
+                        break
+                    }
+                }
+                if skip {
+                    continue
+                }
                 let serial = s.next_serial
                 s.next_serial += 1u32
-                let w = std.num.max(ls.configured_rect.width, 0i32).to_u32()
-                let h = std.num.max(ls.configured_rect.height, 0i32).to_u32()
+                let w = std.num.max(rect.width, 0i32).to_u32()
+                let h = std.num.max(rect.height, 0i32).to_u32()
                 for i in 0..s.surfaces.len() {
                     if s.surfaces[i].obj_id == ls.id {
                         s.surfaces[i].last_serial = serial
+                        s.surfaces[i].last_rect = rect
+                        break
                     }
                 }
                 vein.wl.post_event(
@@ -76,7 +92,28 @@ pub fn LayerShellState.handle_event(
                 },
             }
             let target_out = out_id
-            if target_out == 0u64 && space.outputs.len() > 0u64 {
+            let found_out = false
+            if target_out != 0u64 {
+                for i in 0..space.outputs.len() {
+                    if space.outputs[i].id == target_out {
+                        found_out = true
+                        break
+                    }
+                }
+                if !found_out {
+                    let resolved_out = vein.VeinSys.wl_obj_output_id(out_id)
+                    if resolved_out != 0u64 {
+                        for i in 0..space.outputs.len() {
+                            if space.outputs[i].id == resolved_out {
+                                target_out = resolved_out
+                                found_out = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if !found_out && space.outputs.len() > 0u64 {
                 target_out = space.outputs[0].id
             }
             let ls = vein.desktop.LayerSurface.new(r.new_obj_id, surf_id, target_out, lvl, ns)
@@ -100,6 +137,7 @@ pub fn LayerShellState.handle_event(
                 output_id: target_out,
                 last_serial: 0u32,
                 acked_serial: 0u32,
+                last_rect: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
             })
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SHELL_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)

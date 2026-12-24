@@ -4,6 +4,7 @@
 ///   - `org.freedesktop.impl.portal.Settings` (`Read`, `ReadAll`, `SettingChanged`)
 ///   - `org.freedesktop.impl.portal.Inhibit` (`version` = 1)
 ///   - `org.freedesktop.impl.portal.ScreenCast` (`CreateSession`, `SelectSources`, `Start`, restore tokens)
+///   - `org.freedesktop.impl.portal.Screenshot` (`Screenshot`)
 ///   - `org.freedesktop.Notifications` (`Notify`, `CloseNotification`, `GetCapabilities`, `GetServerInformation`)
 ///   - `org.kde.StatusNotifierWatcher` + `StatusNotifierItem` + `com.canonical.dbusmenu`
 ///   - `org.mpris.MediaPlayer2` discovery, `PropertiesChanged`, and allowlisted control
@@ -12,6 +13,9 @@
 ///   - Service IPC verbs (`config.dark_mode`, `notification.*`, `tray.*`, `mpris.*`, `network.*`,
 ///     `bluetooth.*`, `power.*`, `osk.*`, `ai.login`)
 namespace artery.runtime_dbus
+
+pub const SCREENSHOT_IFACE: str = "org.freedesktop.impl.portal.Screenshot"
+pub const SCREENCAST_MIN_INTERVAL_NS: u64 = 33_333_333u64
 
 pub struct InhibitHold {
     pub cookie: u32
@@ -301,7 +305,7 @@ pub fn poll_dbus(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     now_ms: u64,
-) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Fs } {
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Env, std.sys.Fs } {
     let dc = match rt.dbus_session {
         .Some(c) => c
         .None => return
@@ -410,7 +414,7 @@ priv fn handle_method_call(
     dc: artery.services.DbusConn,
     msg: artery.services.DbusMessage,
     now_ms: u64,
-) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Fs } {
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     if msg.iface == "org.freedesktop.DBus.Peer" {
         if msg.member == "Ping" {
             reply_empty(dc, msg)
@@ -441,6 +445,11 @@ priv fn handle_method_call(
 
     if msg.iface == artery.services.SCREENCAST_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
         handle_portal_screencast(mut rt, mut state, dc, msg)
+        return
+    }
+
+    if msg.iface == SCREENSHOT_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
+        handle_portal_screenshot(mut rt, state, dc, msg)
         return
     }
 
@@ -481,6 +490,8 @@ priv fn handle_properties_call(
             r.push_variant_u32(artery.services.PORTAL_SETTINGS_VERSION)
         } else if iface == "org.freedesktop.impl.portal.Inhibit" && prop == "version" {
             r.push_variant_u32(1)
+        } else if iface == SCREENSHOT_IFACE && prop == "version" {
+            r.push_variant_u32(1)
         } else if iface == artery.services.SCREENCAST_IFACE && prop == "version" {
             r.push_variant_u32(4)
         } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableSourceTypes" {
@@ -516,6 +527,10 @@ priv fn handle_properties_call(
             let v = artery.services.TlvEncoder.new(); v.push_variant_u32(artery.services.PORTAL_SETTINGS_VERSION)
             entries.push_dict_entry(k, v)
         } else if iface == "org.freedesktop.impl.portal.Inhibit" {
+            let k = artery.services.TlvEncoder.new(); k.push_str("version")
+            let v = artery.services.TlvEncoder.new(); v.push_variant_u32(1)
+            entries.push_dict_entry(k, v)
+        } else if iface == SCREENSHOT_IFACE {
             let k = artery.services.TlvEncoder.new(); k.push_str("version")
             let v = artery.services.TlvEncoder.new(); v.push_variant_u32(1)
             entries.push_dict_entry(k, v)
@@ -1417,11 +1432,7 @@ priv fn handle_portal_screencast(
         }
 
         if !restored {
-            if !rt.dbus_state.unsafe_no_consent {
-                reply_portal_result(dc, msg, 1, artery.services.TlvEncoder.new())
-                return
-            }
-            if cs.source_types == artery.services.SOURCE_WINDOW {
+            if cs.source_types == artery.services.SOURCE_WINDOW && rt.dbus_state.unsafe_no_consent {
                 if state.views.items.len() > 0 {
                     let v = state.views.items[0]
                     chosen_type = artery.services.SOURCE_WINDOW
@@ -1436,6 +1447,11 @@ priv fn handle_portal_screencast(
                 chosen_name = o.name.clone()
                 chosen_w = if m.width > 0 { m.width.to_u32() } else { 1920 }
                 chosen_h = if m.height > 0 { m.height.to_u32() } else { 1080 }
+            } else if rt.fb_width > 0u32 && rt.fb_height > 0u32 {
+                chosen_type = artery.services.SOURCE_MONITOR
+                chosen_name = "primary"
+                chosen_w = rt.fb_width
+                chosen_h = rt.fb_height
             }
             if chosen_type == 0 {
                 reply_portal_result(dc, msg, 1, artery.services.TlvEncoder.new())
@@ -1455,14 +1471,25 @@ priv fn handle_portal_screencast(
                 if pw_node != 0 { break }
                 artery.sys.ArterySys.sleep_ms(10)
             }
-            rt.dbus_state.pw_streams.push(st)
+            if pw_node != 0 {
+                st.node_id = pw_node
+                rt.dbus_state.pw_streams.push(st)
+            } else {
+                st.destroy()
+            }
         }
         if pw_node == 0 {
             reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
             return
         }
 
-        let how = if restored { "as the application asked" } else { "without asking" }
+        let how = if restored {
+            "as the application asked"
+        } else if rt.dbus_state.unsafe_no_consent {
+            "without asking"
+        } else {
+            "as primary output"
+        }
         if chosen_type == artery.services.SOURCE_WINDOW {
             artery.sys.log_err("sharing Window { app_id: \"$chosen_name\" } as pipewire node $pw_node $how")
         } else {
@@ -1839,6 +1866,160 @@ pub fn handle_service_ipc(
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ai.login\",\"message\":\"ai.login: no OAuth login for provider ${escape_json(provider)}\"}")
         }
         return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// org.freedesktop.impl.portal.Screenshot
+// ---------------------------------------------------------------------------
+priv fn handle_portal_screenshot(
+    mut rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    dc: artery.services.DbusConn,
+    msg: artery.services.DbusMessage,
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Env } {
+    if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
+        reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+        return
+    }
+    if msg.member != "Screenshot" {
+        reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Screenshot method")
+        return
+    }
+
+    rt.composite_framebuffer(state, true)
+    let w = rt.fb_width
+    let h = rt.fb_height
+    let total = w.to_u64() * h.to_u64() * 4u64
+    if w == 0u32 || h == 0u32 || rt.framebuffer.len() < total {
+        artery.sys.log_err("portal screenshot: empty framebuffer (${w}x${h})")
+        reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+        return
+    }
+
+    let rgba: Vec<u8> = std.Vec.filled(total, 0u8)
+    let px: u64 = 0u64
+    while px + 3u64 < total {
+        rgba[px] = rt.framebuffer[px + 2u64]
+        rgba[px + 1u64] = rt.framebuffer[px + 1u64]
+        rgba[px + 2u64] = rt.framebuffer[px]
+        rgba[px + 3u64] = 0xffu8
+        px += 4u64
+    }
+
+    let png = try {
+        image.png_encode(image.Image {
+            w,
+            h,
+            pixels: move rgba,
+        })?
+    } catch {
+        _ => {
+            artery.sys.log_err("portal screenshot: PNG encode failed")
+            reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+            return
+        }
+    }
+
+    let raw_dir = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v }
+        .None => "/tmp"
+    }
+    let dir = if raw_dir.len() > 1u64 && raw_dir.byte(raw_dir.len() - 1u64) == '/' {
+        raw_dir[0u64..(raw_dir.len() - 1u64)].clone()
+    } else {
+        raw_dir
+    }
+    let ts = artery.sys.ArterySys.monotonic_ns()
+    let path = "$dir/artery-portal-shot-$ts.png"
+    let cpath = try {
+        std.ffi.CStr.from_str(path)?
+    } catch {
+        std.Malformed { .. } => {
+            reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+            return
+        }
+    }
+    let rc = artery.sys.ArterySys.write_file(cpath, png.view_of(), png.len())
+    if rc != 0i32 {
+        artery.sys.log_err("portal screenshot: failed to write $path (rc=$rc)")
+        reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
+        return
+    }
+
+    let results = artery.services.TlvEncoder.new()
+    let k_uri = artery.services.TlvEncoder.new()
+    k_uri.push_str("uri")
+    let v_uri = artery.services.TlvEncoder.new()
+    v_uri.push_variant_str("file://$path")
+    results.push_dict_entry(k_uri, v_uri)
+    reply_portal_result(dc, msg, 0, results)
+}
+
+/// Push the current BGRA framebuffer to each active PipeWire ScreenCast stream,
+/// throttled to ~30fps (`SCREENCAST_MIN_INTERVAL_NS`) per stream.
+pub fn push_screencast_frames(
+    mut rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    now_ns: u64,
+) needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    if rt.dbus_state.pw_streams.is_empty() {
+        return
+    }
+
+    let any_due = false
+    for i in 0..rt.dbus_state.pw_streams.len() {
+        let st = rt.dbus_state.pw_streams[i]
+        if st.handle.is_null() { continue }
+        if st.last_push_ns == 0u64
+            || now_ns < st.last_push_ns
+            || (now_ns - st.last_push_ns) >= SCREENCAST_MIN_INTERVAL_NS
+        {
+            any_due = true
+            break
+        }
+    }
+    if !any_due {
+        return
+    }
+
+    rt.composite_framebuffer(state, true)
+    if rt.fb_width == 0u32 || rt.fb_height == 0u32 {
+        return
+    }
+    let stride = rt.fb_width * 4u32
+    let need = stride.to_u64() * rt.fb_height.to_u64()
+    if rt.framebuffer.len() < need {
+        return
+    }
+
+    for i in 0..rt.dbus_state.pw_streams.len() {
+        let st = rt.dbus_state.pw_streams[i]
+        if st.handle.is_null() { continue }
+        if st.last_push_ns != 0u64
+            && now_ns >= st.last_push_ns
+            && (now_ns - st.last_push_ns) < SCREENCAST_MIN_INTERVAL_NS
+        {
+            continue
+        }
+        let copy_w = if st.width > 0u32 && st.width <= rt.fb_width { st.width } else { rt.fb_width }
+        let copy_h = if st.height > 0u32 && st.height <= rt.fb_height { st.height } else { rt.fb_height }
+        let eff = artery.services.ScreencastStream {
+            handle: st.handle,
+            node_id: st.node_id,
+            width: copy_w,
+            height: copy_h,
+            last_push_ns: st.last_push_ns,
+        }
+        let dmg: Vec<artery.services.PwDamageRaw> = [artery.services.PwDamageRaw {
+            x: 0i32,
+            y: 0i32,
+            w: copy_w.to_i32(),
+            h: copy_h.to_i32(),
+        }]
+        let _rc = eff.push_shm(rt.framebuffer.view_of(), stride, dmg.view_of(), now_ns)
+        st.last_push_ns = now_ns
+        rt.dbus_state.pw_streams[i] = st
     }
 }
 

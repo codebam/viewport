@@ -209,6 +209,25 @@ void artery_sys_blit_surface(
     int32_t src_y
 );
 
+/* Fast C BGRA/XRGB8888 surface blit onto framebuffer with global opacity (0..255). */
+void artery_sys_blit_surface_alpha(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    const uint8_t *src,
+    size_t src_len,
+    int32_t sw,
+    int32_t sh,
+    uint32_t stride,
+    uint32_t fmt,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t src_x,
+    int32_t src_y,
+    uint8_t alpha
+);
+
 /* Scan XDG .desktop files matching filter (case-insensitive) into JSON array out_buf. */
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap);
 
@@ -217,6 +236,14 @@ int32_t artery_sys_launch_desktop_app(const char *app_id);
 
 /* Fast C 32-bit BGRA framebuffer fill. */
 void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint8_t r);
+
+/* Sample system telemetry (CPU, memory, load, net, disks, PipeWire volume) into a
+ * JSON object matching status.update. Returns bytes written (>= 0) or -errno. */
+int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap);
+
+/* Adjust or toggle mute on PipeWire default audio sink/source via wpctl.
+ * target: "sink" or "source"/"mic". Returns 0 on success or -errno. */
+int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mute_toggle);
 
 #ifdef __cplusplus
 }
