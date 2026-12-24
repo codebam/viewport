@@ -1764,16 +1764,6 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 }
                 if rt.xkb is .Some(xkb) {
                     if xkb.feed_key(ev.code, pressed) is .Some(xo) {
-                        let prev_logo = (state.input.modifiers & artery.input.binding.MOD_LOGO) != 0u32
-                        let xkb_mask = xkb_mods_to_bind_mask(xo.mods.depressed)
-                        state.input.modifiers = xkb_mask
-                        rt.evdev_mods = xkb_mask
-                        let cur_logo = (xkb_mask & artery.input.binding.MOD_LOGO) != 0u32
-                        if cur_logo != prev_logo {
-                            let lstr = if cur_logo { "true" } else { "false" }
-                            state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":$lstr}", false)
-                            state.needs_render = true
-                        }
                         if rt.focused_wl_surface != 0u64 {
                             let fcid = rt.surface_client_id(rt.focused_wl_surface)
                             let ser = rt.next_wl_serial
@@ -2025,9 +2015,24 @@ priv fn ArteryRuntime.draw_gles_surface_tree(
                 eff_src_h = vs.h.to_f32()
             }
             if vp_dst is .Some(vd) {
-                eff_dst_w = vd.w
-                eff_dst_h = vd.h
-            } else if max_w > 0 && max_h > 0 {
+                let full_dw = vd.w
+                let full_dh = vd.h
+                if src_x > 0 && full_dw > src_x {
+                    eff_src_x = eff_src_x
+                    eff_src_w = eff_src_w * ((full_dw - src_x).to_f32() / full_dw.to_f32())
+                    eff_dst_w = full_dw - src_x
+                } else {
+                    eff_dst_w = full_dw
+                }
+                if src_y > 0 && full_dh > src_y {
+                    eff_src_y = eff_src_y
+                    eff_src_h = eff_src_h * ((full_dh - src_y).to_f32() / full_dh.to_f32())
+                    eff_dst_h = full_dh - src_y
+                } else {
+                    eff_dst_h = full_dh
+                }
+            }
+            if max_w > 0 && max_h > 0 {
                 if eff_dst_w > max_w {
                     eff_src_w = eff_src_w * (max_w.to_f32() / eff_dst_w.to_f32())
                     eff_dst_w = max_w
@@ -2215,6 +2220,7 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                     let r_ns = (1_000_000_000_000u64 / r_mhz).to_u32()
                     rt.present_seq += 1u64
                     rt.compositor.presentation.present_all_for_output(pns / 1_000_000_000u64, (pns % 1_000_000_000u64).to_u32(), r_ns, rt.present_seq, 3u32)
+                    rt.display.flush()
                 }
                 return all_ok
             }
@@ -3696,6 +3702,10 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
                 rt.wl_seats.push(r.obj_id)
                 ArteryRuntime.send_wl_seat_info(r.obj_id)
+                continue
+            }
+            if r.iface_idx == vein.proto.IFACE_WP_PRESENTATION {
+                rt.compositor.presentation.handle_bind(r.obj_id)
                 continue
             }
             if r.iface_idx == vein.proto.IFACE_ZWP_LINUX_DMABUF_V1 {

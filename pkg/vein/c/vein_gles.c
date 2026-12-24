@@ -1126,43 +1126,6 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
     }
     if (idx >= MAX_GLES_TEXS) return 0u;
 
-    size_t row_bytes = (size_t)width * 4u;
-    uint8_t *rgba = (uint8_t *)malloc(row_bytes * (size_t)height);
-    if (!rgba) return 0u;
-
-    // Convert DRM fourcc byte order to GL_RGBA8 tightly packed.
-    for (uint32_t y = 0; y < height; y++) {
-        const uint8_t *src = pixels + (size_t)y * (size_t)stride;
-        uint8_t *dst = rgba + (size_t)y * row_bytes;
-        if (fourcc == DRM_FORMAT_ARGB8888) {
-            for (uint32_t x = 0; x < width; x++) {
-                dst[x*4+0] = src[x*4+2];
-                dst[x*4+1] = src[x*4+1];
-                dst[x*4+2] = src[x*4+0];
-                dst[x*4+3] = src[x*4+3];
-            }
-        } else if (fourcc == DRM_FORMAT_XRGB8888) {
-            for (uint32_t x = 0; x < width; x++) {
-                dst[x*4+0] = src[x*4+2];
-                dst[x*4+1] = src[x*4+1];
-                dst[x*4+2] = src[x*4+0];
-                dst[x*4+3] = 255u;
-            }
-        } else if (fourcc == DRM_FORMAT_XBGR8888) {
-            for (uint32_t x = 0; x < width; x++) {
-                dst[x*4+0] = src[x*4+0];
-                dst[x*4+1] = src[x*4+1];
-                dst[x*4+2] = src[x*4+2];
-                dst[x*4+3] = 255u;
-            }
-        } else if (fourcc == DRM_FORMAT_ABGR8888) {
-            memcpy(dst, src, row_bytes);
-        } else {
-            free(rgba);
-            return 0u;
-        }
-    }
-
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -1171,9 +1134,74 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+
+    // Fast zero-swizzle direct upload via GL_BGRA_EXT / GL_RGBA when stride is 4-byte aligned.
+    int uploaded = 0;
+    if ((stride & 3u) == 0u &&
+        (fourcc == DRM_FORMAT_ARGB8888 || fourcc == DRM_FORMAT_XRGB8888)) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / 4u));
+        glTexImage2D(GL_TEXTURE_2D, 0, 0x80E1 /* GL_BGRA_EXT */, (GLsizei)width, (GLsizei)height, 0, 0x80E1 /* GL_BGRA_EXT */, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (glGetError() == GL_NO_ERROR) {
+            uploaded = 1;
+        }
+    } else if ((stride & 3u) == 0u &&
+               (fourcc == DRM_FORMAT_ABGR8888 || fourcc == DRM_FORMAT_XBGR8888)) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / 4u));
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (glGetError() == GL_NO_ERROR) {
+            uploaded = 1;
+        }
+    }
+
+    if (!uploaded) {
+        size_t row_bytes = (size_t)width * 4u;
+        uint8_t *rgba = (uint8_t *)malloc(row_bytes * (size_t)height);
+        if (!rgba) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &tex);
+            return 0u;
+        }
+        for (uint32_t y = 0; y < height; y++) {
+            const uint8_t *src = pixels + (size_t)y * (size_t)stride;
+            uint8_t *dst = rgba + (size_t)y * row_bytes;
+            if (fourcc == DRM_FORMAT_ARGB8888) {
+                for (uint32_t x = 0; x < width; x++) {
+                    dst[x*4+0] = src[x*4+2];
+                    dst[x*4+1] = src[x*4+1];
+                    dst[x*4+2] = src[x*4+0];
+                    dst[x*4+3] = src[x*4+3];
+                }
+            } else if (fourcc == DRM_FORMAT_XRGB8888) {
+                for (uint32_t x = 0; x < width; x++) {
+                    dst[x*4+0] = src[x*4+2];
+                    dst[x*4+1] = src[x*4+1];
+                    dst[x*4+2] = src[x*4+0];
+                    dst[x*4+3] = 255u;
+                }
+            } else if (fourcc == DRM_FORMAT_XBGR8888) {
+                for (uint32_t x = 0; x < width; x++) {
+                    dst[x*4+0] = src[x*4+0];
+                    dst[x*4+1] = src[x*4+1];
+                    dst[x*4+2] = src[x*4+2];
+                    dst[x*4+3] = 255u;
+                }
+            } else if (fourcc == DRM_FORMAT_ABGR8888) {
+                memcpy(dst, src, row_bytes);
+            } else {
+                free(rgba);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glDeleteTextures(1, &tex);
+                return 0u;
+            }
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        free(rgba);
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
-    free(rgba);
 
     GlesTexSlot *s = &c->texs[idx];
     s->tex = tex;
@@ -1360,6 +1388,7 @@ int32_t vein_gles_draw_texture(
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(t->target, t->tex);
 
+    int eff_opaque = (opaque_override || t->fourcc == DRM_FORMAT_XRGB8888 || t->fourcc == DRM_FORMAT_XBGR8888) ? 1 : 0;
     if (use_ext) {
         glUniform1i(c->u_ext_sampler, 0);
         glUniform4f(c->u_ext_dst, dst_x, dst_y, dst_w, dst_h);
@@ -1368,7 +1397,7 @@ int32_t vein_gles_draw_texture(
         glUniform4f(c->u_ext_radii, rad_tl, rad_tr, rad_br, rad_bl);
         glUniform1f(c->u_ext_alpha, alpha);
         glUniform1i(c->u_ext_transform, (GLint)(transform & 7u));
-        glUniform1i(c->u_ext_opaque, opaque_override ? 1 : 0);
+        glUniform1i(c->u_ext_opaque, eff_opaque);
     } else {
         glUniform1i(c->u_tex_sampler, 0);
         glUniform4f(c->u_tex_dst, dst_x, dst_y, dst_w, dst_h);
@@ -1377,7 +1406,7 @@ int32_t vein_gles_draw_texture(
         glUniform4f(c->u_tex_radii, rad_tl, rad_tr, rad_br, rad_bl);
         glUniform1f(c->u_tex_alpha, alpha);
         glUniform1i(c->u_tex_transform, (GLint)(transform & 7u));
-        glUniform1i(c->u_tex_opaque, opaque_override ? 1 : 0);
+        glUniform1i(c->u_tex_opaque, eff_opaque);
     }
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindTexture(t->target, 0);
