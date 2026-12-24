@@ -205,7 +205,7 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
     }
 }
 
-priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
+priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
             print_help()
@@ -291,6 +291,20 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             return 1
         }
     }
+
+    // Connect nested host window BEFORE overwriting WAYLAND_DISPLAY with our own socket.
+    if opts.backend == .Nested {
+        let nb = vein.backend.NestedBackend.create("Artery", opts.width.to_i32(), opts.height.to_i32(), true) catch {
+            e => {
+                artery.sys.log_err("artery: failed to open nested Wayland window: $e")
+                rt.shutdown(mut state)
+                return 1
+            }
+        }
+        rt.attach_nested(move nb)
+        artery.sys.log_err("nested Wayland window ready (${opts.width}x${opts.height})")
+    }
+
     let _ = provide { std.mem.Arena } {
         let cwd = std.ffi.CStr.from_str(rt.socket_name) catch { std.Malformed { .. } => c"" }
         artery.sys.ArterySys.setenv(c"WAYLAND_DISPLAY", cwd)
@@ -377,6 +391,12 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 }
             }
         }
+        if state.quit_requested {
+            break
+        }
+
+        // Poll nested host window events (if running --nested).
+        rt.poll_nested(mut state, now_ms)
         if state.quit_requested {
             break
         }
@@ -482,6 +502,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         artery.ipc.settle.settle(mut state)
         if state.needs_render {
             let _ = state.compose_outputs(now_ms)
+            rt.present_nested(state)
             state.needs_render = false
         }
     }
@@ -495,7 +516,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 /// - Always exits via `ArterySys.exit_now(code)` to skip glibc atexit handlers
 ///   that abort WebKit/WPE when destroyed on the main thread.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
+    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "msg" {
             let code = artery.msg.run_main(args[1..])

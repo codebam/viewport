@@ -57,6 +57,8 @@ pub struct ArteryRuntime {
     pub shell_watch_tok: u64 = 0
     pub xwayland_tok: u64 = 0
     pub dbus_tok: u64 = 0
+    pub nested_tok: u64 = 0
+    pub nested: Option<vein.backend.NestedBackend> = .None
     pub xwayland: Option<vein.xwayland.XwaylandProcess> = .None
     pub x11wm: Option<vein.xwayland.X11Wm> = .None
     pub surface_pixels: Vec<ShmSurfacePixels> = []
@@ -282,6 +284,180 @@ pub fn ArteryRuntime.attach_ipc_fd(mut rt: ArteryRuntime, fd: i32) needs { vein.
     if fd >= 0 {
         rt.ipc_tok = rt.event_loop.register_fd(fd, vein.loop.MASK_IN) catch {
             _ => 0u64
+        }
+    }
+}
+
+pub fn ArteryRuntime.attach_nested(mut rt: ArteryRuntime, move nb: vein.backend.NestedBackend) needs { vein.loop.VeinLoopSys, vein.render.VeinRenderSys } {
+    let fd = nb.fd()
+    if fd >= 0 {
+        rt.nested_tok = rt.event_loop.register_fd(fd, vein.loop.MASK_IN) catch {
+            _ => 0u64
+        }
+    }
+    rt.nested = .Some(move nb)
+}
+
+pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.render.VeinRenderSys } {
+    if rt.nested is .None {
+        return
+    }
+    let taken = rt.nested
+    rt.nested = .None
+    if taken is .Some(nb_in) {
+        let nb = nb_in
+        let _ = nb.dispatch(0i32)
+        let evs = nb.drain_events()
+        for i in 0..evs.len() {
+            let ev = evs[i]
+            match ev.kind {
+                .Close => {
+                    state.quit_requested = true
+                }
+                .Resize => {
+                    if ev.raw.width > 0i32 && ev.raw.height > 0i32 {
+                        let nw = ev.raw.width.to_u32()
+                        let nh = ev.raw.height.to_u32()
+                        if nw != rt.fb_width || nh != rt.fb_height {
+                            rt.fb_width = nw
+                            rt.fb_height = nh
+                            rt.framebuffer = std.Vec.filled(nw.to_u64() * nh.to_u64() * 4u64, 0u8)
+                            vein.VeinSys.wl_set_default_output(rt.display.handle, ev.raw.width, ev.raw.height, 60000i32)
+                            if state.outputs.list.len() > 0 {
+                                state.outputs.list[0].width = nw
+                                state.outputs.list[0].height = nh
+                            }
+                            state.needs_render = true
+                        }
+                    }
+                }
+                .Key => {
+                    rt.lc.last_activity_ms = now_ms
+                    state.input.idle.notify_activity(now_ms)
+                    let ser = rt.next_wl_serial
+                    rt.next_wl_serial += 1u32
+                    for ki in 0..rt.wl_keyboards.len() {
+                        vein.wl.post_event(
+                            rt.wl_keyboards[ki],
+                            vein.proto.EV_WL_KEYBOARD_KEY,
+                            [
+                                vein.wl.RawArg.uint(ser),
+                                vein.wl.RawArg.uint(ev.raw.time_ms),
+                                vein.wl.RawArg.uint(ev.raw.key),
+                                vein.wl.RawArg.uint(ev.raw.state),
+                            ],
+                            []
+                        )
+                    }
+                    rt.display.flush()
+                }
+                .Modifiers => {
+                    let ser = rt.next_wl_serial
+                    rt.next_wl_serial += 1u32
+                    for ki in 0..rt.wl_keyboards.len() {
+                        vein.wl.post_event(
+                            rt.wl_keyboards[ki],
+                            vein.proto.EV_WL_KEYBOARD_MODIFIERS,
+                            [
+                                vein.wl.RawArg.uint(ser),
+                                vein.wl.RawArg.uint(ev.raw.mods_depressed),
+                                vein.wl.RawArg.uint(ev.raw.mods_latched),
+                                vein.wl.RawArg.uint(ev.raw.mods_locked),
+                                vein.wl.RawArg.uint(ev.raw.mods_group),
+                            ],
+                            []
+                        )
+                    }
+                    rt.display.flush()
+                }
+                .PointerMotion => {
+                    rt.lc.last_activity_ms = now_ms
+                    state.input.idle.notify_activity(now_ms)
+                    let fx = (ev.raw.x * 256.0).to_i32()
+                    let fy = (ev.raw.y * 256.0).to_i32()
+                    for pi in 0..rt.wl_pointers.len() {
+                        vein.wl.post_event(
+                            rt.wl_pointers[pi],
+                            vein.proto.EV_WL_POINTER_MOTION,
+                            [
+                                vein.wl.RawArg.uint(ev.raw.time_ms),
+                                vein.wl.RawArg.fixed_raw(fx),
+                                vein.wl.RawArg.fixed_raw(fy),
+                            ],
+                            []
+                        )
+                        vein.wl.post_event(rt.wl_pointers[pi], vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    }
+                    rt.display.flush()
+                }
+                .PointerButton => {
+                    rt.lc.last_activity_ms = now_ms
+                    state.input.idle.notify_activity(now_ms)
+                    let ser = rt.next_wl_serial
+                    rt.next_wl_serial += 1u32
+                    for pi in 0..rt.wl_pointers.len() {
+                        vein.wl.post_event(
+                            rt.wl_pointers[pi],
+                            vein.proto.EV_WL_POINTER_BUTTON,
+                            [
+                                vein.wl.RawArg.uint(ser),
+                                vein.wl.RawArg.uint(ev.raw.time_ms),
+                                vein.wl.RawArg.uint(ev.raw.button),
+                                vein.wl.RawArg.uint(ev.raw.state),
+                            ],
+                            []
+                        )
+                        vein.wl.post_event(rt.wl_pointers[pi], vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    }
+                    rt.display.flush()
+                }
+                .PointerAxis => {
+                    rt.lc.last_activity_ms = now_ms
+                    state.input.idle.notify_activity(now_ms)
+                    let fv = (ev.raw.value * 256.0).to_i32()
+                    for pi in 0..rt.wl_pointers.len() {
+                        vein.wl.post_event(
+                            rt.wl_pointers[pi],
+                            vein.proto.EV_WL_POINTER_AXIS,
+                            [
+                                vein.wl.RawArg.uint(ev.raw.time_ms),
+                                vein.wl.RawArg.uint(ev.raw.axis),
+                                vein.wl.RawArg.fixed_raw(fv),
+                            ],
+                            []
+                        )
+                        vein.wl.post_event(rt.wl_pointers[pi], vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    }
+                    rt.display.flush()
+                }
+                _ => {}
+            }
+        }
+        rt.nested = .Some(nb)
+    }
+}
+
+pub fn ArteryRuntime.present_nested(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.render.VeinRenderSys } {
+    if rt.nested is .None {
+        return
+    }
+    rt.composite_framebuffer(state, false)
+    let w = rt.fb_width.to_i32()
+    let h = rt.fb_height.to_i32()
+    let stride = w * 4i32
+    let total = rt.framebuffer.len()
+    let rgba: Vec<u8> = std.Vec.filled(total, 0u8)
+    let px: u64 = 0
+    while px + 3 < total {
+        rgba[px] = rt.framebuffer[px + 2]
+        rgba[px + 1] = rt.framebuffer[px + 1]
+        rgba[px + 2] = rt.framebuffer[px]
+        rgba[px + 3] = rt.framebuffer[px + 3]
+        px += 4
+    }
+    if rt.nested is .Some(nb) {
+        nb.present_shm(rgba.view_of(), w, h, stride) catch {
+            _ => {}
         }
     }
 }
@@ -1630,7 +1806,7 @@ pub fn ArteryRuntime.poll_shell_watch(mut rt: ArteryRuntime, mut state: artery.s
 
 /// Ordered shutdown ensuring out-of-process shells see their control socket close
 /// BEFORE the Wayland display disappears (contract tested by `tests/shell-stop.test.sh`).
-pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
+pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     // 1. Close IPC control socket and all client connections FIRST while Wayland display is still up.
     state.ipc.shutdown()
 
@@ -1687,7 +1863,10 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
         state.shell.watch_fd = -1
     }
 
-    // 6. Destroy epoll EventLoop.
+    // 6. Destroy nested host window (if active) and epoll EventLoop.
+    if rt.nested is .Some(nb) {
+        nb.destroy()
+    }
     rt.event_loop.destroy()
 
     // 7. Destroy Wayland display LAST.
