@@ -78,23 +78,70 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
             state.multigpu.mode = mode
         }
     }
-    // Populate default keybindings, then overlay user binds from config.
+    // Populate full default keybindings matching origin/main, then overlay user binds.
     let binds: Vec<artery.input.binding.Binding> = []
     let term_cmd = cfg.terminal ?? "foot"
+    let layout_name = cfg.layout ?? state.active_layout
+    let is_scrolling = layout_name == "scrolling"
     add_or_replace_bind(mut binds, "Mod4+Return", "exec $term_cmd")
     match cfg.menu {
         .Some(m) => add_or_replace_bind(mut binds, "Mod4+d", "exec $m")
         .None => add_or_replace_bind(mut binds, "Mod4+d", "shell launcher")
     }
-    add_or_replace_bind(mut binds, "Mod4+q", "close")
     add_or_replace_bind(mut binds, "Mod4+Shift+q", "close")
     add_or_replace_bind(mut binds, "Mod4+Shift+e", "exit")
     add_or_replace_bind(mut binds, "Mod4+Shift+c", "reload")
-    add_or_replace_bind(mut binds, "Mod4+Shift+r", "reload")
+    add_or_replace_bind(mut binds, "Mod4+Shift+d", "appearance")
     add_or_replace_bind(mut binds, "Mod4+Shift+v", "shell clipboard")
     add_or_replace_bind(mut binds, "Mod4+Shift+m", "shell notifications")
     add_or_replace_bind(mut binds, "Mod4+Shift+i", "shell notifications.dnd")
+    add_or_replace_bind(mut binds, "Mod4+Shift+n", "shell network")
+    add_or_replace_bind(mut binds, "Mod4+Shift+t", "shell bluetooth")
+    add_or_replace_bind(mut binds, "Mod4+Shift+k", "shell osk")
+    add_or_replace_bind(mut binds, "Mod4+Shift+comma", "shell settings")
+    add_or_replace_bind(mut binds, "Mod4+f", "shell window.fullscreen")
+    add_or_replace_bind(mut binds, "Mod4+m", "shell window.maximized")
+    add_or_replace_bind(mut binds, "Mod4+a", "shell window.focus_parent")
+    add_or_replace_bind(mut binds, "Mod4+Shift+space", "shell layout.float.toggle")
+    add_or_replace_bind(mut binds, "Mod4+b", "shell layout.split horizontal")
+    add_or_replace_bind(mut binds, "Mod4+v", "shell layout.split vertical")
+    add_or_replace_bind(mut binds, "Mod4+e", "shell layout.toggle")
+    add_or_replace_bind(mut binds, "Mod4+w", "shell layout.tabbed")
+    add_or_replace_bind(mut binds, "Mod4+s", "shell layout.stacked")
+    add_or_replace_bind(mut binds, "Mod4+n", "shell bar.toggle")
+    add_or_replace_bind(mut binds, "Mod4+o", "shell layout.overview")
+    add_or_replace_bind(mut binds, "Mod4+grave", "shell workspace.back")
+    add_or_replace_bind(mut binds, "Mod4+Tab", "shell window.next")
+    add_or_replace_bind(mut binds, "Mod4+Shift+Return", "background")
+    add_or_replace_bind(mut binds, "Mod4+Shift+x", "lock")
+    add_or_replace_bind(mut binds, "Mod4+Shift+b", "lock-blank")
     add_or_replace_bind(mut binds, "Mod4+Escape", "lock")
+    if is_scrolling {
+        add_or_replace_bind(mut binds, "Mod4+comma", "shell scrolling.consume")
+        add_or_replace_bind(mut binds, "Mod4+period", "shell scrolling.expel")
+        add_or_replace_bind(mut binds, "Mod4+r", "shell scrolling.width")
+    }
+    let focus_verb = if is_scrolling { "shell layout.focus" } else { "shell layout.focus" }
+    add_or_replace_bind(mut binds, "Mod4+h", "$focus_verb left")
+    add_or_replace_bind(mut binds, "Mod4+j", "$focus_verb down")
+    add_or_replace_bind(mut binds, "Mod4+k", "$focus_verb up")
+    add_or_replace_bind(mut binds, "Mod4+l", "$focus_verb right")
+    add_or_replace_bind(mut binds, "Mod4+Left", "$focus_verb left")
+    add_or_replace_bind(mut binds, "Mod4+Down", "$focus_verb down")
+    add_or_replace_bind(mut binds, "Mod4+Up", "$focus_verb up")
+    add_or_replace_bind(mut binds, "Mod4+Right", "$focus_verb right")
+    add_or_replace_bind(mut binds, "Mod4+Shift+h", "shell window.move left")
+    add_or_replace_bind(mut binds, "Mod4+Shift+j", "shell window.move down")
+    add_or_replace_bind(mut binds, "Mod4+Shift+k", "shell window.move up")
+    add_or_replace_bind(mut binds, "Mod4+Shift+l", "shell window.move right")
+    add_or_replace_bind(mut binds, "Mod4+Shift+Left", "shell window.move left")
+    add_or_replace_bind(mut binds, "Mod4+Shift+Down", "shell window.move down")
+    add_or_replace_bind(mut binds, "Mod4+Shift+Up", "shell window.move up")
+    add_or_replace_bind(mut binds, "Mod4+Shift+Right", "shell window.move right")
+    for ws in 1..10 {
+        add_or_replace_bind(mut binds, "Mod4+$ws", "shell workspace.switch $ws")
+        add_or_replace_bind(mut binds, "Mod4+Shift+$ws", "shell workspace.move $ws")
+    }
     for i in 0..cfg.binds.len() {
         let pair = cfg.binds[i]
         add_or_replace_bind(mut binds, pair.0, pair.1)

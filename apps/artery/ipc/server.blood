@@ -353,13 +353,31 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
     } else if req_type == "launcher.query" {
         state.launcher_gen += 1u64
         let gen = state.launcher_gen
-        state.ipc.send_to(client_id, "{\"type\":\"launcher.list\",\"generation\":$gen,\"apps\":[]}")
+        let filt = (try { (cur.field("filter")?).as_str()? } catch { std.json.Bad { .. } => "" })
+        let buf: Vec<u8> = std.Vec.filled(32768u64, 0u8)
+        let n = provide { std.mem.Arena } {
+            let cf = std.ffi.CStr.from_str(filt) catch { std.Malformed { .. } => c"" }
+            artery.sys.ArterySys.scan_desktop_apps(cf, mut buf.slice_mut(0u64, 32768u64), 32768u64)
+        }
+        let apps_json = if n > 0i32 {
+            std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "[]"
+        } else {
+            "[]"
+        }
+        state.ipc.send_to(client_id, "{\"type\":\"launcher.list\",\"generation\":$gen,\"apps\":$apps_json}")
     } else if req_type == "launcher.launch" {
         let req_gen = (try { (cur.field("generation")?).as_u64()? } catch { std.json.Bad { .. } => 0u64 })
+        let app_id = (try { (cur.field("id")?).as_str()? } catch { std.json.Bad { .. } => "" })
         if req_gen != state.launcher_gen {
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"launcher.launch\",\"message\":\"the list $req_gen is no longer current\"}")
         } else {
-            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"launcher.launch\",\"message\":\"no such application\"}")
+            let lrc = provide { std.mem.Arena } {
+                let cid = std.ffi.CStr.from_str(app_id) catch { std.Malformed { .. } => c"" }
+                artery.sys.ArterySys.launch_desktop_app(cid)
+            }
+            if lrc != 0i32 {
+                state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"launcher.launch\",\"message\":\"no such application\"}")
+            }
         }
     } else if req_type == "clipboard.query" {
         state.ipc.send_to(client_id, state.clipboard_history_json.clone())

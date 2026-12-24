@@ -201,6 +201,16 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
             }
         }
     }
+    if (try { Option<std.json.Cursor>.Some(root.field("gaps")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(g) {
+        if read_opt_i64(g, "inner") is .Some(gi) { cfg.gaps_inner = gi.to_i32() }
+        if read_opt_i64(g, "outer") is .Some(go) { cfg.gaps_outer = go.to_i32() }
+        if read_opt_bool(g, "smart") is .Some(gs) { cfg.gaps_smart = gs }
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("border")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(bd) {
+        if read_opt_i64(bd, "width") is .Some(bw) { cfg.border_width = bw.to_i32() }
+        if read_opt_i64(bd, "radius") is .Some(br) { cfg.corner_radius = .Some(br.to_i32()) }
+        if read_opt_bool(bd, "smart") is .Some(bs) { cfg.border_smart = bs }
+    }
     cfg.wallpaper = read_opt_str(root, "wallpaper")
     cfg.wallpaper_mode = read_opt_str(root, "wallpaper_mode")
     cfg.wallpaper_extension = read_opt_str(root, "wallpaper_extension")

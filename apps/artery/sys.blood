@@ -105,6 +105,9 @@ pub shareable extern service ArterySys {
         src_x: i32,
         src_y: i32
     ) = "artery_sys_blit_surface";
+    fn scan_desktop_apps(filter: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_scan_desktop_apps";
+    fn launch_desktop_app(app_id: std.ffi.CStr) -> i32 = "artery_sys_launch_desktop_app";
+    fn fill_bg(@ptr mut dst: [u8], dst_len: u64, b: u8, g: u8, r: u8) = "artery_sys_fill_bg";
 }
 
 /// Safe wrapper creating a nonblocking CLOEXEC pipe pair (a=read, b=write).

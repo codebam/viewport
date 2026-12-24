@@ -485,12 +485,17 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+            if pair.1.contains("\"launcher.launch\"") {
+                rt.shell_overlay_open = false
+                state.needs_render = true
+            }
             if pair.1.contains("\"workspace.list\"") {
                 rt.apply_workspace_list(pair.1)
             }
             artery.runtime_dbus.handle_service_ipc(mut rt, mut state, pair.0, pair.1)
             rt.handle_ipc_xwayland(mut state, pair.0, pair.1, now_ms)
         }
+        rt.sync_view_configures(state)
         if state.pending_clip_paste_id is .Some(cid) {
             state.pending_clip_paste_id = .None
             if artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid) {

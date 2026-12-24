@@ -209,6 +209,15 @@ void artery_sys_blit_surface(
     int32_t src_y
 );
 
+/* Scan XDG .desktop files matching filter (case-insensitive) into JSON array out_buf. */
+int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap);
+
+/* Launch a .desktop app by its desktop file id (e.g. "firefox.desktop"). Returns 0 or -errno. */
+int32_t artery_sys_launch_desktop_app(const char *app_id);
+
+/* Fast C 32-bit BGRA framebuffer fill. */
+void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint8_t r);
+
 #ifdef __cplusplus
 }
 #endif

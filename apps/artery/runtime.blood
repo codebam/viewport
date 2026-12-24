@@ -83,7 +83,9 @@ pub struct ArteryRuntime {
     pub drm_mode_idx: u32 = 0
     pub drm_outputs: Vec<DrmOutputSlot> = []
     pub hw_cursor_ok: bool = false
+    pub hw_cursor_warned: bool = false
     pub evdev_mods: u32 = 0
+    pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
     pub shell_surface_id: u64 = 0
@@ -364,6 +366,8 @@ priv fn evdev_to_keysym(code: u32) -> str {
         23u32 => "i"
         24u32 => "o"
         25u32 => "p"
+        26u32 => "bracketleft"
+        27u32 => "bracketright"
         28u32 => "Return"
         30u32 => "a"
         31u32 => "s"
@@ -374,6 +378,7 @@ priv fn evdev_to_keysym(code: u32) -> str {
         36u32 => "j"
         37u32 => "k"
         38u32 => "l"
+        41u32 => "grave"
         44u32 => "z"
         45u32 => "x"
         46u32 => "c"
@@ -381,6 +386,8 @@ priv fn evdev_to_keysym(code: u32) -> str {
         48u32 => "b"
         49u32 => "n"
         50u32 => "m"
+        51u32 => "comma"
+        52u32 => "period"
         57u32 => "space"
         59u32 => "F1"
         60u32 => "F2"
@@ -471,12 +478,18 @@ pub fn ArteryRuntime.configure_toplevel(mut rt: ArteryRuntime, toplevel_obj: u64
     if toplevel_obj == 0u64 || xdg_surf_obj == 0u64 {
         return
     }
-    // State array: [XDG_TOPLEVEL_STATE_ACTIVATED (4)] as little-endian u32
-    let states: Vec<u8> = [4u8, 0u8, 0u8, 0u8]
+    // State array: [ACTIVATED (4), TILED_LEFT (5), TILED_RIGHT (6), TILED_TOP (7), TILED_BOTTOM (8)]
+    let states: Vec<u8> = [
+        4u8, 0u8, 0u8, 0u8,
+        5u8, 0u8, 0u8, 0u8,
+        6u8, 0u8, 0u8, 0u8,
+        7u8, 0u8, 0u8, 0u8,
+        8u8, 0u8, 0u8, 0u8,
+    ]
     let arr_arg = vein.wl.RawArg.empty()
     arr_arg.kind = vein.wl.ARG_ARRAY
     arr_arg.offset = 0u32
-    arr_arg.len = 4u32
+    arr_arg.len = 20u32
     vein.wl.post_event(
         toplevel_obj,
         vein.proto.EV_XDG_TOPLEVEL_CONFIGURE,
@@ -570,16 +583,41 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                         state.lock_power.request_lock(now_ms)
                                         state.needs_render = true
                                     }
-                                    .Shell(name) => {
-                                        if rt.shell_surface_id != 0u64 {
-                                            rt.focus_wl_surface(rt.shell_surface_id)
+                                    .Shell(raw_cmd) => {
+                                        let parts = raw_cmd.trim().split(" ")
+                                        let cmd_name = if parts.len() > 0 { parts[0].trim() } else { raw_cmd.trim() }
+                                        let args_json = std.bytes.Bytes.new()
+                                        args_json.push_byte('[')
+                                        let first = true
+                                        for pi in 1..parts.len() {
+                                            let tok = parts[pi].trim()
+                                            if tok.is_empty() { continue }
+                                            if !first { args_json.push_byte(',') }
+                                            first = false
+                                            args_json.push_byte('"')
+                                            args_json.push_str(escape_json(tok))
+                                            args_json.push_byte('"')
                                         }
-                                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(name)}\",\"args\":[]}", false)
+                                        args_json.push_byte(']')
+                                        let a_str = args_json.to_str() ?? "[]"
+                                        let is_overlay = cmd_name == "launcher" || cmd_name == "clipboard" || cmd_name == "notifications" || cmd_name == "settings" || cmd_name == "network" || cmd_name == "bluetooth"
+                                        if is_overlay {
+                                            rt.shell_overlay_open = !rt.shell_overlay_open
+                                            if rt.shell_overlay_open && rt.shell_surface_id != 0u64 {
+                                                rt.focus_wl_surface(rt.shell_surface_id)
+                                            }
+                                            state.needs_render = true
+                                        }
+                                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(cmd_name)}\",\"args\":$a_str}", false)
                                     }
                                     _ => {}
                                 }
                             }
                         }
+                    }
+                    if ev.raw.state == 1u32 && ev.raw.key == 1u32 && rt.shell_overlay_open {
+                        rt.shell_overlay_open = false
+                        state.needs_render = true
                     }
                     if !consumed && rt.focused_wl_surface != 0u64 {
                         let fcid = rt.surface_client_id(rt.focused_wl_surface)
@@ -865,16 +903,41 @@ priv fn ArteryRuntime.dispatch_key_press(
                         state.lock_power.request_lock(now_ms)
                         state.needs_render = true
                     }
-                    .Shell(name) => {
-                        if rt.shell_surface_id != 0u64 {
-                            rt.focus_wl_surface(rt.shell_surface_id)
+                    .Shell(raw_cmd) => {
+                        let parts = raw_cmd.trim().split(" ")
+                        let cmd_name = if parts.len() > 0 { parts[0].trim() } else { raw_cmd.trim() }
+                        let args_json = std.bytes.Bytes.new()
+                        args_json.push_byte('[')
+                        let first = true
+                        for pi in 1..parts.len() {
+                            let tok = parts[pi].trim()
+                            if tok.is_empty() { continue }
+                            if !first { args_json.push_byte(',') }
+                            first = false
+                            args_json.push_byte('"')
+                            args_json.push_str(escape_json(tok))
+                            args_json.push_byte('"')
                         }
-                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(name)}\",\"args\":[]}", false)
+                        args_json.push_byte(']')
+                        let a_str = args_json.to_str() ?? "[]"
+                        let is_overlay = cmd_name == "launcher" || cmd_name == "clipboard" || cmd_name == "notifications" || cmd_name == "settings" || cmd_name == "network" || cmd_name == "bluetooth"
+                        if is_overlay {
+                            rt.shell_overlay_open = !rt.shell_overlay_open
+                            if rt.shell_overlay_open && rt.shell_surface_id != 0u64 {
+                                rt.focus_wl_surface(rt.shell_surface_id)
+                            }
+                            state.needs_render = true
+                        }
+                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(cmd_name)}\",\"args\":$a_str}", false)
                     }
                     _ => {}
                 }
             }
         }
+    }
+    if is_pressed && evdev_key == 1u32 && rt.shell_overlay_open {
+        rt.shell_overlay_open = false
+        state.needs_render = true
     }
     if !consumed && rt.focused_wl_surface != 0u64 {
         let fcid = rt.surface_client_id(rt.focused_wl_surface)
@@ -1020,6 +1083,7 @@ priv fn ArteryRuntime.dispatch_pointer_button(
             }
         }
         if clicked_vid is .Some(cvid) {
+            rt.shell_overlay_open = false
             state.focused_view_id = cvid
             state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$cvid}", false)
         }
@@ -1243,6 +1307,8 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
 
     if rt.libinput is .Some(li) {
         let evs = li.dispatch_and_drain()
+        let moved_ptr = false
+        let last_ptr_tms: u32 = 0u32
         for i in 0..evs.len() {
             let ev = evs[i]
             let tms = (ev.time_usec / 1000u64).to_u32()
@@ -1269,6 +1335,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     if cur_logo != prev_logo {
                         let lstr = if cur_logo { "true" } else { "false" }
                         state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":$lstr}", false)
+                        state.needs_render = true
                     }
                 }
                 if rt.xkb is .Some(xkb) {
@@ -1314,32 +1381,45 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 let ny = state.input.pointer_y + ev.dy
                 let max_x = (rt.fb_width.to_f64() - 1.0)
                 let max_y = (rt.fb_height.to_f64() - 1.0)
-                let cx = if nx < 0.0 { 0.0 } else if nx > max_x { max_x } else { nx }
-                let cy = if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
-                rt.dispatch_pointer_motion(mut state, cx, cy, tms, now_ms)
-                let hw_ok = false
-                if rt.drm is .Some(d) {
-                    let px_i = cx.to_i32()
-                    let py_i = cy.to_i32()
-                    for oi in 0..rt.drm_outputs.len() {
-                        let o = rt.drm_outputs[oi]
-                        let ox = o.x.to_i32()
-                        let oy = o.y.to_i32()
-                        let ow = o.width.to_i32()
-                        let oh = o.height.to_i32()
-                        let on_out = px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
-                        let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
-                        if rc == 0i32 && on_out {
-                            hw_ok = true
-                        }
-                    }
-                }
-                rt.hw_cursor_ok = hw_ok
-                if !hw_ok {
-                    state.needs_render = true
-                }
+                state.input.pointer_x = if nx < 0.0 { 0.0 } else if nx > max_x { max_x } else { nx }
+                state.input.pointer_y = if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
+                moved_ptr = true
+                last_ptr_tms = tms
             } else if ev.kind == vein.backend.IN_POINTER_BUTTON {
                 rt.dispatch_pointer_button(mut state, ev.code, ev.state, tms, now_ms)
+            }
+        }
+        if moved_ptr {
+            let cx = state.input.pointer_x
+            let cy = state.input.pointer_y
+            rt.dispatch_pointer_motion(mut state, cx, cy, last_ptr_tms, now_ms)
+            let hw_ok = false
+            let last_err: i32 = 0i32
+            if rt.drm is .Some(d) {
+                let px_i = cx.to_i32()
+                let py_i = cy.to_i32()
+                for oi in 0..rt.drm_outputs.len() {
+                    let o = rt.drm_outputs[oi]
+                    let ox = o.x.to_i32()
+                    let oy = o.y.to_i32()
+                    let ow = o.width.to_i32()
+                    let oh = o.height.to_i32()
+                    let on_out = px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+                    let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
+                    if rc == 0i32 && on_out {
+                        hw_ok = true
+                    } else if rc != 0i32 && on_out {
+                        last_err = rc
+                    }
+                }
+            }
+            rt.hw_cursor_ok = hw_ok
+            if !hw_ok {
+                if !rt.hw_cursor_warned {
+                    rt.hw_cursor_warned = true
+                    artery.sys.log_err("drm: hw cursor unavailable (rc=$last_err), using software cursor")
+                }
+                state.needs_render = true
             }
         }
     }
@@ -1983,6 +2063,29 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
     rt.links = keep_links
 }
 
+pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.VeinSys } {
+    for li in 0..rt.links.len() {
+        let vid = rt.links[li].view_id
+        if state.views.find_index(vid) is .Some(vidx) {
+            if state.views.items[vidx].placed {
+                let r = state.views.items[vidx].box_rect
+                if r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height) {
+                    let wl_wid = rt.links[li].wl_win_id
+                    for ti in 0..rt.handlers.xdg.toplevels.len() {
+                        let tl = rt.handlers.xdg.toplevels[ti]
+                        if tl.window_id == wl_wid {
+                            rt.links[li].last_cfg_w = r.width
+                            rt.links[li].last_cfg_h = r.height
+                            rt.configure_toplevel(tl.obj_id, tl.xdg_surface_id, r.width, r.height)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn ArteryRuntime.composite_surface_tree(
     mut rt: ArteryRuntime,
     surf_id: u64,
@@ -2057,15 +2160,8 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
         return
     }
 
-    // Solid opaque dark background (#101018).
-    let px: u64 = 0
-    while px + 3 < total {
-        rt.framebuffer[px] = 0x18u8
-        rt.framebuffer[px + 1] = 0x10u8
-        rt.framebuffer[px + 2] = 0x10u8
-        rt.framebuffer[px + 3] = 0xffu8
-        px += 4
-    }
+    // Solid opaque dark background (#101018) via fast C 32-bit fill.
+    artery.sys.ArterySys.fill_bg(mut rt.framebuffer.slice_mut(0u64, total), total, 0x18u8, 0x10u8, 0x10u8)
 
     // Composite fullscreen desktop shell (wallpaper + status bar + subsurfaces) underneath all views.
     if rt.shell_surface_id != 0u64 {
@@ -2115,6 +2211,16 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
                     )
                 }
                 rt.composite_surface_tree(v.surface_id, dst_x, dst_y, dst_w, dst_h, 0i32)
+    }
+
+    // Float shell bar / active overlay (launcher, clipboard, notifications) ABOVE views.
+    if rt.shell_surface_id != 0u64 {
+        let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
+        if rt.shell_overlay_open {
+            rt.composite_surface_tree(rt.shell_surface_id, 0i32, 0i32, fw, fh, 0i32)
+        } else if logo_held {
+            rt.composite_surface_tree(rt.shell_surface_id, 0i32, 0i32, fw, 36i32, 0i32)
+        }
     }
 
     // Composite layer-shell surfaces in Z order with straight/premultiplied alpha blending

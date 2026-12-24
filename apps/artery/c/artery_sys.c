@@ -4,6 +4,8 @@
 #include "artery_sys.h"
 
 #include <dlfcn.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1026,10 +1028,6 @@ void artery_sys_blit_surface(
         if (srow + count * 4u > src_len || drow + count * 4u > dst_len) continue;
         if (opaque) {
             memcpy(dst + drow, src + srow, count * 4u);
-            uint8_t *dp = dst + drow;
-            for (size_t i = 0; i < count; i++) {
-                dp[i * 4u + 3u] = 0xffu;
-            }
         } else {
             const uint8_t *sp = src + srow;
             uint8_t *dp = dst + drow;
@@ -1052,5 +1050,207 @@ void artery_sys_blit_surface(
                 }
             }
         }
+    }
+}
+
+static int str_contains_ci(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return 1;
+    if (!hay || !hay[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static size_t json_esc_append(char *dst, size_t cap, size_t pos, const char *s) {
+    if (!s) return pos;
+    for (const char *p = s; *p && pos + 2 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            if (pos + 3 >= cap) break;
+            dst[pos++] = '\\';
+            dst[pos++] = (char)c;
+        } else if (c >= 0x20) {
+            dst[pos++] = (char)c;
+        }
+    }
+    return pos;
+}
+
+static int parse_desktop_file(
+    const char *path,
+    char *name_out, size_t name_cap,
+    char *detail_out, size_t detail_cap,
+    char *exec_out, size_t exec_cap
+) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[1024];
+    int in_entry = 0;
+    int no_display = 0;
+    int hidden = 0;
+    int is_app = 0;
+    name_out[0] = '\0';
+    detail_out[0] = '\0';
+    exec_out[0] = '\0';
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0 || line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_entry = (strcmp(line, "[Desktop Entry]") == 0);
+            continue;
+        }
+        if (!in_entry) continue;
+        if (strncmp(line, "Type=", 5) == 0) {
+            is_app = (strcmp(line + 5, "Application") == 0);
+        } else if (strncmp(line, "NoDisplay=", 10) == 0) {
+            no_display = (strcmp(line + 10, "true") == 0);
+        } else if (strncmp(line, "Hidden=", 7) == 0) {
+            hidden = (strcmp(line + 7, "true") == 0);
+        } else if (strncmp(line, "Name=", 5) == 0 && !name_out[0]) {
+            snprintf(name_out, name_cap, "%s", line + 5);
+        } else if (strncmp(line, "Comment=", 8) == 0 && !detail_out[0]) {
+            snprintf(detail_out, detail_cap, "%s", line + 8);
+        } else if (strncmp(line, "GenericName=", 12) == 0 && !detail_out[0]) {
+            snprintf(detail_out, detail_cap, "%s", line + 12);
+        } else if (strncmp(line, "Exec=", 5) == 0 && !exec_out[0]) {
+            snprintf(exec_out, exec_cap, "%s", line + 5);
+        }
+    }
+    fclose(f);
+    if (!is_app || no_display || hidden || !name_out[0] || !exec_out[0]) return -1;
+    return 0;
+}
+
+static size_t collect_app_dirs(char dirs[16][512]) {
+    size_t n = 0;
+    const char *home = getenv("HOME");
+    if (home && home[0] && n < 16) {
+        snprintf(dirs[n++], 512, "%s/.local/share/applications", home);
+    }
+    const char *user = getenv("USER");
+    if (user && user[0] && n < 16) {
+        snprintf(dirs[n++], 512, "/etc/profiles/per-user/%s/share/applications", user);
+    }
+    const char *xdg = getenv("XDG_DATA_DIRS");
+    if (xdg && xdg[0]) {
+        const char *p = xdg;
+        while (*p && n < 16) {
+            const char *c = strchr(p, ':');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            if (len > 0 && len < 480) {
+                snprintf(dirs[n++], 512, "%.*s/applications", (int)len, p);
+            }
+            if (!c) break;
+            p = c + 1;
+        }
+    }
+    if (n < 16) snprintf(dirs[n++], 512, "/run/current-system/sw/share/applications");
+    if (n < 16) snprintf(dirs[n++], 512, "/usr/share/applications");
+    return n;
+}
+
+int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < 4) return -EINVAL;
+    char *dst = (char *)out_buf;
+    size_t pos = 0;
+    dst[pos++] = '[';
+
+    char dirs[16][512];
+    size_t ndirs = collect_app_dirs(dirs);
+    char seen[128][128];
+    size_t nseen = 0;
+    size_t emitted = 0;
+
+    for (size_t di = 0; di < ndirs && emitted < 64; di++) {
+        DIR *d = opendir(dirs[di]);
+        if (!d) continue;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && emitted < 64) {
+            size_t nlen = strlen(ent->d_name);
+            if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
+            int dup = 0;
+            for (size_t si = 0; si < nseen; si++) {
+                if (strcmp(seen[si], ent->d_name) == 0) { dup = 1; break; }
+            }
+            if (dup) continue;
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", dirs[di], ent->d_name);
+            char name[256], detail[256], exec_cmd[512];
+            if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd)) != 0) {
+                continue;
+            }
+            if (nseen < 128) {
+                snprintf(seen[nseen++], sizeof(seen[0]), "%s", ent->d_name);
+            }
+            if (filter && filter[0]) {
+                if (!str_contains_ci(name, filter) && !str_contains_ci(detail, filter) && !str_contains_ci(ent->d_name, filter)) {
+                    continue;
+                }
+            }
+            if (pos + 64 >= out_cap) break;
+            if (emitted > 0) dst[pos++] = ',';
+            pos += (size_t)snprintf(dst + pos, out_cap - pos, "{\"id\":\"");
+            pos = json_esc_append(dst, out_cap, pos, ent->d_name);
+            pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"name\":\"");
+            pos = json_esc_append(dst, out_cap, pos, name);
+            pos += (size_t)snprintf(dst + pos, out_cap - pos, "\",\"detail\":\"");
+            pos = json_esc_append(dst, out_cap, pos, detail);
+            pos += (size_t)snprintf(dst + pos, out_cap - pos, "\"}");
+            emitted++;
+        }
+        closedir(d);
+    }
+
+    if (pos + 2 <= out_cap) {
+        dst[pos++] = ']';
+        dst[pos] = '\0';
+    }
+    return (int32_t)pos;
+}
+
+int32_t artery_sys_launch_desktop_app(const char *app_id) {
+    if (!app_id || !app_id[0]) return -EINVAL;
+    char dirs[16][512];
+    size_t ndirs = collect_app_dirs(dirs);
+    for (size_t di = 0; di < ndirs; di++) {
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", dirs[di], app_id);
+        char name[256], detail[256], exec_cmd[512];
+        if (parse_desktop_file(full, name, sizeof(name), detail, sizeof(detail), exec_cmd, sizeof(exec_cmd)) == 0) {
+            /* Strip desktop entry % field codes (%f, %F, %u, %U, %i, %c, %k, etc.) */
+            char clean[512];
+            size_t ci = 0;
+            for (size_t i = 0; exec_cmd[i] && ci + 1 < sizeof(clean); i++) {
+                if (exec_cmd[i] == '%' && exec_cmd[i + 1]) {
+                    if (exec_cmd[i + 1] == '%') {
+                        clean[ci++] = '%';
+                    }
+                    i++;
+                    continue;
+                }
+                clean[ci++] = exec_cmd[i];
+            }
+            clean[ci] = '\0';
+            int32_t pid = -1;
+            return artery_sys_spawn_sh(clean, &pid);
+        }
+    }
+    return -ENOENT;
+}
+
+void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint8_t r) {
+    if (!dst || dst_len < 4) return;
+    uint32_t px = (uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16) | (0xffu << 24);
+    uint32_t *p = (uint32_t *)dst;
+    size_t n = dst_len / 4u;
+    for (size_t i = 0; i < n; i++) {
+        p[i] = px;
     }
 }
