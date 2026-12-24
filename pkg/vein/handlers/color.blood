@@ -465,6 +465,7 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                         [],
                     )
                     vein.wl.post_event(info_id, vein.proto.EV_WP_IMAGE_DESCRIPTION_INFO_V1_DONE, [], [])
+                    vein.wl.destroy_resource(info_id)
                     return true
                 }
             }

@@ -5613,7 +5613,9 @@ pub fn ArteryRuntime.flush_frame_callbacks(mut rt: ArteryRuntime, now_ms: u64) n
     if !rt.pending_frame_cbs.is_empty() {
         let time_ms = now_ms.to_u32()
         for ci in 0..rt.pending_frame_cbs.len() {
-            vein.wl.post_event(rt.pending_frame_cbs[ci], vein.proto.EV_WL_CALLBACK_DONE, [vein.wl.RawArg.uint(time_ms)], [])
+            let cb_id = rt.pending_frame_cbs[ci]
+            vein.wl.post_event(cb_id, vein.proto.EV_WL_CALLBACK_DONE, [vein.wl.RawArg.uint(time_ms)], [])
+            vein.wl.destroy_resource(cb_id)
         }
         rt.pending_frame_cbs = []
         rt.display.flush()

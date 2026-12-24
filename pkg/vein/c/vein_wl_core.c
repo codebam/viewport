@@ -19,7 +19,7 @@
 
 #define MAX_DISPLAYS 16u
 #define MAX_CLIENTS  1024u
-#define MAX_OBJS     32768u
+#define MAX_OBJS     65536u
 #define MAX_GLOBALS  512u
 #define MAX_PAYLOAD  (64u * 1024u)
 
@@ -119,6 +119,7 @@ static DispSlot   g_disps[MAX_DISPLAYS];
 static ClientSlot g_clients[MAX_CLIENTS];
 static ObjSlot    g_objs[MAX_OBJS];
 static GlobalSlot g_globals[MAX_GLOBALS];
+static uint32_t   g_obj_alloc_cursor = 0u;
 
 static uint64_t make_handle(uint32_t gen, uint32_t idx) {
     return ((uint64_t)gen << 32) | (uint64_t)idx;
@@ -278,8 +279,11 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
                               const struct wl_message *message, union wl_argument *args);
 
 static uint64_t alloc_obj_slot(uint32_t disp_idx, uint64_t client_id, uint32_t iface_idx, struct wl_resource *res) {
-    for (uint32_t i = 0; i < MAX_OBJS; i++) {
+    uint32_t start = g_obj_alloc_cursor;
+    for (uint32_t step = 0; step < MAX_OBJS; step++) {
+        uint32_t i = (start + step) % MAX_OBJS;
         if (!g_objs[i].in_use) {
+            g_obj_alloc_cursor = (i + 1u) % MAX_OBJS;
             g_objs[i].in_use = 1;
             if (g_objs[i].gen == 0) g_objs[i].gen = 1;
             g_objs[i].wl = res;
@@ -442,7 +446,10 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
 
     uint8_t *payload = (uint8_t *)malloc(MAX_PAYLOAD);
     uint32_t payload_len = 0;
-    if (!payload) return -1;
+    if (!payload) {
+        wl_client_post_no_memory(wl_resource_get_client(res));
+        return 0;
+    }
     parse_sig_args(disp_idx, message->signature, args, &ev, payload, &payload_len, MAX_PAYLOAD);
 
     // Immediate new_id creation inside dispatcher so batched client requests resolve!
@@ -457,10 +464,17 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
             }
             struct wl_resource *child_res = wl_resource_create(client, vein_wl_ifaces[child_iface].iface, (int)ver, new_wl_id);
             if (!child_res) {
+                free(payload);
                 wl_client_post_no_memory(client);
-                return -1;
+                return 0;
             }
             uint64_t child_oid = alloc_obj_slot(disp_idx, os->client_id, (uint32_t)child_iface, child_res);
+            if (child_oid == 0u) {
+                wl_resource_destroy(child_res);
+                free(payload);
+                wl_client_post_no_memory(client);
+                return 0;
+            }
             ev.new_obj_id = child_oid;
             ev.args[meta->new_id_arg_index].obj_id = child_oid;
         }
@@ -631,6 +645,11 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
 
     uint64_t cid = make_handle(cs->gen, (uint32_t)(cs - g_clients));
     uint64_t oid = alloc_obj_slot(gs->disp_idx, cid, gs->iface_idx, res);
+    if (oid == 0u) {
+        wl_resource_destroy(res);
+        wl_client_post_no_memory(client);
+        return;
+    }
 
     // Emit static bind-time advertisements synchronously inside on_global_bind so
     // a client's pipelined `wl_registry.bind` + `wl_display.sync` roundtrip always
