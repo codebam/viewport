@@ -894,8 +894,12 @@ priv fn ArteryRuntime.dispatch_key_press(
                         state.quit_requested = true
                     }
                     .Close => {
-                        if state.focused_view_id > 0u32 {
-                            state.pending_close_view_ids.push(state.focused_view_id)
+                        let target_vid = state.focused_view_id
+                        if target_vid == 0u32 && !state.stack_order.is_empty() {
+                            target_vid = state.stack_order[state.stack_order.len() - 1]
+                        }
+                        if target_vid > 0u32 {
+                            state.pending_close_view_ids.push(target_vid)
                         }
                     }
                     .Reload => {
@@ -980,22 +984,45 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     let hit_surf: u64 = rt.shell_surface_id
     let lx: f64 = state.input.pointer_x
     let ly: f64 = state.input.pointer_y
-    let si = state.stack_order.len()
-    while si > 0 {
-        si -= 1
-        let vid = state.stack_order[si]
-        if state.views.find_index(vid) is .Some(vidx) {
-            let v = state.views.items[vidx]
-            if v.mapped && v.visible && !v.minimized {
-                let rx = v.box_rect.x.to_f64()
-                let ry = v.box_rect.y.to_f64()
-                let rw = v.box_rect.width.to_f64()
-                let rh = v.box_rect.height.to_f64()
+    let hit_layer = false
+    // Check Overlay/Top layer-shell surfaces first (e.g. slurp for screenshot-select).
+    for lmi in 0..rt.space.layer_maps.len() {
+        for li in 0..rt.space.layer_maps[lmi].layers.len() {
+            let ls = rt.space.layer_maps[lmi].layers[li]
+            if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
+                let rx = ls.configured_rect.x.to_f64()
+                let ry = ls.configured_rect.y.to_f64()
+                let rw = ls.configured_rect.width.to_f64()
+                let rh = ls.configured_rect.height.to_f64()
                 if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
-                    hit_surf = v.surface_id
+                    hit_surf = ls.surface_id
                     lx = state.input.pointer_x - rx
                     ly = state.input.pointer_y - ry
+                    hit_layer = true
                     break
+                }
+            }
+        }
+        if hit_layer { break }
+    }
+    if !hit_layer {
+        let si = state.stack_order.len()
+        while si > 0 {
+            si -= 1
+            let vid = state.stack_order[si]
+            if state.views.find_index(vid) is .Some(vidx) {
+                let v = state.views.items[vidx]
+                if v.mapped && v.visible && !v.minimized {
+                    let rx = v.box_rect.x.to_f64()
+                    let ry = v.box_rect.y.to_f64()
+                    let rw = v.box_rect.width.to_f64()
+                    let rh = v.box_rect.height.to_f64()
+                    if state.input.pointer_x >= rx && state.input.pointer_x < rx + rw && state.input.pointer_y >= ry && state.input.pointer_y < ry + rh {
+                        hit_surf = v.surface_id
+                        lx = state.input.pointer_x - rx
+                        ly = state.input.pointer_y - ry
+                        break
+                    }
                 }
             }
         }
@@ -1065,21 +1092,41 @@ priv fn ArteryRuntime.dispatch_pointer_button(
         let py = state.input.pointer_y
         let clicked_vid: Option<u32> = .None
         let clicked_surf: u64 = rt.shell_surface_id
-        let si = state.stack_order.len()
-        while si > 0 {
-            si -= 1
-            let vid = state.stack_order[si]
-            if state.views.find_index(vid) is .Some(vidx) {
-                let v = state.views.items[vidx]
-                if v.mapped && v.visible && !v.minimized {
-                    let rx = v.box_rect.x.to_f64()
-                    let ry = v.box_rect.y.to_f64()
-                    let rw = v.box_rect.width.to_f64()
-                    let rh = v.box_rect.height.to_f64()
+        let hit_layer = false
+        for lmi in 0..rt.space.layer_maps.len() {
+            for li in 0..rt.space.layer_maps[lmi].layers.len() {
+                let ls = rt.space.layer_maps[lmi].layers[li]
+                if ls.mapped && (ls.level == .Overlay || ls.level == .Top) {
+                    let rx = ls.configured_rect.x.to_f64()
+                    let ry = ls.configured_rect.y.to_f64()
+                    let rw = ls.configured_rect.width.to_f64()
+                    let rh = ls.configured_rect.height.to_f64()
                     if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
-                        clicked_vid = .Some(vid)
-                        clicked_surf = v.surface_id
+                        clicked_surf = ls.surface_id
+                        hit_layer = true
                         break
+                    }
+                }
+            }
+            if hit_layer { break }
+        }
+        if !hit_layer {
+            let si = state.stack_order.len()
+            while si > 0 {
+                si -= 1
+                let vid = state.stack_order[si]
+                if state.views.find_index(vid) is .Some(vidx) {
+                    let v = state.views.items[vidx]
+                    if v.mapped && v.visible && !v.minimized {
+                        let rx = v.box_rect.x.to_f64()
+                        let ry = v.box_rect.y.to_f64()
+                        let rw = v.box_rect.width.to_f64()
+                        let rh = v.box_rect.height.to_f64()
+                        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                            clicked_vid = .Some(vid)
+                            clicked_surf = v.surface_id
+                            break
+                        }
                     }
                 }
             }
@@ -2088,11 +2135,13 @@ pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.s
     }
 }
 
-priv fn ArteryRuntime.composite_surface_tree(
+priv fn ArteryRuntime.composite_surface_tree_offset(
     mut rt: ArteryRuntime,
     surf_id: u64,
     base_x: i32,
     base_y: i32,
+    src_x: i32,
+    src_y: i32,
     max_w: i32,
     max_h: i32,
     depth: i32
@@ -2104,11 +2153,15 @@ priv fn ArteryRuntime.composite_surface_tree(
     let fh = rt.fb_height.to_i32()
     if rt.find_surface_pixels(surf_id) is .Some(pi) {
         let sp = rt.surface_pixels[pi]
-        let cw = if max_w > 0 && max_w < sp.width.to_i32() { max_w } else { sp.width.to_i32() }
-        let ch = if max_h > 0 && max_h < sp.height.to_i32() { max_h } else { sp.height.to_i32() }
-        artery.runtime_lock_clip.blend_surface_onto(
-            mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, base_x, base_y, 0i32, 0i32
-        )
+        let avail_w = sp.width.to_i32() - src_x
+        let avail_h = sp.height.to_i32() - src_y
+        if avail_w > 0 && avail_h > 0 {
+            let cw = if max_w > 0 && max_w < avail_w { max_w } else { avail_w }
+            let ch = if max_h > 0 && max_h < avail_h { max_h } else { avail_h }
+            artery.runtime_lock_clip.blend_surface_onto(
+                mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, base_x, base_y, src_x, src_y
+            )
+        }
     }
     if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
         for ci in 0..children.len() {
@@ -2119,9 +2172,21 @@ priv fn ArteryRuntime.composite_surface_tree(
                 ox = node.pos_x
                 oy = node.pos_y
             }
-            rt.composite_surface_tree(cid, base_x + ox, base_y + oy, 0i32, 0i32, depth + 1i32)
+            rt.composite_surface_tree_offset(cid, base_x + ox - src_x, base_y + oy - src_y, 0i32, 0i32, 0i32, 0i32, depth + 1i32)
         }
     }
+}
+
+priv fn ArteryRuntime.composite_surface_tree(
+    mut rt: ArteryRuntime,
+    surf_id: u64,
+    base_x: i32,
+    base_y: i32,
+    max_w: i32,
+    max_h: i32,
+    depth: i32
+) needs { artery.sys.ArterySys } {
+    rt.composite_surface_tree_offset(surf_id, base_x, base_y, 0i32, 0i32, max_w, max_h, depth)
 }
 
 /// Composite all visible mapped views into `rt.framebuffer` (XRGB8888).
@@ -2212,7 +2277,18 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
                         dst_x, dst_y, dst_x + dst_w, dst_y + dst_h, .None
                     )
                 }
-                rt.composite_surface_tree(v.surface_id, dst_x, dst_y, dst_w, dst_h, 0i32)
+                // Apply xdg_surface.set_window_geometry offset (strips GTK3/Firefox CSD shadow margins).
+                let gx: i32 = 0i32
+                let gy: i32 = 0i32
+                for xsi in 0..rt.handlers.xdg.surfaces.len() {
+                    let xs = rt.handlers.xdg.surfaces[xsi]
+                    if xs.surface_id == v.surface_id && xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+                        gx = if xs.geometry.x > 0i32 { xs.geometry.x } else { 0i32 }
+                        gy = if xs.geometry.y > 0i32 { xs.geometry.y } else { 0i32 }
+                        break
+                    }
+                }
+                rt.composite_surface_tree_offset(v.surface_id, dst_x, dst_y, gx, gy, dst_w, dst_h, 0i32)
     }
 
     // Float shell bar / active overlay (launcher, clipboard, notifications) ABOVE views.

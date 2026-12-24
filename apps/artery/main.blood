@@ -489,6 +489,16 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+            if pair.1.contains("\"view.focus\"") {
+                if state.focused_view_id > 0u32 {
+                    if state.views.find_index(state.focused_view_id) is .Some(fidx) {
+                        let fsurf = state.views.items[fidx].surface_id
+                        if fsurf != 0u64 {
+                            rt.focus_wl_surface(fsurf)
+                        }
+                    }
+                }
+            }
             if pair.1.contains("\"launcher.launch\"") {
                 rt.shell_overlay_open = false
                 state.needs_render = true
@@ -521,16 +531,33 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             state.pending_close_view_ids = []
             for ci in 0..close_ids.len() {
                 let cvid = close_ids[ci]
+                let sent_wl = false
                 for li in 0..rt.links.len() {
                     if rt.links[li].view_id == cvid {
                         let wl_wid = rt.links[li].wl_win_id
                         for ti in 0..rt.handlers.xdg.toplevels.len() {
                             if rt.handlers.xdg.toplevels[ti].window_id == wl_wid {
                                 vein.wl.post_event(rt.handlers.xdg.toplevels[ti].obj_id, vein.proto.EV_XDG_TOPLEVEL_CLOSE, [], [])
+                                sent_wl = true
                                 break
                             }
                         }
                         break
+                    }
+                }
+                if !sent_wl {
+                    // Fallback: close matching xdg_toplevel by surface_id if view_id link wasn't matched.
+                    if state.views.find_index(cvid) is .Some(vidx) {
+                        let vsurf = state.views.items[vidx].surface_id
+                        for ti in 0..rt.handlers.xdg.toplevels.len() {
+                            let tl = rt.handlers.xdg.toplevels[ti]
+                            for si in 0..rt.handlers.xdg.surfaces.len() {
+                                if rt.handlers.xdg.surfaces[si].obj_id == tl.xdg_surface_id && rt.handlers.xdg.surfaces[si].surface_id == vsurf {
+                                    vein.wl.post_event(tl.obj_id, vein.proto.EV_XDG_TOPLEVEL_CLOSE, [], [])
+                                    break
+                                }
+                            }
+                        }
                     }
                 }
             }
