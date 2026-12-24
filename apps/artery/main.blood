@@ -357,15 +357,17 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         let cwd = std.ffi.CStr.from_str(rt.socket_name) catch { std.Malformed { .. } => c"" }
         artery.sys.ArterySys.setenv(c"WAYLAND_DISPLAY", cwd)
         artery.sys.ArterySys.setenv(c"XDG_CURRENT_DESKTOP", c"viewport")
-    }
-    if want_drm {
-        let _ = artery.sys.spawn_sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DISPLAY >/dev/null 2>&1")
+        artery.sys.ArterySys.setenv(c"XDG_SESSION_TYPE", c"wayland")
     }
 
     // Start XWayland BEFORE announcing sockets so clients never race or time out
     // against Xwayland's startup handshake.
     rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
+
+    if want_drm {
+        let _ = artery.sys.spawn_sh("dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1")
+    }
 
     let sock: Option<str> = match opts.socket_path {
         .Some(p) => Option<str>.Some(p.clone())
