@@ -1132,18 +1132,38 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
     ObjSlot *os = get_obj(obj_id);
     if (!os || !os->wl) return -1;
     if (arg_count > VEIN_MAX_ARGS) return -1;
-    // Never emit an event whose protocol `since` version exceeds the client's
-    // bound resource version (prevents libwayland-client wl_abort in slurp,
-    // Discord/Electron, GTK, etc.).
+    // Inspect the event signature once:
+    // 1. Never emit an event whose protocol `since` version exceeds the client's
+    //    bound resource version (prevents libwayland-client wl_abort).
+    // 2. Track which argument slots are nullable (`?o`, `?s`) so passing a stale
+    //    or destroyed object ID for a non-nullable `o` (e.g. wl_pointer.leave /
+    //    wl_keyboard.leave after wl_surface.destroy) is skipped cleanly instead of
+    //    failing marshalling and disconnecting the client!
+    uint8_t arg_nullable[VEIN_MAX_ARGS] = {0};
     if (os->iface_idx < VEIN_WL_IFACE_COUNT) {
         const struct wl_interface *iface = vein_wl_ifaces[os->iface_idx].iface;
         if (iface && opcode < (uint32_t)iface->event_count) {
             const char *sig = iface->events[opcode].signature;
-            if (sig && sig[0] >= '0' && sig[0] <= '9') {
-                int min_ver = atoi(sig);
-                int res_ver = wl_resource_get_version(os->wl);
-                if (min_ver > 1 && res_ver < min_ver) {
-                    return 0;
+            if (sig) {
+                const char *p = sig;
+                if (*p >= '0' && *p <= '9') {
+                    int min_ver = atoi(p);
+                    int res_ver = wl_resource_get_version(os->wl);
+                    if (min_ver > 1 && res_ver < min_ver) {
+                        return 0;
+                    }
+                    while (*p >= '0' && *p <= '9') p++;
+                }
+                uint32_t ai = 0;
+                while (*p && ai < VEIN_MAX_ARGS) {
+                    uint8_t is_null = 0;
+                    if (*p == '?') {
+                        is_null = 1;
+                        p++;
+                        if (!*p) break;
+                    }
+                    arg_nullable[ai++] = is_null;
+                    p++;
                 }
             }
         }
@@ -1159,7 +1179,11 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
             case VEIN_ARG_FIXED: wl_args[i].f = args[i].fixed_raw; break;
             case VEIN_ARG_STR: {
                 if (args[i].len == 0 && args[i].u == 1u) {
-                    wl_args[i].s = NULL; // explicit nullable string
+                    if (!arg_nullable[i]) {
+                        wl_args[i].s = "";
+                    } else {
+                        wl_args[i].s = NULL; // explicit nullable string
+                    }
                 } else if (payload && (size_t)args[i].offset + (size_t)args[i].len <= payload_len) {
                     str_temps[i] = malloc((size_t)args[i].len + 1u);
                     if (!str_temps[i]) {
@@ -1177,7 +1201,14 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
             case VEIN_ARG_OBJ:
             case VEIN_ARG_NEW_ID: {
                 ObjSlot *target = get_obj(args[i].obj_id);
-                wl_args[i].o = target ? (struct wl_object *)target->wl : NULL;
+                if (target && target->wl && target->client_id == os->client_id) {
+                    wl_args[i].o = (struct wl_object *)target->wl;
+                } else if (arg_nullable[i]) {
+                    wl_args[i].o = NULL;
+                } else {
+                    for (uint32_t j = 0; j < i; j++) free(str_temps[j]);
+                    return 0;
+                }
                 break;
             }
             case VEIN_ARG_ARRAY: {
@@ -1204,7 +1235,12 @@ int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *ar
 
 void vein_wl_post_error(uint64_t obj_id, uint32_t code, const char *msg) {
     ObjSlot *os = get_obj(obj_id);
-    if (os && os->wl) wl_resource_post_error(os->wl, code, "%s", msg ? msg : "protocol error");
+    if (os && os->wl) {
+        const char *iname = (os->iface_idx < VEIN_WL_IFACE_COUNT && vein_wl_ifaces[os->iface_idx].iface)
+            ? vein_wl_ifaces[os->iface_idx].iface->name : "unknown";
+        fprintf(stderr, "vein: wl_error iface=%s code=%u msg=%s\n", iname, code, msg ? msg : "protocol error");
+        wl_resource_post_error(os->wl, code, "%s", msg ? msg : "protocol error");
+    }
 }
 
 void vein_wl_post_no_memory(uint64_t client_id) {

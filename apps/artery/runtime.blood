@@ -4849,6 +4849,18 @@ pub fn ArteryRuntime.dispatch_wayland_events(
 
         if r.kind == vein.wl.EV_OBJ_DESTROY {
             if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+                if rt.pointer_wl_surface == r.obj_id {
+                    rt.pointer_wl_surface = 0u64
+                }
+                if rt.focused_wl_surface == r.obj_id {
+                    rt.focused_wl_surface = 0u64
+                }
+                for pi in 0..rt.wl_pointers.len() {
+                    let pid = rt.wl_pointers[pi]
+                    if rt.entered_pointers.get_cloned(pid) == .Some(r.obj_id) {
+                        let _ = rt.entered_pointers.remove(pid)
+                    }
+                }
                 rt.syncobj_release_surface(r.obj_id)
                 let kept_a: Vec<(u64, u64, u64)> = []
                 let drop_tls: Vec<u64> = []
