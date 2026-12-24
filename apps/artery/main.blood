@@ -297,6 +297,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     // Start XWayland BEFORE announcing sockets so clients never race or time out
     // against Xwayland's startup handshake.
+    rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
 
     let sock: Option<str> = match opts.socket_path {
@@ -394,8 +395,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 rt.apply_workspace_list(pair.1)
             }
             artery.runtime_dbus.handle_service_ipc(mut rt, mut state, pair.0, pair.1)
+            rt.handle_ipc_xwayland(mut state, pair.0, pair.1, now_ms)
         }
         state.ipc.flush_and_reap(now_ms)
+        rt.poll_xw_pending_reads(now_ms)
 
         // Poll XWayland WM events if running.
         if rt.x11wm.is_some() {
@@ -406,10 +409,11 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 let _ = wm.poll_events()
                 rt.x11wm = .Some(move wm)
             }
+            rt.sync_x11_selections()
             rt.sync_x11_views(mut state, now_ms)
         }
 
-        // Poll D-Bus session events if connected.
+        // Poll D-Bus session events (services, portals including RemoteDesktop) if connected.
         artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms)
 
         // Poll --watch-config live reload.

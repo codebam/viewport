@@ -42,6 +42,17 @@ pub const ATOM_XDND_ACTION_MOVE: u32 = 37u32
 pub const ATOM_XSETTINGS_S0: u32 = 38u32
 pub const ATOM_XSETTINGS_SETTINGS: u32 = 39u32
 pub const ATOM_NET_WM_NAME: u32 = 40u32
+pub const ATOM_NET_ACTIVE_WINDOW: u32 = 41u32
+pub const ATOM_WM_CHANGE_STATE: u32 = 42u32
+pub const ATOM_WM_NAME: u32 = 43u32
+pub const ATOM_WM_CLASS: u32 = 44u32
+pub const ATOM_WM_NORMAL_HINTS: u32 = 45u32
+pub const ATOM_WM_TRANSIENT_FOR: u32 = 46u32
+pub const ATOM_GTK_FRAME_EXTENTS: u32 = 47u32
+pub const ATOM_TEXT_PLAIN: u32 = 48u32
+pub const ATOM_TEXT_PLAIN_UTF8: u32 = 49u32
+pub const ATOM_STRING: u32 = 50u32
+pub const ATOM_ATOM: u32 = 51u32
 
 // _NET_WM_STATE bitmask flags
 pub const X11_STATE_MAXIMIZED_VERT: u32 = 0x01u32
@@ -67,6 +78,7 @@ pub const X11_EV_SELECTION_NOTIFY: u32 = 11u32
 pub const X11_EV_SELECTION_CLEAR: u32 = 12u32
 pub const X11_EV_CREATE_NOTIFY: u32 = 13u32
 pub const X11_EV_ERROR: u32 = 14u32
+pub const X11_EV_XFIXES_SEL_NOTIFY: u32 = 15u32
 
 // XCB configure window mask bits
 pub const XCB_CFG_X: u32 = 1u32
@@ -140,6 +152,7 @@ pub shareable extern service VeinXwaylandSys {
     fn wm_disconnect(wm_id: u64) = "vein_xw_wm_disconnect"
     fn wm_fd(wm_id: u64) -> i32 = "vein_xw_wm_fd"
     fn wm_root(wm_id: u64) -> u32 = "vein_xw_wm_root"
+    fn wm_window(wm_id: u64) -> u32 = "vein_xw_wm_window"
     fn wm_atom(wm_id: u64, atom_id: u32) -> u32 = "vein_xw_wm_atom"
     fn wm_poll_event(wm_id: u64, mut out_ev: RawX11Event) -> i32 = "vein_xw_wm_poll_event"
     fn wm_flush(wm_id: u64) -> i32 = "vein_xw_wm_flush"
@@ -165,7 +178,33 @@ pub shareable extern service VeinXwaylandSys {
     fn wm_set_net_wm_state(wm_id: u64, win: u32, flags: u32) -> i32 = "vein_xw_wm_set_net_wm_state"
     fn wm_set_xsettings(wm_id: u64, @ptr data: [u8], data_len: std.ffi.CSize) -> i32 = "vein_xw_wm_set_xsettings"
     fn wm_set_selection_owner(wm_id: u64, sel_atom_id: u32, time: u32) -> i32 = "vein_xw_wm_set_selection_owner"
+    fn wm_clear_selection_owner(wm_id: u64, sel_atom_id: u32, time: u32) -> i32 = "vein_xw_wm_clear_selection_owner"
+    fn wm_get_selection_owner(wm_id: u64, sel_atom_id: u32, mut out_owner: u32) -> i32 = "vein_xw_wm_get_selection_owner"
     fn wm_convert_selection(wm_id: u64, sel_atom_id: u32, target_atom: u32, prop_atom: u32, time: u32) -> i32 = "vein_xw_wm_convert_selection"
     fn wm_change_property_bytes(wm_id: u64, win: u32, prop_atom: u32, type_atom: u32, @ptr data: [u8], data_len: std.ffi.CSize) -> i32 = "vein_xw_wm_change_property_bytes"
+    fn wm_change_property_atoms(wm_id: u64, win: u32, prop_atom: u32, @ptr atoms: [u32], count: std.ffi.CSize) -> i32 = "vein_xw_wm_change_property_atoms"
+    fn wm_change_property_u32(wm_id: u64, win: u32, prop_atom: u32, type_atom: u32, val: u32) -> i32 = "vein_xw_wm_change_property_u32"
+    fn wm_delete_property(wm_id: u64, win: u32, prop_atom: u32) -> i32 = "vein_xw_wm_delete_property"
+    fn wm_get_property_bytes(
+        wm_id: u64,
+        win: u32,
+        prop_atom: u32,
+        delete_prop: i32,
+        mut out_type: u32,
+        mut out_format: u32,
+        mut out_after: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+    ) -> i32 = "vein_xw_wm_get_property_bytes"
+    fn wm_get_property_atoms(wm_id: u64, win: u32, prop_atom: u32, @ptr mut out_atoms: [u32], max_atoms: std.ffi.CSize) -> i32 = "vein_xw_wm_get_property_atoms"
     fn wm_send_selection_notify(wm_id: u64, requestor: u32, selection: u32, target: u32, property: u32, time: u32) -> i32 = "vein_xw_wm_send_selection_notify"
+    fn wm_select_window_events(wm_id: u64, win: u32, is_or: u32) -> i32 = "vein_xw_wm_select_window_events"
+    fn wm_get_wm_class(wm_id: u64, win: u32, @ptr mut out_name: [u8], name_cap: std.ffi.CSize, @ptr mut out_class: [u8], class_cap: std.ffi.CSize) -> i32 = "vein_xw_wm_get_wm_class"
+    fn wm_get_size_hints(wm_id: u64, win: u32, mut out_flags: u32, mut out_min_w: i32, mut out_min_h: i32, mut out_max_w: i32, mut out_max_h: i32) -> i32 = "vein_xw_wm_get_size_hints"
+    fn wm_get_transient_for(wm_id: u64, win: u32, mut out_parent: u32) -> i32 = "vein_xw_wm_get_transient_for"
+    fn wm_get_net_wm_state(wm_id: u64, win: u32, mut out_flags: u32) -> i32 = "vein_xw_wm_get_net_wm_state"
+    fn wm_get_window_type_floating(wm_id: u64, win: u32) -> i32 = "vein_xw_wm_get_window_type_floating"
+    fn wm_get_fullscreen_monitors(wm_id: u64, win: u32, mut out_top: u32, mut out_bottom: u32, mut out_left: u32, mut out_right: u32) -> i32 = "vein_xw_wm_get_fullscreen_monitors"
+    fn wm_set_active_window(wm_id: u64, win: u32) -> i32 = "vein_xw_wm_set_active_window"
+    fn wm_warp_pointer(wm_id: u64, win: u32, x: i32, y: i32) -> i32 = "vein_xw_wm_warp_pointer"
 }

@@ -102,9 +102,11 @@ pub fn dispatch(
                 let vis = if v.visible { "true" } else { "false" }
                 let min = if v.minimized { "true" } else { "false" }
                 let cap = if v.capture_allowed { "true" } else { "false" }
+                let fl = if v.floating { "true" } else { "false" }
+                let xw = if v.is_x11 { "true" } else { "false" }
                 state.ipc.send_to(
                     client_id,
-                    "{\"type\":\"view.added\",\"id\":${v.id},\"app_id\":\"${v.app_id}\",\"title\":\"${v.title}\",\"visible\":$vis,\"minimized\":$min,\"capture\":$cap$extra}"
+                    "{\"type\":\"view.added\",\"id\":${v.id},\"app_id\":\"${v.app_id}\",\"title\":\"${v.title}\",\"visible\":$vis,\"minimized\":$min,\"capture\":$cap,\"xwayland\":$xw,\"floating\":$fl,\"width\":${v.box_rect.width},\"height\":${v.box_rect.height},\"min_width\":${v.min_width},\"min_height\":${v.min_height}$extra}"
                 )
             }
             state.ipc.send_to(client_id, "{\"type\":\"artery.snapshot.complete\"}")
@@ -151,7 +153,8 @@ pub fn dispatch(
             if state.views.find_index(id) is .Some(idx) {
                 state.focused_view_id = id
                 if state.views.items[idx].is_x11 {
-                    state.input.keyboard_focus = .X11 { window_id: id, view_id: id }
+                    let xwin = if state.views.items[idx].x11_win != 0u32 { state.views.items[idx].x11_win } else { id }
+                    state.input.keyboard_focus = .X11 { window_id: xwin, view_id: id }
                 } else {
                     state.input.keyboard_focus = .Wayland { surface_id: state.views.items[idx].surface_id, view_id: id }
                 }

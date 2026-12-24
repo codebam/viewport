@@ -314,8 +314,16 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         || req_type.starts_with("bluetooth.")
         || req_type.starts_with("power.")
         || req_type.starts_with("osk.")
-        || req_type == "ai.login" {
-        // Handled by ArteryRuntime after dispatch_line for live D-Bus/service dispatch.
+        || req_type == "ai.login"
+        || req_type == "clipboard.query"
+        || req_type == "clipboard.paste"
+        || req_type == "clipboard.forget"
+        || req_type == "input.pointer"
+        || req_type == "input.button"
+        || req_type == "input.key"
+        || req_type == "input.scroll"
+        || req_type == "shell.overlay" {
+        // Handled by ArteryRuntime after dispatch_line for live D-Bus/Wayland/XWayland state.
     } else if req_type == "quit" {
         state.quit_requested = true
     } else {

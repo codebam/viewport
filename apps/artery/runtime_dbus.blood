@@ -214,7 +214,10 @@ pub fn on_dbus_connected(
             std.Malformed { .. } => ""
         }
         if !owner_res.is_empty() {
-            rt.dbus_state.frontend_owner = owner_res
+            rt.dbus_state.frontend_owner = owner_res.clone()
+            rt.xw.portal_frontend_seen = true
+            rt.xw.remote_desktop.frontend_owner = owner_res.clone()
+            artery.sys.log_err("the portal frontend is now $owner_res")
         }
 
         // Claim Notifications daemon.
@@ -333,6 +336,11 @@ priv fn handle_signal(
 
         if name == artery.services.PORTAL_FRONTEND_NAME {
             rt.dbus_state.frontend_owner = new_owner.clone()
+            rt.xw.portal_frontend_seen = !new_owner.is_empty()
+            rt.xw.remote_desktop.frontend_owner = new_owner.clone()
+            if !new_owner.is_empty() {
+                artery.sys.log_err("the portal frontend is now $new_owner")
+            }
         }
 
         // Release idle inhibit holds belonging to departed unique name.
@@ -436,6 +444,11 @@ priv fn handle_method_call(
         return
     }
 
+    if msg.iface == artery.services.REMOTE_DESKTOP_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
+        artery.runtime_xwayland.handle_remote_desktop_call(dc, msg)
+        return
+    }
+
     if msg.iface == artery.services.NOTIFY_IFACE && msg.path == artery.services.NOTIFY_PATH {
         handle_notifications_call(mut rt, mut state, dc, msg)
         return
@@ -476,6 +489,8 @@ priv fn handle_properties_call(
             r.push_variant_u32(3)
         } else if iface == artery.services.REMOTE_DESKTOP_IFACE && prop == "version" {
             r.push_variant_u32(2)
+        } else if iface == artery.services.REMOTE_DESKTOP_IFACE && prop == "AvailableDeviceTypes" {
+            r.push_variant_u32(artery.services.ALL_DEVICES)
         } else if iface == artery.services.SNW_BUS_NAME && prop == "IsStatusNotifierHostRegistered" {
             r.push_variant_bool(true)
         } else if iface == artery.services.SNW_BUS_NAME && prop == "ProtocolVersion" {
