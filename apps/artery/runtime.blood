@@ -151,7 +151,7 @@ priv fn escape_json(s: str) -> str {
 }
 
 /// Register every compositor Wayland global matching `vein.handlers.*` and capability filters.
-pub fn register_globals(d: vein.wl.Display, cm_enabled: bool, blur_enabled: bool) needs { vein.VeinSys } {
+pub fn register_globals(d: vein.wl.Display, cm_enabled: bool, blur_enabled: bool, dmabuf_enabled: bool) needs { vein.VeinSys } {
     let no_sandbox = vein.wl.CAP_SANDBOXED
     let xw_only = vein.wl.CAP_XWAYLAND
 
@@ -223,7 +223,9 @@ pub fn register_globals(d: vein.wl.Display, cm_enabled: bool, blur_enabled: bool
     let _ = d.add_global(vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1, 1u32, 0u32, 0u32)
 
     // Buffers, timing, syncobj, viewporter
-    let _ = d.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
+    if dmabuf_enabled {
+        let _ = d.add_global(vein.proto.IFACE_ZWP_LINUX_DMABUF_V1, 5u32, 0u32, 0u32)
+    }
     let _ = d.add_global(vein.proto.IFACE_WP_VIEWPORTER, 1u32, 0u32, 0u32)
     let _ = d.add_global(vein.proto.IFACE_WP_FRACTIONAL_SCALE_MANAGER_V1, 1u32, 0u32, 0u32)
     let _ = d.add_global(vein.proto.IFACE_WP_PRESENTATION, 2u32, 0u32, 0u32)
@@ -245,7 +247,7 @@ pub fn ArteryRuntime.create(
     height: u32,
     headless: bool,
     move shell_url: Option<str>
-) -> Result<ArteryRuntime, str> needs { vein.VeinSys, vein.loop.VeinLoopSys, artery.sys.ArterySys } {
+) -> Result<ArteryRuntime, str> needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     let display = vein.wl.Display.create() catch {
         _ => return .Err("failed to create Wayland display")
     }
@@ -265,7 +267,7 @@ pub fn ArteryRuntime.create(
     }
 
     vein.VeinSys.wl_set_default_output(display.handle, width.to_i32(), height.to_i32(), 60000i32)
-    register_globals(display, true, true)
+    register_globals(display, true, true, headless)
 
     let space = vein.desktop.Space.new()
     let out = vein.desktop.Output.new(
@@ -300,6 +302,7 @@ pub fn ArteryRuntime.create(
     let fb_size = width.to_u64() * height.to_u64() * 4u64
     let fb: Vec<u8> = std.Vec.filled(fb_size, 0u8)
 
+    let xkb_init = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
     .Ok(ArteryRuntime {
         display,
         socket_name,
@@ -308,6 +311,7 @@ pub fn ArteryRuntime.create(
         handlers: vein.handlers.ProtocolHandlers.new(headless),
         event_loop: ev_loop,
         wayland_tok: wl_tok,
+        xkb: move xkb_init,
         framebuffer: fb,
         fb_width: width,
         fb_height: height,
@@ -601,7 +605,13 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                     }
                 }
                 .Modifiers => {
+                    let prev_logo = (state.input.modifiers & artery.input.binding.MOD_LOGO) != 0u32
                     state.input.modifiers = xkb_mods_to_bind_mask(ev.raw.mods_depressed)
+                    let cur_logo = (state.input.modifiers & artery.input.binding.MOD_LOGO) != 0u32
+                    if cur_logo != prev_logo {
+                        let lstr = if cur_logo { "true" } else { "false" }
+                        state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":$lstr}", false)
+                    }
                     if rt.focused_wl_surface != 0u64 {
                         let fcid = rt.surface_client_id(rt.focused_wl_surface)
                         let ser = rt.next_wl_serial
@@ -1248,12 +1258,18 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     _ => 0u32
                 }
                 if mod_bit != 0u32 {
+                    let prev_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
                     if pressed {
                         rt.evdev_mods |= mod_bit
                     } else {
                         rt.evdev_mods = rt.evdev_mods & (0xffffffffu32 ^ mod_bit)
                     }
                     state.input.modifiers = rt.evdev_mods
+                    let cur_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
+                    if cur_logo != prev_logo {
+                        let lstr = if cur_logo { "true" } else { "false" }
+                        state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":$lstr}", false)
+                    }
                 }
                 if rt.xkb is .Some(xkb) {
                     if xkb.feed_key(ev.code, pressed) is .Some(xo) {
@@ -1447,7 +1463,7 @@ pub fn ArteryRuntime.spawn_shell_if_configured(
     false
 }
 
-pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, vein.loop.VeinLoopSys, artery.sys.ArterySys, std.sys.Env } {
+pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, vein.loop.VeinLoopSys, artery.sys.ArterySys, std.sys.Env } {
     if std.sys.Env.var("VIEWPORT_NO_XWAYLAND") is .Some(v) {
         if v == "1" || v == "true" {
             return
@@ -1539,7 +1555,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
                 if ev.raw.opcode == vein.proto.REQ_WL_SEAT_GET_KEYBOARD && ev.raw.new_obj_id != 0u64 {
                     rt.wl_keyboards.push(ev.raw.new_obj_id)
                     rt.lc.kbd_clients.insert(ev.raw.new_obj_id, ev.raw.client_id)
-                    ArteryRuntime.send_keyboard_keymap(ev.raw.new_obj_id)
+                    rt.send_keyboard_keymap(ev.raw.new_obj_id)
                     continue
                 }
             }
@@ -1692,9 +1708,22 @@ priv fn ArteryRuntime.send_xdg_output_info(rt: ArteryRuntime, obj_id: u64) needs
     vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
 }
 
-priv fn ArteryRuntime.send_keyboard_keymap(kbd_obj: u64) needs { vein.VeinSys, artery.sys.ArterySys } {
-    let kb = std.bytes.of_str(MIN_XKB_KEYMAP)
-    let fd = artery.sys.ArterySys.create_keymap_fd(kb.view_of(), kb.len())
+priv fn ArteryRuntime.send_keyboard_keymap(rt: ArteryRuntime, kbd_obj: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let fd: i32 = -1i32
+    let size: u32 = 0u32
+    if rt.xkb is .Some(xkb) {
+        let out_sz: u64 = 0u64
+        let xfd = vein.backend.VeinBackendSys.xkb_export_keymap_memfd(xkb.handle, mut out_sz)
+        if xfd >= 0i32 && out_sz > 0u64 {
+            fd = xfd
+            size = out_sz.to_u32()
+        }
+    }
+    if fd < 0i32 {
+        let kb = std.bytes.of_str(MIN_XKB_KEYMAP)
+        fd = artery.sys.ArterySys.create_keymap_fd(kb.view_of(), kb.len())
+        size = kb.len().to_u32()
+    }
     if fd >= 0 {
         vein.wl.post_event(
             kbd_obj,
@@ -1702,7 +1731,7 @@ priv fn ArteryRuntime.send_keyboard_keymap(kbd_obj: u64) needs { vein.VeinSys, a
             [
                 vein.wl.RawArg.uint(vein.proto.ENUM_WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1),
                 vein.wl.RawArg.fd(fd),
-                vein.wl.RawArg.uint(kb.len().to_u32()),
+                vein.wl.RawArg.uint(size),
             ],
             []
         )
@@ -2318,7 +2347,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
     now_ns: u64
-) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let _ = rt.display.dispatch(0i32)
     let events = rt.display.drain_events()
     let now_ms = now_ns / 1_000_000u64
@@ -2356,7 +2385,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 if r.opcode == vein.proto.REQ_WL_SEAT_GET_KEYBOARD && r.new_obj_id != 0u64 {
                     rt.wl_keyboards.push(r.new_obj_id)
                     rt.lc.kbd_clients.insert(r.new_obj_id, r.client_id)
-                    ArteryRuntime.send_keyboard_keymap(r.new_obj_id)
+                    rt.send_keyboard_keymap(r.new_obj_id)
                     continue
                 }
                 if r.opcode == vein.proto.REQ_WL_SEAT_GET_TOUCH && r.new_obj_id != 0u64 {

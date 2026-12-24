@@ -60,6 +60,8 @@ typedef struct {
     uint32_t flip_count;
     DumbOutSlot dumb_outs[VEIN_MAX_DUMB_OUTS];
     uint32_t cursor_handle;
+    uint32_t cursor_w;
+    uint32_t cursor_h;
     uint32_t cursor_ready;
     uint32_t cursor_crtc_set[VEIN_MAX_DUMB_OUTS];
 } VeinDrmCtx;
@@ -985,10 +987,15 @@ int32_t vein_drm_present_dumb(
 static int ensure_hw_cursor(VeinDrmCtx *ctx) {
     if (ctx->cursor_ready) return ctx->cursor_handle ? 0 : -1;
     ctx->cursor_ready = 1u;
+    uint64_t cap_w = 64, cap_h = 64;
+    if (drmGetCap(ctx->fd, DRM_CAP_CURSOR_WIDTH, &cap_w) != 0 || cap_w == 0 || cap_w > 512) cap_w = 64;
+    if (drmGetCap(ctx->fd, DRM_CAP_CURSOR_HEIGHT, &cap_h) != 0 || cap_h == 0 || cap_h > 512) cap_h = 64;
+    uint32_t cw = (uint32_t)cap_w;
+    uint32_t ch = (uint32_t)cap_h;
     struct drm_mode_create_dumb creq;
     memset(&creq, 0, sizeof(creq));
-    creq.width = 64;
-    creq.height = 64;
+    creq.width = cw;
+    creq.height = ch;
     creq.bpp = 32;
     if (drmIoctl(ctx->fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) {
         return -1;
@@ -1013,8 +1020,8 @@ static int ensure_hw_cursor(VeinDrmCtx *ctx) {
     }
     memset(map, 0, (size_t)creq.size);
     /* Crisp 16x16 white pointer with black 1px border (ARGB8888 little-endian B,G,R,A) */
-    for (int y = 0; y < 16; y++) {
-        for (int x = 0; x < (16 - y); x++) {
+    for (int y = 0; y < 16 && (uint32_t)y < ch; y++) {
+        for (int x = 0; x < (16 - y) && (uint32_t)x < cw; x++) {
             int border = (x == 0 || y == 0 || x == (15 - y));
             uint8_t col = border ? 0x00u : 0xffu;
             uint8_t *p = map + (size_t)y * creq.pitch + (size_t)x * 4u;
@@ -1023,6 +1030,8 @@ static int ensure_hw_cursor(VeinDrmCtx *ctx) {
     }
     munmap(map, (size_t)creq.size);
     ctx->cursor_handle = creq.handle;
+    ctx->cursor_w = cw;
+    ctx->cursor_h = ch;
     return 0;
 }
 
@@ -1038,7 +1047,7 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
         if (ctx->cursor_crtc_set[i] == crtc_id) { slot_idx = (int)i; break; }
     }
     if (slot_idx < 0) {
-        if (drmModeSetCursor(ctx->fd, crtc_id, ctx->cursor_handle, 64u, 64u) != 0) {
+        if (drmModeSetCursor(ctx->fd, crtc_id, ctx->cursor_handle, ctx->cursor_w, ctx->cursor_h) != 0) {
             return -(errno ? errno : EIO);
         }
         for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
@@ -1046,8 +1055,7 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
         }
     }
     if (drmModeMoveCursor(ctx->fd, crtc_id, x, y) != 0) {
-        /* Re-arm cursor if CRTC was reset */
-        if (drmModeSetCursor(ctx->fd, crtc_id, ctx->cursor_handle, 64u, 64u) != 0) {
+        if (drmModeSetCursor(ctx->fd, crtc_id, ctx->cursor_handle, ctx->cursor_w, ctx->cursor_h) != 0) {
             return -(errno ? errno : EIO);
         }
         if (drmModeMoveCursor(ctx->fd, crtc_id, x, y) != 0) {

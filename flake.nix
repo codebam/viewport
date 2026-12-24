@@ -341,6 +341,7 @@
             export BLOOD_PKG_ALLOW_LOCAL=1
             export WAYLAND_XML="${pkgs.wayland-scanner}/share/wayland/wayland.xml"
             export WAYLAND_PROTOCOLS_DIR="${pkgs.wayland-protocols}/share/wayland-protocols"
+            export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
 
             rm -f package.lock
             blood pkg lock
@@ -425,6 +426,7 @@ EOF
 
               wrapProgram $out/bin/artery \
                 --set VIEWPORT_SHELL_BACKEND ${shellBackend} \
+                --set-default XKB_CONFIG_ROOT ${pkgs.xkeyboard_config}/share/X11/xkb \
                 --prefix LD_LIBRARY_PATH : ${runtimeLibraryPath}
             '' + pkgs.lib.optionalString (shellBackend == "webkitgtk") ''
               makeWrapper ${arteryBin}/bin/artery-shell-gtk \
@@ -486,6 +488,7 @@ EOF
             export BLOOD_PKG_ALLOW_LOCAL=1
             export WAYLAND_XML="${pkgs.wayland-scanner}/share/wayland/wayland.xml"
             export WAYLAND_PROTOCOLS_DIR="${pkgs.wayland-protocols}/share/wayland-protocols"
+            export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
             export LD_LIBRARY_PATH="${runtimeLibraryPath}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
             if [ ! -d /run/opengl-driver/share/glvnd/egl_vendor.d ] \
