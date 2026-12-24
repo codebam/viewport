@@ -501,11 +501,6 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
                 wl_resource_post_event(xos->wl, 2u);              // done
             }
         }
-    } else if (iface_idx == VEIN_IFACE_zwp_linux_dmabuf_v1 && (opcode == 2u || opcode == 3u) && ev.new_obj_id != 0u) {
-        ObjSlot *fbs = get_obj(ev.new_obj_id);
-        if (fbs && fbs->wl) {
-            wl_resource_post_event(fbs->wl, 0u); // done (no GPU device in headless -> immediate sw fallback)
-        }
     }
 
     if (iface_idx == VEIN_IFACE_zwlr_foreign_toplevel_handle_v1) {

@@ -965,24 +965,24 @@ uint64_t vein_gles_create_scanout_fbo(
     if (idx >= MAX_GLES_FBOS) return 0u;
 
     uint32_t fmt = (fourcc != 0u) ? fourcc : DRM_FORMAT_XRGB8888;
-    // Force single-plane LINEAR modifier for KMS scanout BOs so multi-plane DCC/tiled
-    // modifiers on amdgpu/intel never mismatch plane count or produce horizontal scanout lines.
-    uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
-    struct gbm_bo *bo = gbm_bo_create_with_modifiers(
+    // Allocate a scanout+rendering linear BO so KMS gets a guaranteed single-plane scanout buffer
+    // without multi-plane DCC/tiling corruption on amdgpu/intel.
+    struct gbm_bo *bo = gbm_bo_create(
         c->gbm,
         (uint32_t)width,
         (uint32_t)height,
         fmt,
-        &linear_mod,
-        1u
+        GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR
     );
     if (!bo) {
-        bo = gbm_bo_create(
+        uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+        bo = gbm_bo_create_with_modifiers(
             c->gbm,
             (uint32_t)width,
             (uint32_t)height,
             fmt,
-            GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR
+            &linear_mod,
+            1u
         );
     }
     if (!bo) return 0u;

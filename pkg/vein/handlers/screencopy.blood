@@ -225,10 +225,12 @@ pub fn ScreencopyState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT {
             let out_id = r.args[2].obj_id
+            let resolved_oid = vein.VeinSys.wl_obj_output_id(out_id)
+            let match_oid = if resolved_oid != 0u64 { resolved_oid } else { out_id }
             let w: u32 = 1920u32
             let h: u32 = 1080u32
             for o in space.outputs {
-                if o.id == out_id {
+                if o.id == match_oid {
                     let m = o.physical_mode()
                     w = std.num.max(m.width, 1i32).to_u32()
                     h = std.num.max(m.height, 1i32).to_u32()

@@ -627,6 +627,7 @@ priv fn handle_dmabuf_request(
                     c.dmabuf.feedback.send_to(fb_obj_id, dmabuf_table_fd)
                 } else {
                     c.pending_dmabuf_feedbacks.push(fb_obj_id)
+                    vein.wl.post_event(fb_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_DONE, [], [])
                 }
             }
             return true

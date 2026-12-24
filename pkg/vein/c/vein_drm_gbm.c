@@ -76,6 +76,7 @@ typedef struct {
     uint32_t crtc_id;
     uint32_t mode_index;
     uint32_t modeset_done;
+    uint32_t flip_pending;
 } FbOutSlot;
 
 typedef struct {
@@ -765,6 +766,11 @@ static void on_page_flip(int fd, unsigned int frame, unsigned int sec, unsigned 
     ev->user_data = (uint64_t)(uintptr_t)data;
     ctx->flip_tail = (ctx->flip_tail + 1u) % VEIN_FLIP_RING_CAP;
     ctx->flip_count++;
+    for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+        if (ctx->fb_outs[i].in_use && ctx->fb_outs[i].crtc_id == crtc_id) {
+            ctx->fb_outs[i].flip_pending = 0u;
+        }
+    }
 }
 
 int32_t vein_drm_handle_events(uint64_t drm_id) {
@@ -1350,7 +1356,7 @@ int32_t vein_drm_present_fb(
     uint32_t fb_id
 ) {
     VeinDrmCtx *ctx = drm_lookup(drm_id);
-    if (!ctx || ctx->fd < 0 || connector_id == 0u || crtc_id == 0u || fb_id == 0u) {
+    if (!ctx || ctx->fd < 0 || connector_id == 0u || crtc_id == 0u) {
         return -EINVAL;
     }
 
@@ -1360,6 +1366,12 @@ int32_t vein_drm_present_fb(
             slot = &ctx->fb_outs[i];
             break;
         }
+    }
+    // Query-only mode (fb_id == 0): drain pending DRM flip events and return 1 if flip still in flight, 0 if ready.
+    if (fb_id == 0u) {
+        if (!slot || !slot->flip_pending) return 0;
+        vein_drm_handle_events(drm_id);
+        return slot->flip_pending ? 1 : 0;
     }
     if (!slot) {
         for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
@@ -1376,8 +1388,19 @@ int32_t vein_drm_present_fb(
 
     int need_modeset = (!slot->modeset_done || slot->connector_id != connector_id || slot->mode_index != mode_index);
     if (!need_modeset) {
-        int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, 0, NULL);
-        if (frc == 0) return 0;
+        // Never overwrite an active front buffer while a vblank page-flip is still in flight;
+        // drain any completed flip events non-blockingly first, else return 1 (retry next tick).
+        if (slot->flip_pending) {
+            vein_drm_handle_events(drm_id);
+            if (slot->flip_pending) {
+                return 1;
+            }
+        }
+        int frc = drmModePageFlip(ctx->fd, crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)crtc_id);
+        if (frc == 0) {
+            slot->flip_pending = 1u;
+            return 0;
+        }
         if (errno == EBUSY) return 1;
     }
 

@@ -1561,6 +1561,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                             drm_outs[oi].gpu_fb_0 = fb0
                             drm_outs[oi].gpu_fb_1 = fb1
                             drm_outs[oi].gpu_front = 0u32
+                            artery.sys.log_err("drm: gpu scanout out ${oi} fb0=$fb0 fb1=$fb1 stride=${f0.stride} mod=${f0.modifier}")
                         } else {
                             if fb0 != 0u32 { d_ref.rm_fb(fb0) }
                             if fb1 != 0u32 { d_ref.rm_fb(fb1) }
@@ -2085,6 +2086,12 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                 let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
                 for oi in 0..rt.drm_outputs.len() {
                     let o = rt.drm_outputs[oi]
+                    // Never clear/draw into the back FBO while a page-flip is still in flight on this CRTC
+                    // (prevents overwriting the live scanned-out buffer -> zero horizontal lines/tearing).
+                    if d.present_fb(o.connector_id, o.crtc_id, o.mode_idx, 0u32) == 1i32 {
+                        all_ok = false
+                        continue
+                    }
                     let back_idx = 1u32 - o.gpu_front
                     let fbo_id = if back_idx == 0u32 { o.gpu_fbo_0 } else { o.gpu_fbo_1 }
                     let drm_fb = if back_idx == 0u32 { o.gpu_fb_0 } else { o.gpu_fb_1 }
@@ -2619,8 +2626,13 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         for ei in 0..evs.len() {
             let ev = evs[ei]
             if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_OUTPUT {
-                rt.wl_outputs.push((ev.raw.obj_id, 1u64))
-                rt.send_wl_output_info_scaled(ev.raw.obj_id)
+                let oid = vein.VeinSys.wl_obj_output_id(ev.raw.obj_id)
+                if oid != 0u64 {
+                    rt.wl_outputs.push((ev.raw.obj_id, oid))
+                } else {
+                    rt.wl_outputs.push((ev.raw.obj_id, 1u64))
+                    rt.send_wl_output_info_scaled(ev.raw.obj_id)
+                }
                 continue
             }
             if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_SEAT {
@@ -2644,11 +2656,10 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
             if ev.raw.kind == vein.wl.EV_REQUEST && ev.raw.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_MANAGER_V1 && ev.raw.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT {
                 if ev.raw.new_obj_id != 0u64 {
                     rt.xdg_outputs.push((ev.raw.new_obj_id, ev.raw.args[1].obj_id))
-                    rt.send_xdg_output_info_scaled(ev.raw.new_obj_id)
                 }
                 continue
             }
-            if !rt.compositor.handle_request(ev, now_ns, -1i32) {
+            if !rt.compositor.handle_request(ev, now_ns, rt.dmabuf_table_fd) {
                 let _ = rt.handlers.dispatch(ev, mut rt.space)
             }
         }
