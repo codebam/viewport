@@ -1301,6 +1301,85 @@ void artery_sys_fill_rect_alpha(
     }
 }
 
+void artery_sys_rgba_to_bgra_region(
+    uint8_t *dst_bgra,
+    size_t dst_len,
+    int32_t fb_w,
+    int32_t fb_h,
+    const uint8_t *src_rgba,
+    size_t src_len,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t w,
+    int32_t h,
+    int32_t flip_y
+) {
+    if (!dst_bgra || !src_rgba || fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0) return;
+    int64_t dx0 = dst_x < 0 ? 0 : (int64_t)dst_x;
+    int64_t dy0 = dst_y < 0 ? 0 : (int64_t)dst_y;
+    int64_t dx1 = (int64_t)dst_x + (int64_t)w > (int64_t)fb_w ? (int64_t)fb_w : (int64_t)dst_x + (int64_t)w;
+    int64_t dy1 = (int64_t)dst_y + (int64_t)h > (int64_t)fb_h ? (int64_t)fb_h : (int64_t)dst_y + (int64_t)h;
+    if (dx0 >= dx1 || dy0 >= dy1) return;
+
+    size_t src_stride = (size_t)w * 4u;
+    size_t dst_stride = (size_t)fb_w * 4u;
+    for (int64_t dy = dy0; dy < dy1; dy++) {
+        int64_t rel_y = dy - (int64_t)dst_y;
+        int64_t sy = flip_y != 0 ? ((int64_t)h - 1 - rel_y) : rel_y;
+        if (sy < 0 || sy >= (int64_t)h) continue;
+        size_t srow_off = (size_t)sy * src_stride;
+        size_t drow_off = (size_t)dy * dst_stride;
+        if (srow_off >= src_len || drow_off >= dst_len) continue;
+        for (int64_t dx = dx0; dx < dx1; dx++) {
+            int64_t sx = dx - (int64_t)dst_x;
+            size_t soff = srow_off + (size_t)sx * 4u;
+            size_t doff = drow_off + (size_t)dx * 4u;
+            if (soff + 4u > src_len || doff + 4u > dst_len) break;
+            dst_bgra[doff + 0u] = src_rgba[soff + 2u];
+            dst_bgra[doff + 1u] = src_rgba[soff + 1u];
+            dst_bgra[doff + 2u] = src_rgba[soff + 0u];
+            dst_bgra[doff + 3u] = 0xffu;
+        }
+    }
+}
+
+void artery_sys_draw_border_alpha(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    int32_t thickness,
+    uint8_t b,
+    uint8_t g,
+    uint8_t r,
+    uint8_t a
+) {
+    if (!dst || fw <= 0 || fh <= 0 || w <= 0 || h <= 0 || thickness <= 0 || a == 0u) return;
+    if ((int64_t)thickness * 2 >= (int64_t)w || (int64_t)thickness * 2 >= (int64_t)h) {
+        artery_sys_fill_rect_alpha(dst, dst_len, fw, fh, x, y, w, h, b, g, r, a);
+        return;
+    }
+    int32_t inner_h = h - 2 * thickness;
+    int64_t bot_y = (int64_t)y + (int64_t)(h - thickness);
+    int64_t right_x = (int64_t)x + (int64_t)(w - thickness);
+    int64_t inner_y = (int64_t)y + (int64_t)thickness;
+
+    artery_sys_fill_rect_alpha(dst, dst_len, fw, fh, x, y, w, thickness, b, g, r, a);
+    if (bot_y >= INT32_MIN && bot_y <= INT32_MAX) {
+        artery_sys_fill_rect_alpha(dst, dst_len, fw, fh, x, (int32_t)bot_y, w, thickness, b, g, r, a);
+    }
+    if (inner_y >= INT32_MIN && inner_y <= INT32_MAX) {
+        artery_sys_fill_rect_alpha(dst, dst_len, fw, fh, x, (int32_t)inner_y, thickness, inner_h, b, g, r, a);
+        if (right_x >= INT32_MIN && right_x <= INT32_MAX) {
+            artery_sys_fill_rect_alpha(dst, dst_len, fw, fh, (int32_t)right_x, (int32_t)inner_y, thickness, inner_h, b, g, r, a);
+        }
+    }
+}
+
 static int str_contains_ci(const char *hay, const char *needle) {
     if (!needle || !needle[0]) return 1;
     if (!hay || !hay[0]) return 0;

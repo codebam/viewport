@@ -6,10 +6,42 @@ namespace vein.handlers
 // zwlr_gamma_control_manager_v1 / zwlr_gamma_control_v1
 // wp_drm_lease_device_v1 / connector / request / lease
 
+pub struct PendingOutputConfig {
+    pub output_id: u64
+    pub enabled: bool
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub refresh_mhz: i32
+    pub scale: f64
+    pub transform: i32
+}
+
+pub struct OutputHeadRecord {
+    pub head_obj_id: u64
+    pub output_id: u64
+}
+
+pub struct OutputModeRecord {
+    pub mode_obj_id: u64
+    pub output_id: u64
+    pub width: i32
+    pub height: i32
+    pub refresh_mhz: i32
+}
+
+pub struct OutputConfigHeadRecord {
+    pub head_cfg_obj_id: u64
+    pub head_obj_id: u64
+    pub pending: PendingOutputConfig
+}
+
 pub struct OutputConfigRecord {
     pub obj_id: u64
     pub serial: u32
     pub used: bool
+    pub heads: Vec<OutputConfigHeadRecord>
 }
 
 pub struct OutputPowerRecord {
@@ -34,6 +66,8 @@ pub struct OutputMgmtState {
     pub headless: bool
     pub gamma_size: u32
     pub managers: Vec<u64>
+    pub heads: Vec<OutputHeadRecord>
+    pub modes: Vec<OutputModeRecord>
     pub configs: Vec<OutputConfigRecord>
     pub powers: Vec<OutputPowerRecord>
     pub gammas: Vec<GammaControlRecord>
@@ -41,6 +75,7 @@ pub struct OutputMgmtState {
     pub pending_gamma_fds: Vec<(u64, i32, u32)>
     pub pending_gamma_resets: Vec<u64>
     pub pending_power_modes: Vec<(u64, bool)>
+    pub pending_output_configs: Vec<PendingOutputConfig>
 }
 
 pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
@@ -49,6 +84,8 @@ pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
         headless,
         gamma_size: 256u32,
         managers: [],
+        heads: [],
+        modes: [],
         configs: [],
         powers: [],
         gammas: [],
@@ -56,6 +93,7 @@ pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
         pending_gamma_fds: [],
         pending_gamma_resets: [],
         pending_power_modes: [],
+        pending_output_configs: [],
     }
 }
 
@@ -69,8 +107,43 @@ priv fn om_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
     a
 }
 
+priv fn om_default_pending_for_output(space: vein.desktop.Space, output_id: u64, enabled: bool) -> PendingOutputConfig {
+    for o in space.outputs {
+        if o.id == output_id {
+            let m = o.physical_mode()
+            let sc = if o.fractional_scale_120 > 0u32 {
+                o.fractional_scale_120.to_f64() / 120.0
+            } else {
+                o.scale.to_f64()
+            }
+            return PendingOutputConfig {
+                output_id,
+                enabled,
+                x: o.x,
+                y: o.y,
+                width: m.width,
+                height: m.height,
+                refresh_mhz: m.refresh_mhz,
+                scale: sc,
+                transform: o.transform.to_i32(),
+            }
+        }
+    }
+    PendingOutputConfig {
+        output_id,
+        enabled,
+        x: 0i32,
+        y: 0i32,
+        width: 0i32,
+        height: 0i32,
+        refresh_mhz: 0i32,
+        scale: 1.0,
+        transform: 0i32,
+    }
+}
+
 pub fn OutputMgmtState.advertise_heads(
-    s: OutputMgmtState,
+    mut s: OutputMgmtState,
     mgr_obj: u64,
     client_id: u64,
     space: vein.desktop.Space,
@@ -78,6 +151,7 @@ pub fn OutputMgmtState.advertise_heads(
     for o in space.outputs {
         let head = vein.wl.create_server_resource(client_id, vein.proto.IFACE_ZWLR_OUTPUT_HEAD_V1, 4u32)
         if head == 0u64 { continue }
+        s.heads.push(OutputHeadRecord { head_obj_id: head, output_id: o.id })
         vein.wl.post_event(mgr_obj, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_HEAD, [vein.wl.RawArg.obj(head)], [])
 
         let pn: Vec<u8> = []
@@ -122,6 +196,13 @@ pub fn OutputMgmtState.advertise_heads(
             let m = o.modes[i]
             let mo = vein.wl.create_server_resource(client_id, vein.proto.IFACE_ZWLR_OUTPUT_MODE_V1, 4u32)
             if mo == 0u64 { continue }
+            s.modes.push(OutputModeRecord {
+                mode_obj_id: mo,
+                output_id: o.id,
+                width: m.width,
+                height: m.height,
+                refresh_mhz: m.refresh_mhz,
+            })
             vein.wl.post_event(head, vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_MODE, [vein.wl.RawArg.obj(mo)], [])
             vein.wl.post_event(
                 mo,
@@ -188,9 +269,17 @@ pub fn OutputMgmtState.handle_event(
         return true
     }
 
+    if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_HEAD_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_HEAD_V1_RELEASE {
+            s.heads.retain { h => h.head_obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
     if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION {
-            s.configs.push(OutputConfigRecord { obj_id: r.new_obj_id, serial: r.args[1].u, used: false })
+            s.configs.push(OutputConfigRecord { obj_id: r.new_obj_id, serial: r.args[1].u, used: false, heads: [] })
         } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_STOP {
             vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_FINISHED, [], [])
         }
@@ -200,7 +289,73 @@ pub fn OutputMgmtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1 {
         for i in 0..s.configs.len() {
             if s.configs[i].obj_id == r.obj_id {
-                if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY || r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_TEST {
+                if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD {
+                    if s.configs[i].used {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED,
+                            "output configuration already used",
+                        )
+                        return true
+                    }
+                    let head_obj = r.args[1].obj_id
+                    for hi in 0..s.configs[i].heads.len() {
+                        if s.configs[i].heads[hi].head_obj_id == head_obj {
+                            vein.wl.post_error(
+                                r.obj_id,
+                                vein.proto.ENUM_ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD,
+                                "head already configured",
+                            )
+                            return true
+                        }
+                    }
+                    let out_id: u64 = 0u64
+                    for h in s.heads {
+                        if h.head_obj_id == head_obj {
+                            out_id = h.output_id
+                            break
+                        }
+                    }
+                    let pending = om_default_pending_for_output(space, out_id, true)
+                    s.configs[i].heads.push(OutputConfigHeadRecord {
+                        head_cfg_obj_id: r.new_obj_id,
+                        head_obj_id: head_obj,
+                        pending,
+                    })
+                } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_DISABLE_HEAD {
+                    if s.configs[i].used {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED,
+                            "output configuration already used",
+                        )
+                        return true
+                    }
+                    let head_obj = r.args[0].obj_id
+                    for hi in 0..s.configs[i].heads.len() {
+                        if s.configs[i].heads[hi].head_obj_id == head_obj {
+                            vein.wl.post_error(
+                                r.obj_id,
+                                vein.proto.ENUM_ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD,
+                                "head already configured",
+                            )
+                            return true
+                        }
+                    }
+                    let out_id: u64 = 0u64
+                    for h in s.heads {
+                        if h.head_obj_id == head_obj {
+                            out_id = h.output_id
+                            break
+                        }
+                    }
+                    let pending = om_default_pending_for_output(space, out_id, false)
+                    s.configs[i].heads.push(OutputConfigHeadRecord {
+                        head_cfg_obj_id: 0u64,
+                        head_obj_id: head_obj,
+                        pending,
+                    })
+                } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY || r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_TEST {
                     if s.configs[i].used {
                         vein.wl.post_error(
                             r.obj_id,
@@ -214,6 +369,10 @@ pub fn OutputMgmtState.handle_event(
                         vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED, [], [])
                     } else {
                         if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY {
+                            for hi in 0..s.configs[i].heads.len() {
+                                let p = s.configs[i].heads[hi].pending
+                                s.pending_output_configs.push(p)
+                            }
                             s.config_serial += 1u32
                             vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
                             for m in s.managers {
@@ -228,6 +387,39 @@ pub fn OutputMgmtState.handle_event(
                     vein.wl.destroy_resource(r.obj_id)
                 }
                 return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1 {
+        for ci in 0..s.configs.len() {
+            for hi in 0..s.configs[ci].heads.len() {
+                if s.configs[ci].heads[hi].head_cfg_obj_id == r.obj_id {
+                    if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_MODE {
+                        let mode_obj = r.args[0].obj_id
+                        for m in s.modes {
+                            if m.mode_obj_id == mode_obj {
+                                s.configs[ci].heads[hi].pending.width = m.width
+                                s.configs[ci].heads[hi].pending.height = m.height
+                                s.configs[ci].heads[hi].pending.refresh_mhz = m.refresh_mhz
+                                break
+                            }
+                        }
+                    } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_CUSTOM_MODE {
+                        s.configs[ci].heads[hi].pending.width = r.args[0].i
+                        s.configs[ci].heads[hi].pending.height = r.args[1].i
+                        s.configs[ci].heads[hi].pending.refresh_mhz = r.args[2].i
+                    } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION {
+                        s.configs[ci].heads[hi].pending.x = r.args[0].i
+                        s.configs[ci].heads[hi].pending.y = r.args[1].i
+                    } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_TRANSFORM {
+                        s.configs[ci].heads[hi].pending.transform = r.args[0].i
+                    } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_SCALE {
+                        s.configs[ci].heads[hi].pending.scale = r.args[0].fixed_raw.to_f64() / 256.0
+                    }
+                    return true
+                }
             }
         }
         return true

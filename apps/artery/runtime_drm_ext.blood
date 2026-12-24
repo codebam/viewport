@@ -1,0 +1,314 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Live DRM runtime extensions: udev connector hotplug, vblank flip &
+/// wp_presentation feedback completion, zwlr_output_management live config
+/// apply, and non-desktop VR headset DRM leasing.
+namespace artery.runtime_drm_ext
+
+priv fn transform_i32_to_str(t: i32) -> str {
+    match t {
+        0i32 => "normal"
+        1i32 => "90"
+        2i32 => "180"
+        3i32 => "270"
+        4i32 => "flipped"
+        5i32 => "flipped-90"
+        6i32 => "flipped-180"
+        7i32 => "flipped-270"
+        _ => "normal"
+    }
+}
+
+/// Poll udev monitor for DRM connector hotplug events, re-enumerate connectors
+/// on `rt.drm`, update `state.outputs.list`, broadcast `output.layout`, and
+/// mark `state.needs_render = true`.
+pub fn poll_drm_hotplug(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    udev: vein.backend.UdevMonitor,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let evs = udev.poll_events()
+    let has_drm_hotplug = false
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        if ev.kind is .Drm {
+            match ev.action {
+                .Add | .Remove | .Change => {
+                    has_drm_hotplug = true
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_drm_hotplug {
+        return false
+    }
+    if rt.drm is .Some(d) {
+        let conns = d.connectors()
+        let next_list: Vec<artery.state.outputs.OutputInfo> = []
+        let next_x: i32 = 0i32
+        for i in 0..state.outputs.list.len() {
+            let lr = state.outputs.list[i].logical_rect()
+            let right = lr.x + lr.width
+            if right > next_x {
+                next_x = right
+            }
+        }
+        let added: u64 = 0u64
+        let removed: u64 = 0u64
+        for ci in 0..conns.len() {
+            let c = conns[ci]
+            if !c.connected || c.non_desktop {
+                continue
+            }
+            let oname = "DRM-${c.connector_id}"
+            let modes = d.connector_modes(c.connector_id)
+            let width: u32 = 1920u32
+            let height: u32 = 1080u32
+            let refresh_mhz: u32 = 60000u32
+            if !modes.is_empty() {
+                let pref_w = modes[0].width
+                let pref_h = modes[0].height
+                for j in 0..modes.len() {
+                    if modes[j].preferred {
+                        pref_w = modes[j].width
+                        pref_h = modes[j].height
+                        break
+                    }
+                }
+                let best_refresh: u32 = 0u32
+                for j in 0..modes.len() {
+                    if modes[j].width == pref_w && modes[j].height == pref_h && modes[j].refresh_mhz >= best_refresh {
+                        best_refresh = modes[j].refresh_mhz
+                        width = modes[j].width
+                        height = modes[j].height
+                        refresh_mhz = if modes[j].refresh_mhz > 0u32 { modes[j].refresh_mhz } else { 60000u32 }
+                    }
+                }
+            }
+            if state.outputs.find_index(oname) is .Some(existing_idx) {
+                let kept = state.outputs.list[existing_idx].clone()
+                if width > 0u32 && height > 0u32 {
+                    kept.width = width
+                    kept.height = height
+                    kept.refresh_mhz = refresh_mhz
+                }
+                kept.hdr_capable = c.has_hdr_metadata
+                next_list.push(move kept)
+            } else {
+                added += 1u64
+                artery.sys.log_err("drm hotplug: connected ${oname} (${width}x${height}@${refresh_mhz}mHz)")
+                let info = artery.state.outputs.OutputInfo {
+                    name: oname,
+                    width,
+                    height,
+                    refresh_mhz,
+                    x: next_x,
+                    y: 0i32,
+                    active: next_list.is_empty(),
+                    primary: next_list.is_empty(),
+                    hdr_capable: c.has_hdr_metadata,
+                }
+                next_x += width.to_i32()
+                next_list.push(move info)
+            }
+        }
+        for i in 0..state.outputs.list.len() {
+            let old_name = state.outputs.list[i].name
+            let still_connected = false
+            for j in 0..next_list.len() {
+                if next_list[j].name == old_name {
+                    still_connected = true
+                    break
+                }
+            }
+            if !still_connected {
+                removed += 1u64
+                artery.sys.log_err("drm hotplug: disconnected ${old_name}")
+            }
+        }
+        state.outputs.list = move next_list
+        if added > 0u64 || removed > 0u64 {
+            artery.sys.log_err("drm hotplug: +${added} -${removed} outputs (total=${state.outputs.list.len()})")
+        }
+        artery.apply.output.broadcast_output_layout(mut state)
+        state.auto_hdr_pending = true
+        state.needs_render = true
+        return true
+    }
+    false
+}
+
+/// Drain DRM page-flip events and complete pending `wp_presentation` feedbacks.
+/// Returns the number of flip events processed.
+pub fn poll_drm_flips(
+    mut rt: artery.runtime.ArteryRuntime,
+    now_ns: u64,
+) -> u64 needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+    if rt.drm is .Some(d) {
+        let flips = d.drain_flip_events()
+        let count = flips.len()
+        if count > 0u64 && rt.compositor.presentation.pending_count() > 0u64 {
+            let last = flips[count - 1u64]
+            let when_ns = if last.sec == 0u32 && last.usec == 0u32 {
+                now_ns
+            } else {
+                last.sec.to_u64() * 1_000_000_000u64 + last.usec.to_u64() * 1_000u64
+            }
+            let when = vein.util.MonotonicTime.from_ns(when_ns)
+            let refresh_ns: u32 = 16_666_666u32
+            for oi in 0..rt.drm_outputs.len() {
+                if rt.drm_outputs[oi].crtc_id == last.crtc_id && rt.drm_outputs[oi].refresh_mhz > 0i32 {
+                    let hz = rt.drm_outputs[oi].refresh_mhz.to_u64()
+                    refresh_ns = (1_000_000_000_000u64 / hz).to_u32()
+                    break
+                }
+            }
+            let output_obj_id: u64 = 0u64
+            if !rt.wl_outputs.is_empty() {
+                let (_, oid) = rt.wl_outputs[0]
+                output_obj_id = oid
+            }
+            let surface_ids: Vec<u64> = []
+            for pi in 0..rt.compositor.presentation.pending.len() {
+                let sid = rt.compositor.presentation.pending[pi].surface_id
+                let seen = false
+                for si in 0..surface_ids.len() {
+                    if surface_ids[si] == sid {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    surface_ids.push(sid)
+                }
+            }
+            let flags = vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_VSYNC
+                | vein.proto.ENUM_WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION
+            for si in 0..surface_ids.len() {
+                rt.compositor.presentation.mark_presented(
+                    surface_ids[si],
+                    output_obj_id,
+                    when,
+                    refresh_ns,
+                    last.frame.to_u64(),
+                    flags,
+                )
+            }
+        }
+        return count
+    }
+    0u64
+}
+
+/// Drain pending `zwlr_output_management_v1` apply requests, update matching
+/// `rt.space.outputs` and `state.outputs.list` entries, broadcast `output.layout`,
+/// and schedule a redraw.
+pub fn apply_wlr_output_configs(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    if rt.handlers.output_mgmt.pending_output_configs.is_empty() {
+        return
+    }
+    let pending = rt.handlers.output_mgmt.pending_output_configs.clone()
+    rt.handlers.output_mgmt.pending_output_configs = []
+    for i in 0..pending.len() {
+        let cfg = pending[i]
+        let matched_name: str = ""
+        for oi in 0..rt.space.outputs.len() {
+            if rt.space.outputs[oi].id == cfg.output_id {
+                matched_name = rt.space.outputs[oi].name.clone()
+                rt.space.outputs[oi].enabled = cfg.enabled
+                rt.space.outputs[oi].power_on = cfg.enabled
+                rt.space.outputs[oi].x = cfg.x
+                rt.space.outputs[oi].y = cfg.y
+                if cfg.scale > 0.0 && !cfg.scale.is_nan() {
+                    let int_sc = std.num.max(1i32, cfg.scale.round().to_i32())
+                    rt.space.outputs[oi].scale = int_sc
+                    rt.space.outputs[oi].fractional_scale_120 = std.num.max(120u32, (cfg.scale * 120.0).round().to_u32())
+                }
+                if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
+                    rt.space.outputs[oi].transform = cfg.transform.to_u32()
+                }
+                if cfg.width > 0i32 && cfg.height > 0i32 {
+                    let found_mode = false
+                    for mi in 0..rt.space.outputs[oi].modes.len() {
+                        let m = rt.space.outputs[oi].modes[mi]
+                        if m.width == cfg.width && m.height == cfg.height && (cfg.refresh_mhz <= 0i32 || m.refresh_mhz == cfg.refresh_mhz) {
+                            rt.space.outputs[oi].current_mode = mi
+                            found_mode = true
+                            break
+                        }
+                    }
+                    if !found_mode {
+                        let r_mhz = if cfg.refresh_mhz > 0i32 { cfg.refresh_mhz } else { 60000i32 }
+                        rt.space.outputs[oi].modes.push(vein.desktop.Mode.new(cfg.width, cfg.height, r_mhz, false))
+                        rt.space.outputs[oi].current_mode = rt.space.outputs[oi].modes.len() - 1u64
+                    }
+                }
+                let lr = rt.space.outputs[oi].logical_rect()
+                rt.space.outputs[oi].usable_rect = lr
+                rt.space.outputs[oi].emit_changes()
+                break
+            }
+        }
+        let state_idx: Option<u64> = if !matched_name.is_empty() {
+            state.outputs.find_index(matched_name)
+        } else if cfg.output_id > 0u64 && (cfg.output_id - 1u64) < state.outputs.list.len() {
+            .Some(cfg.output_id - 1u64)
+        } else {
+            .None
+        }
+        if state_idx is .Some(idx) {
+            let was_enabled = state.outputs.list[idx].enabled
+            state.outputs.list[idx].enabled = cfg.enabled
+            state.outputs.list[idx].power = cfg.enabled
+            state.outputs.list[idx].x = cfg.x
+            state.outputs.list[idx].y = cfg.y
+            if cfg.scale > 0.0 && !cfg.scale.is_nan() {
+                state.outputs.list[idx].scale = cfg.scale
+            }
+            if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
+                state.outputs.list[idx].transform = transform_i32_to_str(cfg.transform)
+            }
+            if cfg.width > 0i32 {
+                state.outputs.list[idx].width = cfg.width.to_u32()
+            }
+            if cfg.height > 0i32 {
+                state.outputs.list[idx].height = cfg.height.to_u32()
+            }
+            if cfg.refresh_mhz > 0i32 {
+                state.outputs.list[idx].refresh_mhz = cfg.refresh_mhz.to_u32()
+            }
+            if was_enabled != cfg.enabled {
+                state.queue_drm_power(state.outputs.list[idx].name, cfg.enabled)
+            }
+        }
+    }
+    artery.apply.output.broadcast_output_layout(mut state)
+    state.auto_hdr_pending = true
+    state.needs_render = true
+}
+
+/// Find the first connected `non_desktop` DRM connector (e.g. VR headset)
+/// and create a DRM lease via `DrmDevice.create_lease`.
+pub fn create_vr_lease_for_non_desktop(
+    rt: artery.runtime.ArteryRuntime,
+) -> Option<(i32, u32)> needs { vein.backend.VeinBackendSys } {
+    if rt.drm is .Some(d) {
+        let conns = d.connectors()
+        for i in 0..conns.len() {
+            let c = conns[i]
+            if c.connected && c.non_desktop {
+                if c.crtc_id != 0u32 {
+                    let objs: [u32; 2] = [c.connector_id, c.crtc_id]
+                    return d.create_lease(objs)
+                } else {
+                    let objs: [u32; 1] = [c.connector_id]
+                    return d.create_lease(objs)
+                }
+            }
+        }
+    }
+    .None
+}

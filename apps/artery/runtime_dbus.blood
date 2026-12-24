@@ -305,7 +305,7 @@ pub fn poll_dbus(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     now_ms: u64,
-) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Env, std.sys.Fs } {
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.render.VeinRenderSys, std.sys.Env, std.sys.Fs } {
     let dc = match rt.dbus_session {
         .Some(c) => c
         .None => return
@@ -414,7 +414,7 @@ priv fn handle_method_call(
     dc: artery.services.DbusConn,
     msg: artery.services.DbusMessage,
     now_ms: u64,
-) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+) needs { artery.services.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     if msg.iface == "org.freedesktop.DBus.Peer" {
         if msg.member == "Ping" {
             reply_empty(dc, msg)
@@ -1877,7 +1877,7 @@ priv fn handle_portal_screenshot(
     state: artery.state.ArteryState,
     dc: artery.services.DbusConn,
     msg: artery.services.DbusMessage,
-) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Env } {
+) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env } {
     if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
         reply_portal_result(dc, msg, 2, artery.services.TlvEncoder.new())
         return
@@ -1887,7 +1887,7 @@ priv fn handle_portal_screenshot(
         return
     }
 
-    rt.composite_framebuffer(state, true)
+    rt.capture_framebuffer(state, true)
     let w = rt.fb_width
     let h = rt.fb_height
     let total = w.to_u64() * h.to_u64() * 4u64
@@ -1962,7 +1962,7 @@ pub fn push_screencast_frames(
     mut rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
     now_ns: u64,
-) needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+) needs { artery.services.ArteryPwSys, artery.sys.ArterySys, vein.render.VeinRenderSys } {
     if rt.dbus_state.pw_streams.is_empty() {
         return
     }
@@ -1983,7 +1983,7 @@ pub fn push_screencast_frames(
         return
     }
 
-    rt.composite_framebuffer(state, true)
+    rt.capture_framebuffer(state, true)
     if rt.fb_width == 0u32 || rt.fb_height == 0u32 {
         return
     }

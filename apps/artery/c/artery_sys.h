@@ -267,6 +267,39 @@ void artery_sys_fill_rect_alpha(
     uint8_t a
 );
 
+/* Copy w x h RGBA8 pixels into a BGRA/XRGB8888 framebuffer (alpha=0xff) at (dst_x, dst_y)
+ * with bounds clipping against (fb_w, fb_h) and dst_len/src_len; flip row order if flip_y != 0. */
+void artery_sys_rgba_to_bgra_region(
+    uint8_t *dst_bgra,
+    size_t dst_len,
+    int32_t fb_w,
+    int32_t fb_h,
+    const uint8_t *src_rgba,
+    size_t src_len,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t w,
+    int32_t h,
+    int32_t flip_y
+);
+
+/* Draw a clipped 4-edge rectangular border of thickness pixels with alpha blending. */
+void artery_sys_draw_border_alpha(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    int32_t thickness,
+    uint8_t b,
+    uint8_t g,
+    uint8_t r,
+    uint8_t a
+);
+
 /* Scan XDG .desktop files matching filter (case-insensitive) into JSON array out_buf. */
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap);
 

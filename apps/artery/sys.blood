@@ -157,6 +157,34 @@ pub shareable extern service ArterySys {
         r: u8,
         a: u8
     ) = "artery_sys_fill_rect_alpha";
+    fn rgba_to_bgra_region(
+        @ptr mut dst_bgra: [u8],
+        dst_len: u64,
+        fb_w: i32,
+        fb_h: i32,
+        @ptr src_rgba: [u8],
+        src_len: u64,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        flip_y: i32
+    ) = "artery_sys_rgba_to_bgra_region";
+    fn draw_border_alpha(
+        @ptr mut dst: [u8],
+        dst_len: u64,
+        fw: i32,
+        fh: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        thickness: i32,
+        b: u8,
+        g: u8,
+        r: u8,
+        a: u8
+    ) = "artery_sys_draw_border_alpha";
     fn scan_desktop_apps(filter: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_scan_desktop_apps";
     fn launch_desktop_app(app_id: std.ffi.CStr) -> i32 = "artery_sys_launch_desktop_app";
     fn fill_bg(@ptr mut dst: [u8], dst_len: u64, b: u8, g: u8, r: u8) = "artery_sys_fill_bg";

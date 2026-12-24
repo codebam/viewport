@@ -147,3 +147,7 @@ pub fn UdevMonitor.drain_events(m: UdevMonitor) -> Vec<UdevEvent> needs { VeinBa
     }
     out
 }
+
+pub fn UdevMonitor.poll_events(m: UdevMonitor) -> Vec<UdevEvent> needs { VeinBackendSys } {
+    m.drain_events()
+}

@@ -42,6 +42,67 @@ pub struct GestureRecord {
     pub client_id: u64
 }
 
+pub struct TabletToolRecord {
+    pub obj_id: u64
+    pub client_id: u64
+}
+
+pub struct PendingTextInputState {
+    pub has_enable: bool
+    pub has_disable: bool
+    pub has_surrounding: bool
+    pub surrounding_text: str
+    pub surrounding_cursor: u32
+    pub surrounding_anchor: u32
+    pub has_content_type: bool
+    pub content_hint: u32
+    pub content_purpose: u32
+    pub has_change_cause: bool
+    pub change_cause: u32
+}
+
+pub fn PendingTextInputState.empty() -> PendingTextInputState {
+    PendingTextInputState {
+        has_enable: false,
+        has_disable: false,
+        has_surrounding: false,
+        surrounding_text: "",
+        surrounding_cursor: 0u32,
+        surrounding_anchor: 0u32,
+        has_content_type: false,
+        content_hint: 0u32,
+        content_purpose: 0u32,
+        has_change_cause: false,
+        change_cause: 0u32,
+    }
+}
+
+pub struct PendingInputMethodState {
+    pub has_commit_string: bool
+    pub commit_string: str
+    pub has_preedit_string: bool
+    pub preedit_string: str
+    pub preedit_cursor_begin: i32
+    pub preedit_cursor_end: i32
+    pub has_delete_surrounding: bool
+    pub delete_before: u32
+    pub delete_after: u32
+}
+
+pub fn PendingInputMethodState.empty() -> PendingInputMethodState {
+    PendingInputMethodState {
+        has_commit_string: false,
+        commit_string: "",
+        has_preedit_string: false,
+        preedit_string: "",
+        preedit_cursor_begin: 0i32,
+        preedit_cursor_end: 0i32,
+        has_delete_surrounding: false,
+        delete_before: 0u32,
+        delete_after: 0u32,
+    }
+}
+
 pub struct InputExtState {
     pub cursor_shape: u32
     pub active_cursor_shape: u32
@@ -59,6 +120,13 @@ pub struct InputExtState {
     pub shortcut_inhibitors: Vec<ShortcutInhibitorRecord>
     pub text_inputs: Vec<u64>
     pub input_methods: Vec<u64>
+    pub active_text_input: u64
+    pub active_input_method: u64
+    pub ti_enabled: bool
+    pub ti_commit_serial: u32
+    pub ti_pending: PendingTextInputState
+    pub im_pending: PendingInputMethodState
+    pub tablet_tools: Vec<TabletToolRecord>
     pub virtual_keyboards: Vec<u64>
     pub virtual_pointers: Vec<u64>
     pub xw_grabs: Vec<XwKeyboardGrabRecord>
@@ -82,6 +150,13 @@ pub fn InputExtState.new() -> InputExtState {
         shortcut_inhibitors: [],
         text_inputs: [],
         input_methods: [],
+        active_text_input: 0u64,
+        active_input_method: 0u64,
+        ti_enabled: false,
+        ti_commit_serial: 0u32,
+        ti_pending: PendingTextInputState.empty(),
+        im_pending: PendingInputMethodState.empty(),
+        tablet_tools: [],
         virtual_keyboards: [],
         virtual_pointers: [],
         xw_grabs: [],
@@ -90,6 +165,88 @@ pub fn InputExtState.new() -> InputExtState {
 
 priv fn ie_f64_to_fixed(v: f64) -> i32 {
     (v * 256.0).to_i32()
+}
+
+priv fn ie_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+pub fn InputExtState.send_tablet_motion(
+    s: InputExtState,
+    client_id: u64,
+    x: f64,
+    y: f64,
+    time_ms: u32,
+) needs { vein.VeinSys } {
+    let fx = ie_f64_to_fixed(x)
+    let fy = ie_f64_to_fixed(y)
+    for t in s.tablet_tools {
+        if client_id == 0u64 || t.client_id == client_id {
+            vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_MOTION, [
+                vein.wl.RawArg.fixed_raw(fx),
+                vein.wl.RawArg.fixed_raw(fy),
+            ], [])
+            vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_FRAME, [
+                vein.wl.RawArg.uint(time_ms),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_tablet_tip(
+    s: InputExtState,
+    client_id: u64,
+    down: bool,
+    serial: u32,
+    time_ms: u32,
+) needs { vein.VeinSys } {
+    for t in s.tablet_tools {
+        if client_id == 0u64 || t.client_id == client_id {
+            if down {
+                vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_DOWN, [
+                    vein.wl.RawArg.uint(serial),
+                ], [])
+            } else {
+                vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_UP, [], [])
+            }
+            vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_FRAME, [
+                vein.wl.RawArg.uint(time_ms),
+            ], [])
+        }
+    }
+}
+
+pub fn InputExtState.send_tablet_button(
+    s: InputExtState,
+    client_id: u64,
+    serial: u32,
+    button: u32,
+    pressed: bool,
+    time_ms: u32,
+) needs { vein.VeinSys } {
+    let state = if pressed {
+        vein.proto.ENUM_ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED
+    } else {
+        vein.proto.ENUM_ZWP_TABLET_TOOL_V2_BUTTON_STATE_RELEASED
+    }
+    for t in s.tablet_tools {
+        if client_id == 0u64 || t.client_id == client_id {
+            vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_BUTTON, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(button),
+                vein.wl.RawArg.uint(state),
+            ], [])
+            vein.wl.post_event(t.obj_id, vein.proto.EV_ZWP_TABLET_TOOL_V2_FRAME, [
+                vein.wl.RawArg.uint(time_ms),
+            ], [])
+        }
+    }
 }
 
 pub fn InputExtState.send_relative_motion(
@@ -469,6 +626,14 @@ pub fn InputExtState.handle_event(
         return true
     }
 
+    if r.iface_idx == vein.proto.IFACE_ZWP_TABLET_TOOL_V2 {
+        if r.opcode == vein.proto.REQ_ZWP_TABLET_TOOL_V2_DESTROY {
+            s.tablet_tools.retain { t => t.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
     if r.iface_idx == vein.proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS {
             let surf_id = r.args[1].obj_id
@@ -501,6 +666,9 @@ pub fn InputExtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3 {
         if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT {
             s.text_inputs.push(r.new_obj_id)
+            if s.active_text_input == 0u64 {
+                s.active_text_input = r.new_obj_id
+            }
         } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -508,8 +676,79 @@ pub fn InputExtState.handle_event(
     }
 
     if r.iface_idx == vein.proto.IFACE_ZWP_TEXT_INPUT_V3 {
-        if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_DESTROY {
+        if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_ENABLE {
+            s.ti_pending.has_enable = true
+            s.ti_pending.has_disable = false
+            s.active_text_input = r.obj_id
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_DISABLE {
+            s.ti_pending.has_disable = true
+            s.ti_pending.has_enable = false
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT {
+            s.ti_pending.has_surrounding = true
+            s.ti_pending.surrounding_text = ev.arg_str(0u64)
+            s.ti_pending.surrounding_cursor = std.num.max(r.args[1].i.to_i64(), 0i64).to_u32()
+            s.ti_pending.surrounding_anchor = std.num.max(r.args[2].i.to_i64(), 0i64).to_u32()
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_TEXT_CHANGE_CAUSE {
+            s.ti_pending.has_change_cause = true
+            s.ti_pending.change_cause = r.args[0].u
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_SET_CONTENT_TYPE {
+            s.ti_pending.has_content_type = true
+            s.ti_pending.content_hint = r.args[0].u
+            s.ti_pending.content_purpose = r.args[1].u
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT {
+            s.ti_commit_serial = s.ti_commit_serial + 1u32
+            let im = if s.active_input_method != 0u64 {
+                s.active_input_method
+            } else if s.input_methods.len() > 0u64 {
+                s.input_methods[0]
+            } else {
+                0u64
+            }
+            if im != 0u64 {
+                let sent = false
+                if s.ti_pending.has_enable {
+                    s.ti_enabled = true
+                    s.active_text_input = r.obj_id
+                    vein.wl.post_event(im, vein.proto.EV_ZWP_INPUT_METHOD_V2_ACTIVATE, [], [])
+                    sent = true
+                } else if s.ti_pending.has_disable {
+                    s.ti_enabled = false
+                    vein.wl.post_event(im, vein.proto.EV_ZWP_INPUT_METHOD_V2_DEACTIVATE, [], [])
+                    sent = true
+                }
+                if s.ti_pending.has_surrounding {
+                    let payload: Vec<u8> = []
+                    let ta = ie_push_str(mut payload, s.ti_pending.surrounding_text)
+                    vein.wl.post_event(im, vein.proto.EV_ZWP_INPUT_METHOD_V2_SURROUNDING_TEXT, [
+                        ta,
+                        vein.wl.RawArg.uint(s.ti_pending.surrounding_cursor),
+                        vein.wl.RawArg.uint(s.ti_pending.surrounding_anchor),
+                    ], payload.view_of())
+                    sent = true
+                }
+                if s.ti_pending.has_change_cause {
+                    vein.wl.post_event(im, vein.proto.EV_ZWP_INPUT_METHOD_V2_TEXT_CHANGE_CAUSE, [
+                        vein.wl.RawArg.uint(s.ti_pending.change_cause),
+                    ], [])
+                    sent = true
+                }
+                if s.ti_pending.has_content_type {
+                    vein.wl.post_event(im, vein.proto.EV_ZWP_INPUT_METHOD_V2_CONTENT_TYPE, [
+                        vein.wl.RawArg.uint(s.ti_pending.content_hint),
+                        vein.wl.RawArg.uint(s.ti_pending.content_purpose),
+                    ], [])
+                    sent = true
+                }
+                if sent {
+                    vein.wl.post_event(im, vein.proto.EV_ZWP_INPUT_METHOD_V2_DONE, [], [])
+                }
+            }
+            s.ti_pending = PendingTextInputState.empty()
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_DESTROY {
             s.text_inputs.retain { id => id != r.obj_id }
+            if s.active_text_input == r.obj_id {
+                s.active_text_input = if s.text_inputs.len() > 0u64 { s.text_inputs[0] } else { 0u64 }
+            }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -518,7 +757,69 @@ pub fn InputExtState.handle_event(
     if r.iface_idx == vein.proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2 {
         if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD {
             s.input_methods.push(r.new_obj_id)
+            if s.active_input_method == 0u64 {
+                s.active_input_method = r.new_obj_id
+            }
         } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_INPUT_METHOD_V2 {
+        if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT_STRING {
+            s.im_pending.has_commit_string = true
+            s.im_pending.commit_string = ev.arg_str(0u64)
+        } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_SET_PREEDIT_STRING {
+            s.im_pending.has_preedit_string = true
+            s.im_pending.preedit_string = ev.arg_str(0u64)
+            s.im_pending.preedit_cursor_begin = r.args[1].i
+            s.im_pending.preedit_cursor_end = r.args[2].i
+        } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_DELETE_SURROUNDING_TEXT {
+            s.im_pending.has_delete_surrounding = true
+            s.im_pending.delete_before = r.args[0].u
+            s.im_pending.delete_after = r.args[1].u
+        } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_COMMIT {
+            let ti = if s.active_text_input != 0u64 {
+                s.active_text_input
+            } else if s.text_inputs.len() > 0u64 {
+                s.text_inputs[0]
+            } else {
+                0u64
+            }
+            if ti != 0u64 {
+                if s.im_pending.has_preedit_string {
+                    let payload: Vec<u8> = []
+                    let ta = ie_push_str(mut payload, s.im_pending.preedit_string)
+                    vein.wl.post_event(ti, vein.proto.EV_ZWP_TEXT_INPUT_V3_PREEDIT_STRING, [
+                        ta,
+                        vein.wl.RawArg.int(s.im_pending.preedit_cursor_begin),
+                        vein.wl.RawArg.int(s.im_pending.preedit_cursor_end),
+                    ], payload.view_of())
+                }
+                if s.im_pending.has_commit_string {
+                    let payload: Vec<u8> = []
+                    let ta = ie_push_str(mut payload, s.im_pending.commit_string)
+                    vein.wl.post_event(ti, vein.proto.EV_ZWP_TEXT_INPUT_V3_COMMIT_STRING, [
+                        ta,
+                    ], payload.view_of())
+                }
+                if s.im_pending.has_delete_surrounding {
+                    vein.wl.post_event(ti, vein.proto.EV_ZWP_TEXT_INPUT_V3_DELETE_SURROUNDING_TEXT, [
+                        vein.wl.RawArg.uint(s.im_pending.delete_before),
+                        vein.wl.RawArg.uint(s.im_pending.delete_after),
+                    ], [])
+                }
+                vein.wl.post_event(ti, vein.proto.EV_ZWP_TEXT_INPUT_V3_DONE, [
+                    vein.wl.RawArg.uint(s.ti_commit_serial),
+                ], [])
+            }
+            s.im_pending = PendingInputMethodState.empty()
+        } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_V2_DESTROY {
+            s.input_methods.retain { id => id != r.obj_id }
+            if s.active_input_method == r.obj_id {
+                s.active_input_method = if s.input_methods.len() > 0u64 { s.input_methods[0] } else { 0u64 }
+            }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true

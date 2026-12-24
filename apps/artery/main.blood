@@ -633,6 +633,16 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
         // Apply pending DRM/KMS & libinput hardware state (VRR, HDR, gamma/night-light, cursor warp, input config).
         rt.apply_pending_hardware(mut state, now_ms)
+        let _ = artery.runtime_drm_ext.poll_drm_flips(mut rt, now_ns)
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+        if rt.udev.is_some() {
+            let taken_u = rt.udev
+            rt.udev = .None
+            if taken_u is .Some(um) {
+                let _ = artery.runtime_drm_ext.poll_drm_hotplug(mut rt, mut state, um)
+                rt.udev = .Some(move um)
+            }
+        }
 
         state.tick_housekeeping(now_ms)
         if state.auto_hdr_pending {

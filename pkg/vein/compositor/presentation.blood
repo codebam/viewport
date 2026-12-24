@@ -93,6 +93,39 @@ pub fn PresentationState.mark_presented(
     p.pending = move keep
 }
 
+pub fn PresentationState.present_all_for_output(
+    mut p: PresentationState,
+    tv_sec: u64,
+    tv_nsec: u32,
+    refresh_ns: u32,
+    seq: u64,
+    flags: u32,
+) needs { vein.VeinSys } {
+    let tv_sec_hi = (tv_sec >> 32u64).to_u32()
+    let tv_sec_lo = (tv_sec & 0xFFFF_FFFFu64).to_u32()
+    let seq_hi = (seq >> 32u64).to_u32()
+    let seq_lo = (seq & 0xFFFF_FFFFu64).to_u32()
+    for entry in p.pending {
+        let args: [vein.wl.RawArg; 7] = [
+            vein.wl.RawArg.uint(tv_sec_hi),
+            vein.wl.RawArg.uint(tv_sec_lo),
+            vein.wl.RawArg.uint(tv_nsec),
+            vein.wl.RawArg.uint(refresh_ns),
+            vein.wl.RawArg.uint(seq_hi),
+            vein.wl.RawArg.uint(seq_lo),
+            vein.wl.RawArg.uint(flags),
+        ]
+        vein.wl.post_event(
+            entry.feedback_obj_id,
+            vein.proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED,
+            args,
+            [],
+        )
+        vein.wl.destroy_resource(entry.feedback_obj_id)
+    }
+    p.pending = []
+}
+
 pub fn PresentationState.pending_count(p: PresentationState) -> u64 {
     p.pending.len()
 }
