@@ -63,6 +63,8 @@ pub struct OpacityConfig {
 /// Complete bootstrap config file. Absent fields never override CLI flags.
 pub struct ConfigFile {
     pub layout: Option<str> = .None
+    pub terminal: Option<str> = .None
+    pub menu: Option<str> = .None
     pub renderer: Option<str> = .None
     pub pixel_format: Option<str> = .None
     pub gpu: Option<str> = .None
@@ -170,6 +172,8 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     let root = std.json.Cursor.new(raw.view_of())
     let cfg: ConfigFile = ConfigFile {}
     cfg.layout = read_opt_str(root, "layout")
+    cfg.terminal = read_opt_str(root, "terminal")
+    cfg.menu = read_opt_str(root, "menu")
     cfg.renderer = read_opt_str(root, "renderer")
     cfg.pixel_format = read_opt_str(root, "pixel_format")
     cfg.gpu = read_opt_str(root, "gpu")
@@ -298,6 +302,43 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                         continue
                     }
                     break
+                }
+                pos += 1
+            }
+        }
+    }
+    // Parse binds_override object ("binds_override": { "Mod4+x": "exec ...", ... }).
+    let bo_key = text.find("\"binds_override\"") catch { NotFound => text.len() }
+    if bo_key < text.len() {
+        let after_bo = text[bo_key..]
+        let br_open = after_bo.find("{") catch { NotFound => after_bo.len() }
+        if br_open < after_bo.len() {
+            let pos: u64 = bo_key + br_open + 1
+            loop {
+                if pos >= text.len() { break }
+                let ch = text.byte(pos)
+                if ch == '}' { break }
+                if ch == '"' {
+                    let ks = pos + 1
+                    let ke = ks
+                    while ke < text.len() && text.byte(ke) != '"' { ke += 1 }
+                    if ke >= text.len() { break }
+                    let k = text[ks..ke].clone()
+                    pos = ke + 1
+                    while pos < text.len() && text.byte(pos) != ':' && text.byte(pos) != '}' { pos += 1 }
+                    if pos >= text.len() || text.byte(pos) == '}' { break }
+                    pos += 1
+                    while pos < text.len() && (text.byte(pos) == ' ' || text.byte(pos) == '\t' || text.byte(pos) == '\n' || text.byte(pos) == '\r') { pos += 1 }
+                    if pos < text.len() && text.byte(pos) == '"' {
+                        let vs = pos + 1
+                        let ve = vs
+                        while ve < text.len() && text.byte(ve) != '"' { ve += 1 }
+                        if ve >= text.len() { break }
+                        let v = text[vs..ve].clone()
+                        cfg.binds.push((k, v))
+                        pos = ve + 1
+                        continue
+                    }
                 }
                 pos += 1
             }

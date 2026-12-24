@@ -80,12 +80,20 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     }
     // Populate default keybindings, then overlay user binds from config.
     let binds: Vec<artery.input.binding.Binding> = []
-    add_or_replace_bind(mut binds, "Mod4+Return", "exec foot")
-    add_or_replace_bind(mut binds, "Mod4+d", "exec fuzzel")
+    let term_cmd = cfg.terminal ?? "foot"
+    add_or_replace_bind(mut binds, "Mod4+Return", "exec $term_cmd")
+    match cfg.menu {
+        .Some(m) => add_or_replace_bind(mut binds, "Mod4+d", "exec $m")
+        .None => add_or_replace_bind(mut binds, "Mod4+d", "shell launcher")
+    }
     add_or_replace_bind(mut binds, "Mod4+q", "close")
-    add_or_replace_bind(mut binds, "Mod4+Shift+q", "exit")
+    add_or_replace_bind(mut binds, "Mod4+Shift+q", "close")
     add_or_replace_bind(mut binds, "Mod4+Shift+e", "exit")
+    add_or_replace_bind(mut binds, "Mod4+Shift+c", "reload")
     add_or_replace_bind(mut binds, "Mod4+Shift+r", "reload")
+    add_or_replace_bind(mut binds, "Mod4+Shift+v", "shell clipboard")
+    add_or_replace_bind(mut binds, "Mod4+Shift+m", "shell notifications")
+    add_or_replace_bind(mut binds, "Mod4+Shift+i", "shell notifications.dnd")
     add_or_replace_bind(mut binds, "Mod4+Escape", "lock")
     for i in 0..cfg.binds.len() {
         let pair = cfg.binds[i]

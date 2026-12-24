@@ -34,6 +34,8 @@ pub struct ViewLink {
     pub last_wl_fullscreen: bool = false
     pub last_wl_maximized: bool = false
     pub last_wl_minimized: bool = false
+    pub last_cfg_w: i32 = 0
+    pub last_cfg_h: i32 = 0
 }
 
 pub struct X11ViewLink {
@@ -59,6 +61,14 @@ pub struct ArteryRuntime {
     pub dbus_tok: u64 = 0
     pub nested_tok: u64 = 0
     pub nested: Option<vein.backend.NestedBackend> = .None
+    pub shell_surface_id: u64 = 0
+    pub shell_toplevel_obj_id: u64 = 0
+    pub shell_xdg_surface_obj_id: u64 = 0
+    pub shell_cfg_w: i32 = 0
+    pub shell_cfg_h: i32 = 0
+    pub focused_wl_surface: u64 = 0
+    pub pointer_wl_surface: u64 = 0
+    pub ptr_clients: Map<u64, u64> = Map.new()
     pub xwayland: Option<vein.xwayland.XwaylandProcess> = .None
     pub x11wm: Option<vein.xwayland.X11Wm> = .None
     pub surface_pixels: Vec<ShmSurfacePixels> = []
@@ -374,6 +384,87 @@ priv fn xkb_mods_to_bind_mask(depressed: u32) -> u32 {
     m
 }
 
+priv fn ArteryRuntime.surface_client_id(rt: ArteryRuntime, surf_id: u64) -> u64 {
+    if surf_id == 0u64 {
+        return 0u64
+    }
+    if rt.compositor.surfaces.get_cloned(surf_id) is .Some(s) {
+        return s.client_id
+    }
+    0u64
+}
+
+pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys } {
+    if rt.focused_wl_surface == surf_id {
+        return
+    }
+    if rt.focused_wl_surface != 0u64 {
+        let old_cid = rt.surface_client_id(rt.focused_wl_surface)
+        let ser_l = rt.next_wl_serial
+        rt.next_wl_serial += 1u32
+        for ki in 0..rt.wl_keyboards.len() {
+            let k = rt.wl_keyboards[ki]
+            if old_cid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(old_cid) {
+                vein.wl.post_event(
+                    k,
+                    vein.proto.EV_WL_KEYBOARD_LEAVE,
+                    [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(rt.focused_wl_surface)],
+                    []
+                )
+            }
+        }
+    }
+    rt.focused_wl_surface = surf_id
+    if surf_id != 0u64 {
+        let new_cid = rt.surface_client_id(surf_id)
+        let ser_e = rt.next_wl_serial
+        rt.next_wl_serial += 1u32
+        let arr_arg = vein.wl.RawArg.empty()
+        arr_arg.kind = vein.wl.ARG_ARRAY
+        arr_arg.offset = 0u32
+        arr_arg.len = 0u32
+        for ki in 0..rt.wl_keyboards.len() {
+            let k = rt.wl_keyboards[ki]
+            if new_cid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(new_cid) {
+                vein.wl.post_event(
+                    k,
+                    vein.proto.EV_WL_KEYBOARD_ENTER,
+                    [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(surf_id), arr_arg],
+                    []
+                )
+            }
+        }
+    }
+    rt.display.flush()
+}
+
+pub fn ArteryRuntime.configure_toplevel(mut rt: ArteryRuntime, toplevel_obj: u64, xdg_surf_obj: u64, w: i32, h: i32) needs { vein.VeinSys } {
+    if toplevel_obj == 0u64 || xdg_surf_obj == 0u64 {
+        return
+    }
+    // State array: [XDG_TOPLEVEL_STATE_ACTIVATED (4)] as little-endian u32
+    let states: Vec<u8> = [4u8, 0u8, 0u8, 0u8]
+    let arr_arg = vein.wl.RawArg.empty()
+    arr_arg.kind = vein.wl.ARG_ARRAY
+    arr_arg.offset = 0u32
+    arr_arg.len = 4u32
+    vein.wl.post_event(
+        toplevel_obj,
+        vein.proto.EV_XDG_TOPLEVEL_CONFIGURE,
+        [vein.wl.RawArg.int(w), vein.wl.RawArg.int(h), arr_arg],
+        states.view_of()
+    )
+    let ser = rt.next_wl_serial
+    rt.next_wl_serial += 1u32
+    vein.wl.post_event(
+        xdg_surf_obj,
+        vein.proto.EV_XDG_SURFACE_CONFIGURE,
+        [vein.wl.RawArg.uint(ser)],
+        []
+    )
+    rt.display.flush()
+}
+
 pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.nested is .None {
         return
@@ -403,6 +494,15 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                 state.outputs.list[0].width = nw
                                 state.outputs.list[0].height = nh
                             }
+                            if rt.shell_toplevel_obj_id != 0u64 {
+                                rt.shell_cfg_w = ev.raw.width
+                                rt.shell_cfg_h = ev.raw.height
+                                rt.configure_toplevel(rt.shell_toplevel_obj_id, rt.shell_xdg_surface_obj_id, ev.raw.width, ev.raw.height)
+                            }
+                            state.ipc.broadcast(
+                                "{\"type\":\"output.layout\",\"outputs\":[{\"name\":\"HEADLESS-1\",\"x\":0,\"y\":0,\"width\":$nw,\"height\":$nh,\"scale\":1.0,\"refresh\":60,\"primary\":true}]}",
+                                false
+                            )
                             state.needs_render = true
                         }
                     }
@@ -442,90 +542,199 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
                                         state.needs_render = true
                                     }
                                     .Shell(name) => {
-                                        state.ipc.broadcast("{\"type\":\"keybind\",\"action\":\"${escape_json(name)}\"}", false)
+                                        if rt.shell_surface_id != 0u64 {
+                                            rt.focus_wl_surface(rt.shell_surface_id)
+                                        }
+                                        state.ipc.broadcast("{\"type\":\"shell.command\",\"command\":\"${escape_json(name)}\",\"args\":[]}", false)
                                     }
                                     _ => {}
                                 }
                             }
                         }
                     }
-                    if !consumed {
+                    if !consumed && rt.focused_wl_surface != 0u64 {
+                        let fcid = rt.surface_client_id(rt.focused_wl_surface)
                         let ser = rt.next_wl_serial
                         rt.next_wl_serial += 1u32
                         for ki in 0..rt.wl_keyboards.len() {
-                            vein.wl.post_event(
-                                rt.wl_keyboards[ki],
-                                vein.proto.EV_WL_KEYBOARD_KEY,
-                                [
-                                    vein.wl.RawArg.uint(ser),
-                                    vein.wl.RawArg.uint(ev.raw.time_ms),
-                                    vein.wl.RawArg.uint(ev.raw.key),
-                                    vein.wl.RawArg.uint(ev.raw.state),
-                                ],
-                                []
-                            )
+                            let k = rt.wl_keyboards[ki]
+                            if fcid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(fcid) {
+                                vein.wl.post_event(
+                                    k,
+                                    vein.proto.EV_WL_KEYBOARD_KEY,
+                                    [
+                                        vein.wl.RawArg.uint(ser),
+                                        vein.wl.RawArg.uint(ev.raw.time_ms),
+                                        vein.wl.RawArg.uint(ev.raw.key),
+                                        vein.wl.RawArg.uint(ev.raw.state),
+                                    ],
+                                    []
+                                )
+                            }
                         }
                         rt.display.flush()
                     }
                 }
                 .Modifiers => {
                     state.input.modifiers = xkb_mods_to_bind_mask(ev.raw.mods_depressed)
-                    let ser = rt.next_wl_serial
-                    rt.next_wl_serial += 1u32
-                    for ki in 0..rt.wl_keyboards.len() {
-                        vein.wl.post_event(
-                            rt.wl_keyboards[ki],
-                            vein.proto.EV_WL_KEYBOARD_MODIFIERS,
-                            [
-                                vein.wl.RawArg.uint(ser),
-                                vein.wl.RawArg.uint(ev.raw.mods_depressed),
-                                vein.wl.RawArg.uint(ev.raw.mods_latched),
-                                vein.wl.RawArg.uint(ev.raw.mods_locked),
-                                vein.wl.RawArg.uint(ev.raw.mods_group),
-                            ],
-                            []
-                        )
+                    if rt.focused_wl_surface != 0u64 {
+                        let fcid = rt.surface_client_id(rt.focused_wl_surface)
+                        let ser = rt.next_wl_serial
+                        rt.next_wl_serial += 1u32
+                        for ki in 0..rt.wl_keyboards.len() {
+                            let k = rt.wl_keyboards[ki]
+                            if fcid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(fcid) {
+                                vein.wl.post_event(
+                                    k,
+                                    vein.proto.EV_WL_KEYBOARD_MODIFIERS,
+                                    [
+                                        vein.wl.RawArg.uint(ser),
+                                        vein.wl.RawArg.uint(ev.raw.mods_depressed),
+                                        vein.wl.RawArg.uint(ev.raw.mods_latched),
+                                        vein.wl.RawArg.uint(ev.raw.mods_locked),
+                                        vein.wl.RawArg.uint(ev.raw.mods_group),
+                                    ],
+                                    []
+                                )
+                            }
+                        }
+                        rt.display.flush()
                     }
-                    rt.display.flush()
                 }
                 .PointerMotion => {
                     rt.lc.last_activity_ms = now_ms
                     state.input.idle.notify_activity(now_ms)
-                    let fx = (ev.raw.x * 256.0).to_i32()
-                    let fy = (ev.raw.y * 256.0).to_i32()
-                    for pi in 0..rt.wl_pointers.len() {
-                        vein.wl.post_event(
-                            rt.wl_pointers[pi],
-                            vein.proto.EV_WL_POINTER_MOTION,
-                            [
-                                vein.wl.RawArg.uint(ev.raw.time_ms),
-                                vein.wl.RawArg.fixed_raw(fx),
-                                vein.wl.RawArg.fixed_raw(fy),
-                            ],
-                            []
-                        )
-                        vein.wl.post_event(rt.wl_pointers[pi], vein.proto.EV_WL_POINTER_FRAME, [], [])
+                    state.input.move_pointer(ev.raw.x, ev.raw.y, now_ms)
+                    let hit_surf: u64 = rt.shell_surface_id
+                    let lx: f64 = ev.raw.x
+                    let ly: f64 = ev.raw.y
+                    let si = state.stack_order.len()
+                    while si > 0 {
+                        si -= 1
+                        let vid = state.stack_order[si]
+                        if state.views.find_index(vid) is .Some(vidx) {
+                            let v = state.views.items[vidx]
+                            if v.mapped && v.visible && !v.minimized {
+                                let rx = v.box_rect.x.to_f64()
+                                let ry = v.box_rect.y.to_f64()
+                                let rw = v.box_rect.width.to_f64()
+                                let rh = v.box_rect.height.to_f64()
+                                if ev.raw.x >= rx && ev.raw.x < rx + rw && ev.raw.y >= ry && ev.raw.y < ry + rh {
+                                    hit_surf = v.surface_id
+                                    lx = ev.raw.x - rx
+                                    ly = ev.raw.y - ry
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let fx = (lx * 256.0).to_i32()
+                    let fy = (ly * 256.0).to_i32()
+                    if hit_surf != rt.pointer_wl_surface {
+                        if rt.pointer_wl_surface != 0u64 {
+                            let old_pcid = rt.surface_client_id(rt.pointer_wl_surface)
+                            let ser_l = rt.next_wl_serial
+                            rt.next_wl_serial += 1u32
+                            for pi in 0..rt.wl_pointers.len() {
+                                let p = rt.wl_pointers[pi]
+                                if old_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(old_pcid) {
+                                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(rt.pointer_wl_surface)], [])
+                                }
+                            }
+                        }
+                        rt.pointer_wl_surface = hit_surf
+                        if hit_surf != 0u64 {
+                            let new_pcid = rt.surface_client_id(hit_surf)
+                            let ser_e = rt.next_wl_serial
+                            rt.next_wl_serial += 1u32
+                            for pi in 0..rt.wl_pointers.len() {
+                                let p = rt.wl_pointers[pi]
+                                if new_pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(new_pcid) {
+                                    vein.wl.post_event(
+                                        p,
+                                        vein.proto.EV_WL_POINTER_ENTER,
+                                        [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(hit_surf), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
+                                        []
+                                    )
+                                    vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                                }
+                            }
+                        }
+                    } else if hit_surf != 0u64 {
+                        let pcid = rt.surface_client_id(hit_surf)
+                        for pi in 0..rt.wl_pointers.len() {
+                            let p = rt.wl_pointers[pi]
+                            if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) {
+                                vein.wl.post_event(
+                                    p,
+                                    vein.proto.EV_WL_POINTER_MOTION,
+                                    [
+                                        vein.wl.RawArg.uint(ev.raw.time_ms),
+                                        vein.wl.RawArg.fixed_raw(fx),
+                                        vein.wl.RawArg.fixed_raw(fy),
+                                    ],
+                                    []
+                                )
+                                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                            }
+                        }
                     }
                     rt.display.flush()
                 }
                 .PointerButton => {
                     rt.lc.last_activity_ms = now_ms
                     state.input.idle.notify_activity(now_ms)
+                    if ev.raw.state == 1u32 {
+                        let px = state.input.pointer_x
+                        let py = state.input.pointer_y
+                        let clicked_vid: Option<u32> = .None
+                        let clicked_surf: u64 = rt.shell_surface_id
+                        let si = state.stack_order.len()
+                        while si > 0 {
+                            si -= 1
+                            let vid = state.stack_order[si]
+                            if state.views.find_index(vid) is .Some(vidx) {
+                                let v = state.views.items[vidx]
+                                if v.mapped && v.visible && !v.minimized {
+                                    let rx = v.box_rect.x.to_f64()
+                                    let ry = v.box_rect.y.to_f64()
+                                    let rw = v.box_rect.width.to_f64()
+                                    let rh = v.box_rect.height.to_f64()
+                                    if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                                        clicked_vid = .Some(vid)
+                                        clicked_surf = v.surface_id
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if clicked_vid is .Some(cvid) {
+                            state.focused_view_id = cvid
+                            state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$cvid}", false)
+                        }
+                        if clicked_surf != 0u64 {
+                            rt.focus_wl_surface(clicked_surf)
+                        }
+                    }
+                    let pcid = rt.surface_client_id(rt.pointer_wl_surface)
                     let ser = rt.next_wl_serial
                     rt.next_wl_serial += 1u32
                     for pi in 0..rt.wl_pointers.len() {
-                        vein.wl.post_event(
-                            rt.wl_pointers[pi],
-                            vein.proto.EV_WL_POINTER_BUTTON,
-                            [
-                                vein.wl.RawArg.uint(ser),
-                                vein.wl.RawArg.uint(ev.raw.time_ms),
-                                vein.wl.RawArg.uint(ev.raw.button),
-                                vein.wl.RawArg.uint(ev.raw.state),
-                            ],
-                            []
-                        )
-                        vein.wl.post_event(rt.wl_pointers[pi], vein.proto.EV_WL_POINTER_FRAME, [], [])
+                        let p = rt.wl_pointers[pi]
+                        if pcid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(pcid) {
+                            vein.wl.post_event(
+                                p,
+                                vein.proto.EV_WL_POINTER_BUTTON,
+                                [
+                                    vein.wl.RawArg.uint(ser),
+                                    vein.wl.RawArg.uint(ev.raw.time_ms),
+                                    vein.wl.RawArg.uint(ev.raw.button),
+                                    vein.wl.RawArg.uint(ev.raw.state),
+                                ],
+                                []
+                            )
+                            vein.wl.post_event(p, vein.proto.EV_WL_POINTER_FRAME, [], [])
+                        }
                     }
                     rt.display.flush()
                 }
@@ -719,10 +928,12 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
             if ev.raw.kind == vein.wl.EV_REQUEST && ev.raw.iface_idx == vein.proto.IFACE_WL_SEAT {
                 if ev.raw.opcode == vein.proto.REQ_WL_SEAT_GET_POINTER && ev.raw.new_obj_id != 0u64 {
                     rt.wl_pointers.push(ev.raw.new_obj_id)
+                    rt.ptr_clients.insert(ev.raw.new_obj_id, ev.raw.client_id)
                     continue
                 }
                 if ev.raw.opcode == vein.proto.REQ_WL_SEAT_GET_KEYBOARD && ev.raw.new_obj_id != 0u64 {
                     rt.wl_keyboards.push(ev.raw.new_obj_id)
+                    rt.lc.kbd_clients.insert(ev.raw.new_obj_id, ev.raw.client_id)
                     ArteryRuntime.send_keyboard_keymap(ev.raw.new_obj_id)
                     continue
                 }
@@ -933,6 +1144,27 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         }
         let pix_idx = rt.find_surface_pixels(surf_id)
         let has_buffer = pix_idx.is_some()
+        // Recognize the out-of-process desktop shell window and keep it fullscreen
+        // underneath normal views instead of registering it as a tiled client view.
+        let is_shell_win = tl.app_id.contains("viewport_shell_index.html")
+            || tl.app_id.contains("shell_index.html")
+            || (rt.shell_surface_id != 0u64 && surf_id == rt.shell_surface_id)
+        if is_shell_win {
+            rt.shell_surface_id = surf_id
+            rt.shell_toplevel_obj_id = tl.obj_id
+            rt.shell_xdg_surface_obj_id = tl.xdg_surface_id
+            let sw = rt.fb_width.to_i32()
+            let sh = rt.fb_height.to_i32()
+            if rt.shell_cfg_w != sw || rt.shell_cfg_h != sh {
+                rt.shell_cfg_w = sw
+                rt.shell_cfg_h = sh
+                rt.configure_toplevel(tl.obj_id, tl.xdg_surface_id, sw, sh)
+            }
+            if has_buffer {
+                state.needs_render = true
+            }
+            continue
+        }
         if !has_buffer {
             // Unmapped (or never attached): omit from ArteryState.views & emit view.removed if previously mapped.
             let keep_l: Vec<ViewLink> = []
@@ -1064,6 +1296,15 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             false
                         )
                         state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
+                        rt.focus_wl_surface(surf_id)
+                    }
+                    if state.views.items[vidx].placed {
+                        let r = state.views.items[vidx].box_rect
+                        if r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height) {
+                            rt.links[li].last_cfg_w = r.width
+                            rt.links[li].last_cfg_h = r.height
+                            rt.configure_toplevel(tl.obj_id, tl.xdg_surface_id, r.width, r.height)
+                        }
                     }
                     if !rt.links[li].logged_place && state.views.items[vidx].placed {
                         rt.links[li].logged_place = true
@@ -1106,6 +1347,42 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         }
     }
     rt.links = keep_links
+}
+
+priv fn ArteryRuntime.composite_surface_tree(
+    mut rt: ArteryRuntime,
+    surf_id: u64,
+    base_x: i32,
+    base_y: i32,
+    max_w: i32,
+    max_h: i32,
+    depth: i32
+) {
+    if surf_id == 0u64 || depth > 8i32 {
+        return
+    }
+    let fw = rt.fb_width.to_i32()
+    let fh = rt.fb_height.to_i32()
+    if rt.find_surface_pixels(surf_id) is .Some(pi) {
+        let sp = rt.surface_pixels[pi]
+        let cw = if max_w > 0 && max_w < sp.width.to_i32() { max_w } else { sp.width.to_i32() }
+        let ch = if max_h > 0 && max_h < sp.height.to_i32() { max_h } else { sp.height.to_i32() }
+        artery.runtime_lock_clip.blend_surface_onto(
+            mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, base_x, base_y, 0i32, 0i32
+        )
+    }
+    if rt.compositor.subcompositor.children_of.get_cloned(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_cloned(cid) is .Some(node) {
+                ox = node.pos_x
+                oy = node.pos_y
+            }
+            rt.composite_surface_tree(cid, base_x + ox, base_y + oy, 0i32, 0i32, depth + 1i32)
+        }
+    }
 }
 
 /// Composite all visible mapped views into `rt.framebuffer` (XRGB8888).
@@ -1156,6 +1433,11 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
         px += 4
     }
 
+    // Composite fullscreen desktop shell (wallpaper + status bar + subsurfaces) underneath all views.
+    if rt.shell_surface_id != 0u64 {
+        rt.composite_surface_tree(rt.shell_surface_id, 0i32, 0i32, fw, fh, 0i32)
+    }
+
     for si in 0..state.stack_order.len() {
         let vid = state.stack_order[si]
         let vidx = match state.views.find_index(vid) {
@@ -1198,14 +1480,7 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
                         dst_x, dst_y, dst_x + dst_w, dst_y + dst_h, .None
                     )
                 }
-                if rt.find_surface_pixels(v.surface_id) is .Some(pi) {
-                    let sp = rt.surface_pixels[pi]
-                    let cw = if dst_w < sp.width.to_i32() { dst_w } else { sp.width.to_i32() }
-                    let ch = if dst_h < sp.height.to_i32() { dst_h } else { sp.height.to_i32() }
-                    artery.runtime_lock_clip.blend_surface_onto(
-                        mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, dst_x, dst_y, 0i32, 0i32
-                    )
-                }
+                rt.composite_surface_tree(v.surface_id, dst_x, dst_y, dst_w, dst_h, 0i32)
     }
 
     // Composite layer-shell surfaces in Z order with straight/premultiplied alpha blending
@@ -1470,6 +1745,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
                 if r.opcode == vein.proto.REQ_WL_SEAT_GET_POINTER && r.new_obj_id != 0u64 {
                     rt.wl_pointers.push(r.new_obj_id)
+                    rt.ptr_clients.insert(r.new_obj_id, r.client_id)
                     continue
                 }
                 if r.opcode == vein.proto.REQ_WL_SEAT_GET_KEYBOARD && r.new_obj_id != 0u64 {
