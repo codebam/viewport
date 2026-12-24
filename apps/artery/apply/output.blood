@@ -31,8 +31,8 @@ priv fn opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
     .Some(v)
 }
 
-/// Answer `output.query` to the requesting client only (never broadcasts).
-pub fn answer_output_layout(mut state: artery.state.ArteryState, client_id: u64) {
+/// Build the `output.layout` JSON message string.
+pub fn format_output_layout(state: artery.state.ArteryState) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":\"output.layout\",\"outputs\":[")
     for i in 0..state.outputs.list.len() {
@@ -40,11 +40,22 @@ pub fn answer_output_layout(mut state: artery.state.ArteryState, client_id: u64)
         let o = state.outputs.list[i]
         let en = if o.enabled { "true" } else { "false" }
         let hdr = if o.hdr { "true" } else { "false" }
-        out.push_str("{\"name\":\"${o.name}\",\"width\":${o.width},\"height\":${o.height},\"x\":${o.x},\"y\":${o.y},\"scale\":${o.scale},\"enabled\":$en,\"hdr\":$hdr}")
+        out.push_str("{\"name\":\"${o.name}\",\"width\":${o.width},\"height\":${o.height},\"x\":${o.x},\"y\":${o.y},\"scale\":${o.scale},\"transform\":\"${o.transform}\",\"enabled\":$en,\"hdr\":$hdr}")
     }
     out.push_str("]}")
-    let msg = out.to_str() ?? "{\"type\":\"output.layout\",\"outputs\":[]}"
+    out.to_str() ?? "{\"type\":\"output.layout\",\"outputs\":[]}"
+}
+
+/// Answer `output.query` to the requesting client only (never broadcasts).
+pub fn answer_output_layout(mut state: artery.state.ArteryState, client_id: u64) {
+    let msg = format_output_layout(state)
     state.ipc.send_to(client_id, msg)
+}
+
+/// Broadcast `output.layout` to all connected IPC clients after a layout/mode change.
+pub fn broadcast_output_layout(mut state: artery.state.ArteryState) {
+    let msg = format_output_layout(state)
+    state.ipc.broadcast(msg, false)
 }
 
 pub fn dispatch(
@@ -67,17 +78,28 @@ pub fn dispatch(
             if state.outputs.revert(name) {
                 state.auto_hdr_pending = true
                 state.needs_render = true
+                broadcast_output_layout(mut state)
             }
         }
         "output.test_add" => {
-            let name = opt_str(cur, "name") ?? "VIRTUAL-1"
+            let next_n = state.outputs.list.len() + 1
+            let name = opt_str(cur, "name") ?? "HEADLESS-$next_n"
             let w = match opt_u64(cur, "width") { .Some(v) if v > 0 => v.to_u32(), _ => 1920 }
             let h = match opt_u64(cur, "height") { .Some(v) if v > 0 => v.to_u32(), _ => 1080 }
             let refresh = match opt_u64(cur, "refresh") { .Some(v) if v > 0 => v.to_u32() * 1000, _ => 60000 }
-            state.outputs.list.push(artery.state.outputs.OutputInfo { name, width: w, height: h, refresh_mhz: refresh })
+            let next_x: i32 = 0
+            for i in 0..state.outputs.list.len() {
+                let lr = state.outputs.list[i].logical_rect()
+                let right = lr.x + lr.width
+                if right > next_x {
+                    next_x = right
+                }
+            }
+            state.outputs.list.push(artery.state.outputs.OutputInfo { name, width: w, height: h, x: next_x, refresh_mhz: refresh })
             // Hotplug transition path for cm_auto_hdr.
             state.auto_hdr_pending = true
             state.needs_render = true
+            broadcast_output_layout(mut state)
         }
         "output.configure" => {
             let name = match opt_str(cur, "name") {
@@ -119,6 +141,7 @@ pub fn dispatch(
             }
             state.auto_hdr_pending = true
             state.needs_render = true
+            broadcast_output_layout(mut state)
         }
         _ => {}
     }

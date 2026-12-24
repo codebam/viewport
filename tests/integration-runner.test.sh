@@ -147,18 +147,13 @@ status_of() {
 	echo "ok: $what"
 }
 
-mkdir -p "$work/stub-unshare" "$work/stub-id" "$work/stub-dbus" "$work/nocargo"
+mkdir -p "$work/stub-unshare" "$work/stub-id" "$work/stub-dbus"
 printf '#!/bin/sh\nexit 1\n' >"$work/stub-unshare/unshare"
 printf '#!/bin/sh\necho 424242\n' >"$work/stub-id/id"
 printf '#!/bin/sh\nexit 0\n' >"$work/stub-dbus/dbus-run-session"
 printf '#!/bin/sh\nexit 0\n' >"$work/stub-dbus/gdbus"
 chmod +x "$work/stub-unshare/unshare" "$work/stub-id/id" \
 	"$work/stub-dbus/dbus-run-session" "$work/stub-dbus/gdbus"
-for tool in python3 grep; do
-	if path=$(command -v "$tool"); then
-		ln -s "$path" "$work/nocargo/$tool"
-	fi
-done
 
 status_of 77 "virtual-monitors skips a missing userns capability outside strict mode" \
 	env -u CI -u VIEWPORT_STRICT_TESTS PATH="$work/stub-unshare:$PATH" "$bash_bin" \
@@ -172,18 +167,12 @@ status_of 77 "stall-watch skips a missing runtime dir outside strict mode" \
 status_of 1 "stall-watch fails a missing runtime dir under CI" \
 	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/stub-id:$PATH" "$bash_bin" \
 	"$root/tests/stall-watch.test.sh"
-status_of 77 "servo-compile-policy skips a missing cargo outside strict mode" \
-	env -u CI -u VIEWPORT_STRICT_TESTS PATH="$work/nocargo" "$bash_bin" \
-	"$root/tests/servo-compile-policy.test.sh"
-status_of 1 "servo-compile-policy fails a missing cargo under CI" \
-	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/nocargo" "$bash_bin" \
-	"$root/tests/servo-compile-policy.test.sh"
+status_of 0 "zero-rust-policy passes on the Blood workspace" \
+	"$bash_bin" "$root/tests/zero-rust-policy.test.sh"
 status_of 1 "virtual-monitors fails an empty PATH under CI" \
 	env -i CI=1 PATH=/nonexistent-tools "$bash_bin" "$root/tests/virtual-monitors.test.sh"
 status_of 1 "stall-watch fails an empty PATH under CI" \
 	env -i CI=1 PATH=/nonexistent-tools "$bash_bin" "$root/tests/stall-watch.test.sh"
-status_of 1 "servo-compile-policy fails an empty PATH under CI" \
-	env -i CI=1 PATH=/nonexistent-tools "$bash_bin" "$root/tests/servo-compile-policy.test.sh"
 status_of 1 "inhibit fails a missing holder under CI" \
 	env -u CI -u VIEWPORT_STRICT_TESTS CI=1 PATH="$work/stub-dbus:$PATH" "$bash_bin" \
 	"$root/tests/inhibit.test.sh" "$exe_bin" /nonexistent-holder

@@ -42,7 +42,7 @@ pub fn ProtocolHandlers.dispatch(
     if h.xdg.handle_event(ev, mut space) { return true }
     if h.layer.handle_event(ev, mut space) { return true }
     if h.session_lock.handle_event(ev, mut space) { return true }
-    if h.screencopy.handle_event(ev, space) { return true }
+    if h.screencopy.handle_event_with_toplevels(ev, space, h.foreign_toplevel) { return true }
     if h.color.handle_event(ev) { return true }
     if h.bg_effect.handle_event(ev) { return true }
     if h.output_mgmt.handle_event(ev, mut space) { return true }

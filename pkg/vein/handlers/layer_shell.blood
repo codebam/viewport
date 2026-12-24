@@ -101,7 +101,6 @@ pub fn LayerShellState.handle_event(
                 last_serial: 0u32,
                 acked_serial: 0u32,
             })
-            s.configure_output(mut space, target_out)
         } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SHELL_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }

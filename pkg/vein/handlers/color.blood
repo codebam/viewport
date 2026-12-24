@@ -169,17 +169,32 @@ pub fn ColorState.advertise_manager(obj_id: u64) needs { vein.VeinSys } {
         vein.wl.post_event(obj_id, vein.proto.EV_WP_COLOR_MANAGER_V1_SUPPORTED_FEATURE, [vein.wl.RawArg.uint(f)], [])
     }
 
-    let tfs: [u32; 7] = [
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB,
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_SRGB,
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
-        vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
-    ]
-    for tf in tfs {
-        vein.wl.post_event(obj_id, vein.proto.EV_WP_COLOR_MANAGER_V1_SUPPORTED_TF_NAMED, [vein.wl.RawArg.uint(tf)], [])
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    if ver >= 2u32 {
+        let tfs: [u32; 6] = [
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
+        ]
+        for tf in tfs {
+            vein.wl.post_event(obj_id, vein.proto.EV_WP_COLOR_MANAGER_V1_SUPPORTED_TF_NAMED, [vein.wl.RawArg.uint(tf)], [])
+        }
+    } else {
+        let tfs: [u32; 7] = [
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_SRGB,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+            vein.proto.ENUM_WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
+        ]
+        for tf in tfs {
+            vein.wl.post_event(obj_id, vein.proto.EV_WP_COLOR_MANAGER_V1_SUPPORTED_TF_NAMED, [vein.wl.RawArg.uint(tf)], [])
+        }
     }
 
     let prims: [u32; 5] = [
@@ -257,7 +272,16 @@ pub fn ColorState.validate_surface_commit(mut s: ColorState, surface_id: u64, bu
 }
 
 priv fn ColorState.emit_ready(mut s: ColorState, obj_id: u64, identity: u32) needs { vein.VeinSys } {
-    vein.wl.post_event(obj_id, vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_READY, [vein.wl.RawArg.uint(identity)], [])
+    if vein.VeinSys.wl_obj_version(obj_id) >= 2u32 {
+        vein.wl.post_event(
+            obj_id,
+            vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_READY2,
+            [vein.wl.RawArg.uint(0u32), vein.wl.RawArg.uint(identity)],
+            [],
+        )
+    } else {
+        vein.wl.post_event(obj_id, vein.proto.EV_WP_IMAGE_DESCRIPTION_V1_READY, [vein.wl.RawArg.uint(identity)], [])
+    }
 }
 
 pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
@@ -549,9 +573,18 @@ pub fn ColorState.handle_event(mut s: ColorState, ev: vein.wl.WlEvent) -> bool n
                 }
             }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_SET_CHROMA_LOCATION {
+            let loc = r.args[0].u
+            if loc > vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_CHROMA_LOCATION_TYPE_3 {
+                s.record_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_CHROMA_LOCATION,
+                    "unsupported chroma location",
+                )
+                return true
+            }
             for i in 0..s.repr_surfaces.len() {
                 if s.repr_surfaces[i].obj_id == r.obj_id {
-                    s.repr_surfaces[i].chroma_location = r.args[0].u
+                    s.repr_surfaces[i].chroma_location = loc
                 }
             }
         } else if r.opcode == vein.proto.REQ_WP_COLOR_REPRESENTATION_SURFACE_V1_DESTROY {

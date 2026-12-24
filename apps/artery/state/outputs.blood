@@ -176,6 +176,7 @@ pub fn plan_auto_hdr(
 pub struct OutputManager {
     pub list: Vec<OutputInfo> = []
     pub provisional: Vec<ProvisionalChange> = []
+    pub revert_ms: u64 = PROVISIONAL_REVERT_MS
     pub adaptive_sync: bool = false
     pub cm_auto_hdr: bool = true
     pub auto_hdr_tracked: Map<str, u32> = Map.new()
@@ -226,7 +227,7 @@ pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now
     r#self.provisional.push(ProvisionalChange {
         output_name: name.clone(),
         previous: snap,
-        deadline_ms: now_ms + PROVISIONAL_REVERT_MS,
+        deadline_ms: now_ms + r#self.revert_ms,
     })
 }
 
@@ -234,7 +235,7 @@ pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
     let keep: Vec<ProvisionalChange> = []
     let confirmed: bool = false
     for i in 0..r#self.provisional.len() {
-        if r#self.provisional[i].output_name == name {
+        if name.is_empty() || r#self.provisional[i].output_name == name {
             confirmed = true
         } else {
             keep.push(r#self.provisional[i].clone())
@@ -249,8 +250,8 @@ pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
     let reverted: bool = false
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
-        if p.output_name == name {
-            if r#self.find_index(name) is .Some(idx) {
+        if name.is_empty() || p.output_name == name {
+            if r#self.find_index(p.output_name) is .Some(idx) {
                 r#self.list[idx].width = p.previous.width
                 r#self.list[idx].height = p.previous.height
                 r#self.list[idx].refresh_mhz = p.previous.refresh_mhz

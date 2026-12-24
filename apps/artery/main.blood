@@ -10,7 +10,7 @@ pub struct CliOpt {
     pub what: str
 }
 
-pub const OPTIONS: [CliOpt; 26] = [
+pub const OPTIONS: [CliOpt; 29] = [
     CliOpt { flag: "--drm", value: "", what: "take the screens and seat (DRM/KMS session from TTY)" },
     CliOpt { flag: "--nested", value: "", what: "run nested under the active Wayland/X11 session" },
     CliOpt { flag: "--winit", value: "", what: "alias for --nested" },
@@ -18,12 +18,14 @@ pub const OPTIONS: [CliOpt; 26] = [
     CliOpt { flag: "--width", value: "N", what: "headless output width (default 1920)" },
     CliOpt { flag: "--height", value: "N", what: "headless output height (default 1080)" },
     CliOpt { flag: "--config", value: "PATH", what: "explicit config file path" },
+    CliOpt { flag: "-c", value: "PATH", what: "alias for --config" },
     CliOpt { flag: "--layout", value: "NAME", what: "built-in or extension layout name" },
     CliOpt { flag: "--renderer", value: "NAME", what: "vulkan or gles, over $$ARTERY_RENDERER" },
     CliOpt { flag: "--pixel-format", value: "N", what: "scanout bits per channel: 8, 10 or auto" },
     CliOpt { flag: "--gpu", value: "PATH", what: "render GPU selector substring" },
     CliOpt { flag: "--cross-gpu", value: "MODE", what: "cross-GPU dmabuf mode: native or portable" },
-    CliOpt { flag: "--shell-backend", value: "NAME", what: "shell backend (gtk, wpe, cef, chromium, servoshell)" },
+    CliOpt { flag: "--shell-backend", value: "NAME", what: "shell backend (gtk, wpe, cef, chromium, servoshell, none)" },
+    CliOpt { flag: "--no-shell", value: "", what: "run without launching an out-of-process shell" },
     CliOpt { flag: "--url", value: "URL", what: "shell URL instead of bundled desktop" },
     CliOpt { flag: "--url-span", value: "", what: "span custom URL across all monitors" },
     CliOpt { flag: "--watch-shell", value: "", what: "reload shell when its files change" },
@@ -33,6 +35,7 @@ pub const OPTIONS: [CliOpt; 26] = [
     CliOpt { flag: "--wallpaper-mode", value: "NAME", what: "fill, fit, stretch, center or tile" },
     CliOpt { flag: "--socket", value: "PATH", what: "control socket path" },
     CliOpt { flag: "--exit-after", value: "SECS", what: "stop compositor after SECS seconds" },
+    CliOpt { flag: "--timeout", value: "SECS", what: "first-frame timeout (seconds, accepted for compatibility)" },
     CliOpt { flag: "--debug", value: "", what: "enable debug logging" },
     CliOpt { flag: "--trace", value: "", what: "enable trace logging" },
     CliOpt { flag: "--mcp", value: "", what: "run persistent stdio MCP server against running socket" },
@@ -63,6 +66,7 @@ pub struct LaunchOptions {
     pub gpu: Option<str> = .None
     pub cross_gpu: Option<str> = .None
     pub shell_backend: Option<str> = .None
+    pub no_shell: bool = false
     pub url: Option<str> = .None
     pub url_span: bool = false
     pub watch_shell: bool = false
@@ -71,6 +75,7 @@ pub struct LaunchOptions {
     pub wallpaper_mode: Option<str> = .None
     pub socket_path: Option<str> = .None
     pub exit_after_secs: Option<u64> = .None
+    pub timeout_secs: Option<u64> = .None
     pub log_level: LogLevel = .Info
     pub mcp_mode: bool = false
 }
@@ -160,13 +165,14 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
                 }
                 opts.height = n.to_u32()
             }
-            "--config" => opts.config_path = val
+            "--config" | "-c" => opts.config_path = val
             "--layout" => opts.layout = val
             "--renderer" => opts.renderer = val
             "--pixel-format" => opts.pixel_format = val
             "--gpu" => opts.gpu = val
             "--cross-gpu" => opts.cross_gpu = val
             "--shell-backend" => opts.shell_backend = val
+            "--no-shell" => opts.no_shell = true
             "--url" => opts.url = val
             "--url-span" => opts.url_span = true
             "--watch-shell" => opts.watch_shell = true
@@ -181,6 +187,13 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
                 }
                 opts.exit_after_secs = .Some(secs)
             }
+            "--timeout" => {
+                let s = val ?? "0"
+                let secs = std.num.parse_u64(s) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --timeout: $s")
+                }
+                opts.timeout_secs = .Some(secs)
+            }
             "--debug" => opts.log_level = .Debug
             "--trace" => opts.log_level = .Trace
             "--mcp" => opts.mcp_mode = true
@@ -192,7 +205,7 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
     }
 }
 
-priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
+priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
             print_help()
@@ -248,10 +261,18 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     let state = artery.state.ArteryState.new(opts.width, opts.height)
     artery.apply.config.apply_config(mut state, cfg)
+    if std.sys.Env.var("VIEWPORT_OUTPUT_REVERT_SECS") is .Some(rs) {
+        let secs = std.num.parse_f64(rs) catch { std.Malformed { .. } => 0.0 }
+        if secs > 0.0 && !secs.is_nan() {
+            state.outputs.revert_ms = (secs * 1000.0).round().to_u64()
+        }
+    }
     if opts.layout is .Some(l) {
         state.active_layout = l
     }
-    if opts.shell_backend is .Some(b) {
+    if opts.no_shell {
+        state.shell.set_backend_name("none")
+    } else if opts.shell_backend is .Some(b) {
         state.shell.set_backend_name(b)
     }
     if opts.watch_config {
@@ -260,26 +281,74 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
     }
 
+    // Create live Wayland display, wl_shm, all globals, and epoll EventLoop.
+    let is_headless = opts.backend == .Headless
+    let rt = match artery.runtime.ArteryRuntime.create(opts.width, opts.height, is_headless, opts.url.clone()) {
+        .Ok(r) => r
+        .Err(e) => {
+            artery.sys.log_err("artery: $e")
+            return 1
+        }
+    }
+    let _ = provide { std.mem.Arena } {
+        let cwd = std.ffi.CStr.from_str(rt.socket_name) catch { std.Malformed { .. } => c"" }
+        artery.sys.ArterySys.setenv(c"WAYLAND_DISPLAY", cwd)
+    }
+
+    // Start XWayland BEFORE announcing sockets so clients never race or time out
+    // against Xwayland's startup handshake.
+    rt.try_start_xwayland()
+
     let sock: Option<str> = match opts.socket_path {
         .Some(p) => Option<str>.Some(p.clone())
         .None => artery.ipc.server.default_socket_path()
     }
+    let bound_sock = ""
     if sock is .Some(sp) {
         match state.ipc.listen(sp) {
             .Ok(_) => {
+                bound_sock = sp.clone()
+                rt.attach_ipc_fd(state.ipc.listen_fd)
                 let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"ARTERY_SOCKET", csp) }
                 let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"VIEWPORT_SOCKET", csp) }
+                let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"VIEWPORT_IPC_SOCKET", csp) }
             }
             .Err(e) => {
-                std.sys.Stdio.eprintln("artery: failed to bind control socket $sp: $e")
+                artery.sys.log_err("artery: failed to bind control socket $sp: $e")
+                rt.shutdown(mut state)
                 return 1
+            }
+        }
+    }
+    state.ipc.configure_trust_exe(std.sys.Env.var("VIEWPORT_IPC_TRUST_EXE"))
+
+    // Announce WAYLAND_DISPLAY in the exact shape integration tests grep for.
+    artery.sys.log_err("artery $VERSION on WAYLAND_DISPLAY=${rt.socket_name} (zero-Rust Blood)")
+
+    if opts.watch_shell {
+        if opts.url is .Some(u) {
+            rt.start_shell_watch(mut state, u)
+        }
+    }
+
+    // Connect session D-Bus when DBUS_SESSION_BUS_ADDRESS is set (fail-soft).
+    rt.try_connect_dbus()
+
+    // Launch out-of-process shell when VIEWPORT_SHELL_BIN is set and shell is not disabled.
+    if !opts.no_shell && state.shell.backend != .None {
+        if std.sys.Env.var("VIEWPORT_SHELL_BIN") is .Some(shell_bin) {
+            if !shell_bin.is_empty() && !bound_sock.is_empty() {
+                let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+                let _ = rt.spawn_shell_if_configured(mut state, shell_bin, bound_sock, runtime_dir)
             }
         }
     }
 
     let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    let last_vblank_ms: u64 = start_ms
     loop {
-        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        let now_ns = artery.sys.ArterySys.monotonic_ns()
+        let now_ms = now_ns / 1_000_000
         let elapsed_ms = now_ms - start_ms
         if opts.exit_after_secs is .Some(limit_s) {
             if elapsed_ms >= limit_s * 1000 {
@@ -289,12 +358,62 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if state.quit_requested {
             break
         }
-        let pending = state.ipc.accept_and_read(16)
+
+        let loop_events = rt.event_loop.poll(16i32) catch {
+            _ => []
+        }
+        for i in 0..loop_events.len() {
+            let lev = loop_events[i]
+            if lev.kind is .Signal {
+                // Only quit on SIGTERM (15) or SIGINT (2); never quit on SIGCHLD (17) or SIGUSR1 (10)!
+                if lev.signal_no == 15i32 || lev.signal_no == 2i32 {
+                    state.quit_requested = true
+                    break
+                }
+            }
+        }
+        if state.quit_requested {
+            break
+        }
+
+        // Dispatch Wayland display events + screencopy readback.
+        rt.dispatch_wayland_events(mut state, now_ns)
+        if now_ms >= last_vblank_ms + 16u64 {
+            last_vblank_ms = now_ms
+            rt.flush_frame_callbacks(now_ms)
+        }
+
+        // Dispatch IPC control socket accepts/reads/writes.
+        let pending = state.ipc.accept_and_read(0)
         for i in 0..pending.len() {
             let pair = pending[i]
             artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+            if pair.1.contains("\"workspace.list\"") {
+                rt.apply_workspace_list(pair.1)
+            }
         }
         state.ipc.flush_and_reap(now_ms)
+
+        // Poll XWayland WM events if running.
+        if rt.x11wm.is_some() {
+            let taken = rt.x11wm.clone()
+            rt.x11wm = .None
+            if taken is .Some(wm_inner) {
+                let wm = wm_inner.clone()
+                let _ = wm.poll_events()
+                rt.x11wm = .Some(move wm)
+            }
+            rt.sync_x11_views(mut state, now_ms)
+        }
+
+        // Poll D-Bus session events if connected.
+        if rt.dbus_session is .Some(dc) {
+            let _ = dc.dispatch(0i32)
+        }
+
+        // Poll --watch-shell debounced reload.
+        rt.poll_shell_watch(mut state, now_ms)
+
         state.tick_housekeeping(now_ms)
         if state.auto_hdr_pending {
             state.sync_auto_hdr()
@@ -306,7 +425,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
     }
 
-    state.ipc.shutdown()
+    rt.shutdown(mut state)
     0
 }
 
@@ -315,7 +434,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 /// - Always exits via `ArterySys.exit_now(code)` to skip glibc atexit handlers
 ///   that abort WebKit/WPE when destroyed on the main thread.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { artery.sys.ArterySys } {
+    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "msg" {
             let code = artery.msg.run_main(args[1..])

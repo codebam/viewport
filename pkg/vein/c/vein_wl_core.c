@@ -28,6 +28,15 @@ typedef struct {
     uint32_t payload_len;
 } QueuedWlEvent;
 
+#define MAX_DISPATCH_TL_SNAPS 64u
+
+typedef struct {
+    uint64_t win_id;
+    char     app_id[256];
+    char     title[256];
+    uint8_t  in_use;
+} ToplevelSnap;
+
 typedef struct {
     struct wl_display *wl;
     struct wl_event_loop *loop;
@@ -40,6 +49,10 @@ typedef struct {
     uint32_t q_tail;
     uint32_t q_cap;
     uint32_t q_count;
+    int32_t  out_w;
+    int32_t  out_h;
+    int32_t  out_refresh_mhz;
+    ToplevelSnap snaps[MAX_DISPATCH_TL_SNAPS];
 } DispSlot;
 
 typedef struct {
@@ -63,6 +76,8 @@ typedef struct {
     uint32_t gen;
     uint8_t  in_use;
     uint8_t  suppress_destroy_ev;
+    uint64_t window_id;
+    uint32_t tl_state_mask;
 } ObjSlot;
 
 typedef struct {
@@ -218,6 +233,8 @@ static void on_obj_destroy(struct wl_listener *listener, void *data) {
     os->wl = NULL;
     os->in_use = 0;
     os->suppress_destroy_ev = 0;
+    os->window_id = 0;
+    os->tl_state_mask = 0;
     os->gen++;
 }
 
@@ -410,6 +427,54 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
     push_event(d, &ev, payload, payload_len);
     free(payload);
 
+    // Emit zwlr_foreign_toplevel_handle_v1 state + done synchronously so a
+    // client's pipelined `set_fullscreen` + `wl_display.sync` always observes
+    // the new state before its roundtrip returns.
+    // Emit synchronous replies for pipelined requests that Xwayland & clients wait on via roundtrip.
+    if (iface_idx == VEIN_IFACE_zxdg_output_manager_v1 && opcode == 1u && ev.new_obj_id != 0u) {
+        ObjSlot *xos = get_obj(ev.new_obj_id);
+        if (xos && xos->wl) {
+            int32_t ow = d->out_w > 0 ? d->out_w : 1920;
+            int32_t oh = d->out_h > 0 ? d->out_h : 1080;
+            uint32_t xover = (uint32_t)wl_resource_get_version(xos->wl);
+            wl_resource_post_event(xos->wl, 0u, 0, 0);        // logical_position
+            wl_resource_post_event(xos->wl, 1u, ow, oh);      // logical_size
+            if (xover >= 2u) {
+                wl_resource_post_event(xos->wl, 3u, "HEADLESS-1");      // name
+                wl_resource_post_event(xos->wl, 4u, "Headless Output"); // description
+            }
+            wl_resource_post_event(xos->wl, 2u);              // done
+        }
+    } else if (iface_idx == VEIN_IFACE_zwp_linux_dmabuf_v1 && (opcode == 2u || opcode == 3u) && ev.new_obj_id != 0u) {
+        ObjSlot *fbs = get_obj(ev.new_obj_id);
+        if (fbs && fbs->wl) {
+            wl_resource_post_event(fbs->wl, 0u); // done (no GPU device in headless -> immediate sw fallback)
+        }
+    }
+
+    if (iface_idx == VEIN_IFACE_zwlr_foreign_toplevel_handle_v1) {
+        int state_changed = 0;
+        if (opcode == 0u) { os->tl_state_mask |= (1u << 0); state_changed = 1; }      // set_maximized
+        else if (opcode == 1u) { os->tl_state_mask &= ~(1u << 0); state_changed = 1; } // unset_maximized
+        else if (opcode == 2u) { os->tl_state_mask |= (1u << 1); os->tl_state_mask &= ~(1u << 2); state_changed = 1; } // set_minimized (clears activated)
+        else if (opcode == 3u) { os->tl_state_mask &= ~(1u << 1); state_changed = 1; } // unset_minimized
+        else if (opcode == 8u) { os->tl_state_mask |= (1u << 3); state_changed = 1; }  // set_fullscreen
+        else if (opcode == 9u) { os->tl_state_mask &= ~(1u << 3); state_changed = 1; } // unset_fullscreen
+        if (state_changed) {
+            uint32_t vals[4];
+            size_t nvals = 0;
+            for (uint32_t bit = 0; bit < 4; bit++) {
+                if (os->tl_state_mask & (1u << bit)) vals[nvals++] = bit;
+            }
+            struct wl_array st_arr;
+            st_arr.data = vals;
+            st_arr.size = nvals * sizeof(uint32_t);
+            st_arr.alloc = st_arr.size;
+            wl_resource_post_event(res, 4u, &st_arr); // state
+            wl_resource_post_event(res, 5u);          // done
+        }
+    }
+
     if (meta->is_destructor) {
         wl_resource_destroy(res);
     }
@@ -461,6 +526,84 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
 
     uint64_t cid = make_handle(cs->gen, (uint32_t)(cs - g_clients));
     uint64_t oid = alloc_obj_slot(gs->disp_idx, cid, gs->iface_idx, res);
+
+    // Emit static bind-time advertisements synchronously inside on_global_bind so
+    // a client's pipelined `wl_registry.bind` + `wl_display.sync` roundtrip always
+    // receives all advertisements BEFORE `wl_callback.done`.
+    DispSlot *disp = &g_disps[gs->disp_idx];
+    if (gs->iface_idx == VEIN_IFACE_wl_seat) {
+        wl_resource_post_event(res, 0u, 3u); // capabilities: POINTER | KEYBOARD
+        if (bound_ver >= 2u) {
+            wl_resource_post_event(res, 1u, "seat0");
+        }
+    } else if (gs->iface_idx == VEIN_IFACE_wl_output) {
+        int32_t ow = disp->out_w > 0 ? disp->out_w : 1920;
+        int32_t oh = disp->out_h > 0 ? disp->out_h : 1080;
+        int32_t oref = disp->out_refresh_mhz > 0 ? disp->out_refresh_mhz : 60000;
+        wl_resource_post_event(res, 0u, 0, 0, 508, 286, 0, "Artery", "Headless Output", 0);
+        wl_resource_post_event(res, 1u, 3u, ow, oh, oref);
+        if (bound_ver >= 2u) wl_resource_post_event(res, 3u, 1);
+        if (bound_ver >= 4u) {
+            wl_resource_post_event(res, 4u, "HEADLESS-1");
+            wl_resource_post_event(res, 5u, "Headless Output");
+        }
+        if (bound_ver >= 2u) wl_resource_post_event(res, 2u);
+    } else if (gs->iface_idx == VEIN_IFACE_ext_background_effect_manager_v1) {
+        wl_resource_post_event(res, 0u, 1u); // CAPABILITY_BLUR
+        return;
+    } else if (gs->iface_idx == VEIN_IFACE_wp_color_representation_manager_v1) {
+        wl_resource_post_event(res, 0u, 0u); // PREMULTIPLIED_ELECTRICAL
+        const uint32_t matrices[3] = { 2u, 4u, 6u }; // BT709, BT601, BT2020
+        for (int mi = 0; mi < 3; mi++) {
+            wl_resource_post_event(res, 1u, matrices[mi], 1u); // FULL
+            wl_resource_post_event(res, 1u, matrices[mi], 2u); // LIMITED
+        }
+        wl_resource_post_event(res, 2u); // done
+        return;
+    } else if (gs->iface_idx == VEIN_IFACE_wp_color_manager_v1) {
+        wl_resource_post_event(res, 0u, 0u); // perceptual
+        wl_resource_post_event(res, 0u, 1u); // relative
+        wl_resource_post_event(res, 0u, 3u); // absolute
+        const uint32_t feats[5] = { 1u, 4u, 6u, 7u, 8u }; // parametric, set_luminances, extended_target_volume, windows_scrgb, windows_bt2100
+        for (int fi = 0; fi < 5; fi++) wl_resource_post_event(res, 1u, feats[fi]);
+        if (bound_ver >= 2u) {
+            const uint32_t tfs[6] = { 14u, 5u, 2u, 1u, 11u, 13u }; // compound_power_2_4, ext_linear, gamma22, bt1886, st2084_pq, hlg
+            for (int ti = 0; ti < 6; ti++) wl_resource_post_event(res, 2u, tfs[ti]);
+        } else {
+            const uint32_t tfs[7] = { 9u, 10u, 5u, 2u, 1u, 11u, 13u }; // srgb, ext_srgb, ext_linear, gamma22, bt1886, st2084_pq, hlg
+            for (int ti = 0; ti < 7; ti++) wl_resource_post_event(res, 2u, tfs[ti]);
+        }
+        const uint32_t prims[5] = { 1u, 6u, 9u, 8u, 10u }; // srgb, bt2020, display_p3, dci_p3, adobe_rgb
+        for (int pi = 0; pi < 5; pi++) wl_resource_post_event(res, 3u, prims[pi]);
+        wl_resource_post_event(res, 4u); // done
+        return;
+    } else if (gs->iface_idx == VEIN_IFACE_org_kde_kwin_server_decoration_manager) {
+        wl_resource_post_event(res, 0u, 2u); // SERVER
+        return;
+    } else if (gs->iface_idx == VEIN_IFACE_xdg_toplevel_icon_manager_v1) {
+        wl_resource_post_event(res, 0u, 32);
+        wl_resource_post_event(res, 0u, 64);
+        wl_resource_post_event(res, 1u); // done
+        return;
+    } else if (gs->iface_idx == VEIN_IFACE_ext_foreign_toplevel_list_v1) {
+        for (uint32_t si = 0; si < MAX_DISPATCH_TL_SNAPS; si++) {
+            if (!disp->snaps[si].in_use) continue;
+            struct wl_resource *h = wl_resource_create(
+                client, vein_wl_ifaces[VEIN_IFACE_ext_foreign_toplevel_handle_v1].iface, 1, 0);
+            if (!h) continue;
+            uint64_t h_oid = alloc_obj_slot(gs->disp_idx, cid, VEIN_IFACE_ext_foreign_toplevel_handle_v1, h);
+            ObjSlot *hos = get_obj(h_oid);
+            if (hos) hos->window_id = disp->snaps[si].win_id;
+            wl_resource_post_event(res, 0u, h); // toplevel
+            char idbuf[64];
+            snprintf(idbuf, sizeof(idbuf), "vein-tl-%llu", (unsigned long long)disp->snaps[si].win_id);
+            wl_resource_post_event(h, 2u, disp->snaps[si].title);  // title
+            wl_resource_post_event(h, 3u, disp->snaps[si].app_id); // app_id
+            wl_resource_post_event(h, 4u, idbuf);                  // identifier
+            wl_resource_post_event(h, 1u);                         // done
+        }
+        return;
+    }
 
     VeinWlEvent ev = {0};
     ev.kind = VEIN_WL_EV_GLOBAL_BIND;
@@ -614,6 +757,50 @@ void vein_wl_global_destroy(uint64_t disp_id, uint32_t global_id) {
         gs->wl = NULL;
         gs->in_use = 0;
     }
+}
+
+void vein_wl_set_default_output(uint64_t disp_id, int32_t width, int32_t height, int32_t refresh_mhz) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return;
+    d->out_w = width;
+    d->out_h = height;
+    d->out_refresh_mhz = refresh_mhz;
+}
+
+void vein_wl_upsert_toplevel_snap(uint64_t disp_id, uint64_t win_id, const char *app_id, const char *title) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || win_id == 0) return;
+    int free_idx = -1;
+    for (uint32_t i = 0; i < MAX_DISPATCH_TL_SNAPS; i++) {
+        if (d->snaps[i].in_use && d->snaps[i].win_id == win_id) {
+            snprintf(d->snaps[i].app_id, sizeof(d->snaps[i].app_id), "%s", app_id ? app_id : "");
+            snprintf(d->snaps[i].title, sizeof(d->snaps[i].title), "%s", title ? title : "");
+            return;
+        }
+        if (!d->snaps[i].in_use && free_idx < 0) free_idx = (int)i;
+    }
+    if (free_idx >= 0) {
+        d->snaps[free_idx].in_use = 1;
+        d->snaps[free_idx].win_id = win_id;
+        snprintf(d->snaps[free_idx].app_id, sizeof(d->snaps[free_idx].app_id), "%s", app_id ? app_id : "");
+        snprintf(d->snaps[free_idx].title, sizeof(d->snaps[free_idx].title), "%s", title ? title : "");
+    }
+}
+
+void vein_wl_remove_toplevel_snap(uint64_t disp_id, uint64_t win_id) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return;
+    for (uint32_t i = 0; i < MAX_DISPATCH_TL_SNAPS; i++) {
+        if (d->snaps[i].in_use && d->snaps[i].win_id == win_id) {
+            d->snaps[i].in_use = 0;
+            d->snaps[i].win_id = 0;
+        }
+    }
+}
+
+uint64_t vein_wl_obj_window_id(uint64_t obj_id) {
+    ObjSlot *os = get_obj(obj_id);
+    return os ? os->window_id : 0u;
 }
 
 int32_t vein_wl_dispatch_once(uint64_t disp_id, int32_t timeout_ms) {
@@ -805,6 +992,68 @@ int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst
     g_shm_active = 1;
     if (sigsetjmp(g_shm_jmp, 1) == 0) {
         memcpy(dst, data, (size_t)total);
+    } else {
+        faulted = 1;
+    }
+    g_shm_active = 0;
+    sigaction(SIGBUS, &old_sa, NULL);
+    wl_shm_buffer_end_access(shm);
+    return faulted ? -6 : 0;
+}
+
+int32_t vein_wl_shm_write_buffer(uint64_t buffer_obj_id, const uint8_t *src, size_t src_len,
+                                 uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+                                 int32_t reg_x, int32_t reg_y) {
+    ObjSlot *os = get_obj(buffer_obj_id);
+    if (!os || !os->wl || !src) return -1;
+    struct wl_shm_buffer *shm = wl_shm_buffer_get(os->wl);
+    if (!shm) return -2;
+
+    int32_t w = wl_shm_buffer_get_width(shm);
+    int32_t h = wl_shm_buffer_get_height(shm);
+    int32_t stride = wl_shm_buffer_get_stride(shm);
+    if (w <= 0 || h <= 0 || stride <= 0) return -3;
+
+    wl_shm_buffer_begin_access(shm);
+    uint8_t *data = (uint8_t *)wl_shm_buffer_get_data(shm);
+    if (!data) {
+        wl_shm_buffer_end_access(shm);
+        return -5;
+    }
+
+    struct sigaction sa = {0}, old_sa = {0};
+    sa.sa_handler = vein_shm_sigbus_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &old_sa);
+
+    int faulted = 0;
+    g_shm_active = 1;
+    if (sigsetjmp(g_shm_jmp, 1) == 0) {
+        for (int32_t row = 0; row < h; row++) {
+            uint8_t *dst_row = data + (size_t)row * (size_t)stride;
+            int32_t sy = reg_y + row;
+            if (sy < 0 || (uint32_t)sy >= src_h) {
+                memset(dst_row, 0, (size_t)w * 4u);
+                continue;
+            }
+            for (int32_t col = 0; col < w; col++) {
+                int32_t sx = reg_x + col;
+                uint8_t *dp = dst_row + (size_t)col * 4u;
+                if (sx < 0 || (uint32_t)sx >= src_w) {
+                    dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0xffu;
+                } else {
+                    size_t soff = (size_t)sy * (size_t)src_stride + (size_t)sx * 4u;
+                    if (soff + 4u <= src_len) {
+                        dp[0] = src[soff + 0];
+                        dp[1] = src[soff + 1];
+                        dp[2] = src[soff + 2];
+                        dp[3] = src[soff + 3];
+                    } else {
+                        dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0xffu;
+                    }
+                }
+            }
+        }
     } else {
         faulted = 1;
     }

@@ -124,7 +124,7 @@ assert "hello" not in grown, grown
 # The other half of the contract: the fields the harness reads are the fields
 # the compositor writes. Both sides are in this tree, so a rename that only
 # touches one of them is caught here rather than on a TTY.
-source = (root / "crates/viewport/src/state.rs").read_text()
+source = (root / "apps/artery/state/shell_lifecycle.blood").read_text()
 assert module.PACING_MARKER in source, "the compositor stopped writing the marker"
 for key in expected:
     assert f"{key}=" in source, f"the compositor no longer writes {key}="

@@ -325,6 +325,9 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         }
         wm.windows[idx].mapped = true
         let _ = VeinXwaylandSys.wm_map_window(wm.handle, ev.window)
+        if !wm.windows[idx].override_redirect {
+            wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+        }
     } else if ev.kind == X11_EV_CONFIGURE_REQUEST {
         let idx = wm.ensure_window(ev.window)
         let mask = ev.value_mask
@@ -388,6 +391,17 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
                 wm.windows[idx].state_flags ^= flag
             }
             let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
+        } else {
+            // _NET_ACTIVE_WINDOW moves input focus to the requesting window.
+            let atom_active = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE)
+            if ev.atom != atom_active && ev.window != 0u32 {
+                for i in 0..wm.windows.len() {
+                    if wm.windows[i].x11_win == ev.window && wm.windows[i].mapped && !wm.windows[i].override_redirect {
+                        wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                        break
+                    }
+                }
+            }
         }
     } else if ev.kind == X11_EV_UNMAP_NOTIFY {
         for i in 0..wm.windows.len() {

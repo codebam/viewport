@@ -54,8 +54,8 @@ failures=0
 for phrase in \
 	'trusting that executable' \
 	'release builds never trust'; do
-	if ! grep -q "$phrase" "$root/crates/viewport/src/ipc.rs"; then
-		echo "FAIL: crates/viewport/src/ipc.rs no longer logs '$phrase'" >&2
+	if ! grep -q "$phrase" "$root/apps/artery/ipc/server.blood"; then
+		echo "FAIL: apps/artery/ipc/server.blood no longer logs '$phrase'" >&2
 		failures=$((failures + 1))
 	fi
 done

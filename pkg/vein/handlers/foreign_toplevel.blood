@@ -85,6 +85,14 @@ pub fn ForeignToplevelState.sync_window_to_handle(handle_obj: u64, is_ext: bool,
     }
 }
 
+pub fn ForeignToplevelState.notify_window_changed(s: ForeignToplevelState, w: vein.desktop.Window) needs { vein.VeinSys } {
+    for h in s.handles {
+        if h.window_id == w.id {
+            ForeignToplevelState.sync_window_to_handle(h.obj_id, h.is_ext, w)
+        }
+    }
+}
+
 pub fn ForeignToplevelState.handle_event(
     mut s: ForeignToplevelState,
     ev: vein.wl.WlEvent,
@@ -154,18 +162,19 @@ pub fn ForeignToplevelState.handle_event(
         for h in s.handles {
             if h.obj_id == r.obj_id {
                 let wid = h.window_id
+                let changed = false
                 if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MAXIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = true } }
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = true; changed = true } }
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MAXIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = false } }
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = false; changed = true } }
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MINIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = true } }
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = true; space.windows[i].activated = false; changed = true } }
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MINIMIZED {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = false } }
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = false; changed = true } }
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_FULLSCREEN {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = true } }
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = true; changed = true } }
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_FULLSCREEN {
-                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = false } }
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = false; changed = true } }
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ACTIVATE {
                     space.raise_window(wid)
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSE {
@@ -174,6 +183,13 @@ pub fn ForeignToplevelState.handle_event(
                 } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DESTROY {
                     s.handles.retain { x => x.obj_id != r.obj_id }
                     vein.wl.destroy_resource(r.obj_id)
+                }
+                if changed {
+                    for i in 0..space.windows.len() {
+                        if space.windows[i].id == wid {
+                            s.notify_window_changed(space.windows[i])
+                        }
+                    }
                 }
                 return true
             }

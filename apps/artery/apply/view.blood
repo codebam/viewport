@@ -33,7 +33,7 @@ priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
 
 /// Apply `view.layout` (coalesced: defers restack until `ipc.settle.settle()`).
 /// Sets `auto_hdr_pending` (transition path: `view.layout`).
-pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, now_ms: u64) {
+pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, now_ms: u64) needs { artery.sys.ArterySys } {
     let id = match opt_u64(cur, "id") {
         .Some(v) => v.to_u32()
         .None => return,
@@ -75,6 +75,10 @@ pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, n
     state.auto_hdr_pending = true
     state.restack_pending = true
     state.needs_render = true
+    let r = state.views.items[idx].box_rect
+    let sx = if r.x >= 0 { "+${r.x}" } else { "${r.x}" }
+    let sy = if r.y >= 0 { "+${r.y}" } else { "${r.y}" }
+    artery.sys.log_err("view $id: placed at ${r.width}x${r.height}$sx$sy")
 }
 
 pub fn dispatch(

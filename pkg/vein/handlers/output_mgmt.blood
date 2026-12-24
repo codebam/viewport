@@ -33,6 +33,7 @@ pub struct OutputMgmtState {
     pub config_serial: u32
     pub headless: bool
     pub gamma_size: u32
+    pub managers: Vec<u64>
     pub configs: Vec<OutputConfigRecord>
     pub powers: Vec<OutputPowerRecord>
     pub gammas: Vec<GammaControlRecord>
@@ -44,6 +45,7 @@ pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
         config_serial: 1u32,
         headless,
         gamma_size: 256u32,
+        managers: [],
         configs: [],
         powers: [],
         gammas: [],
@@ -142,6 +144,7 @@ pub fn OutputMgmtState.handle_event(
 
     if r.kind == vein.wl.EV_GLOBAL_BIND {
         if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1 {
+            s.managers.push(r.obj_id)
             s.advertise_heads(r.obj_id, r.client_id, space)
             return true
         } else if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_DEVICE_V1 {
@@ -206,8 +209,13 @@ pub fn OutputMgmtState.handle_event(
                     } else {
                         if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY {
                             s.config_serial += 1u32
+                            vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
+                            for m in s.managers {
+                                vein.wl.post_event(m, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_DONE, [vein.wl.RawArg.uint(s.config_serial)], [])
+                            }
+                        } else {
+                            vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
                         }
-                        vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
                     }
                 } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_DESTROY {
                     s.configs.retain { c => c.obj_id != r.obj_id }

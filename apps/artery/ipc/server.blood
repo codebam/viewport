@@ -22,7 +22,8 @@ pub struct IpcClient {
     pub dead: bool = false
 }
 
-/// Default control socket path: `$XDG_RUNTIME_DIR/artery-$WAYLAND_DISPLAY.sock`.
+/// Default control socket path: `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock`.
+/// Matches integration test harness expectations while `msg/socket.blood` discovers both `artery-*.sock` and `viewport-*.sock`.
 pub fn default_socket_path() -> Option<str> needs { std.sys.Env } {
     let runtime = match std.sys.Env.var("XDG_RUNTIME_DIR") {
         .Some(d) if !d.is_empty() => d
@@ -30,7 +31,31 @@ pub fn default_socket_path() -> Option<str> needs { std.sys.Env } {
     }
     let disp = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
     let d = if disp.is_empty() { "wayland-0" } else { disp }
-    .Some(std.path.join(runtime, "artery-$d.sock"))
+    .Some(std.path.join(runtime, "viewport-$d.sock"))
+}
+
+/// Resolve `VIEWPORT_IPC_TRUST_EXE` for the control socket.
+/// Release builds refuse the variable outright so no env-var escape hatch ships.
+pub fn configured_trust_exe(value: Option<str>, debug_build: bool) -> Option<str> needs { artery.sys.ArterySys } {
+    if !debug_build {
+        if value is .Some(p) {
+            if !p.is_empty() {
+                artery.sys.log_err("VIEWPORT_IPC_TRUST_EXE=$p: refused — release builds never trust an extra executable on the control socket; build a debug binary to use it")
+            }
+        }
+        return .None
+    }
+    let raw = match value {
+        .Some(p) if !p.is_empty() => p
+        _ => return .None,
+    }
+    match artery.sys.resolve_realpath(raw) {
+        .Some(resolved) => {
+            artery.sys.log_err("VIEWPORT_IPC_TRUST_EXE=$resolved: trusting that executable on the control socket (debug build only)")
+            .Some(resolved)
+        }
+        .None => .None,
+    }
 }
 
 /// Nonblocking UNIX control socket server (`0600`, `SO_PEERCRED` trust classification).
@@ -38,6 +63,7 @@ pub struct IpcServer {
     pub listen_fd: i32 = -1
     pub socket_path: Option<str> = .None
     pub self_exe: Option<str> = .None
+    pub trust_exe: Option<str> = .None
     pub shell_pid: i32 = -1
     pub next_client_id: u64 = 1
     pub clients: Vec<IpcClient> = []
@@ -45,6 +71,11 @@ pub struct IpcServer {
 
 pub fn IpcServer.new() -> IpcServer {
     IpcServer {}
+}
+
+pub fn IpcServer.configure_trust_exe(mut r#self: IpcServer, value: Option<str>) needs { artery.sys.ArterySys } {
+    let is_debug = artery.sys.ArterySys.is_debug_build() != 0
+    r#self.trust_exe = configured_trust_exe(value, is_debug)
 }
 
 pub fn IpcServer.listen(mut r#self: IpcServer, path: str) -> Result<(), str> needs { artery.sys.ArterySys } {
@@ -55,6 +86,7 @@ pub fn IpcServer.listen(mut r#self: IpcServer, path: str) -> Result<(), str> nee
     r#self.listen_fd = fd
     r#self.socket_path = .Some(path.clone())
     r#self.self_exe = artery.sys.read_self_exe()
+    artery.sys.log_err("control socket at $path")
     .Ok(())
 }
 
@@ -99,6 +131,10 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
             (.Some(a), .Some(b)) => a == b
             _ => false,
         }
+        let matches_trust = match (r#self.trust_exe, exe) {
+            (.Some(a), .Some(b)) => a == b
+            _ => false,
+        }
         let id = r#self.next_client_id
         r#self.next_client_id += 1
         r#self.clients.push(IpcClient {
@@ -106,7 +142,7 @@ pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.Artery
             fd,
             pid,
             exe,
-            trusted: is_shell || matches_self,
+            trusted: is_shell || matches_self || matches_trust,
             is_shell,
         })
     }
@@ -242,6 +278,8 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         if state.lock_power.locked {
             let _ = state.capture.reap_on_lock()
             state.input.release_grabs()
+            let gen = state.lock_power.lock_generation
+            state.ipc.broadcast("{\"type\":\"session.lock\",\"locked\":true,\"generation\":$gen,\"can_unlock\":true}", false)
         }
         state.needs_render = true
     } else if req_type == "session.lock.query" {
@@ -268,6 +306,8 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             let msg = v.message ?? "authentication failed"
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"session.unlock\",\"message\":\"$msg\"}")
         }
+    } else if req_type == "workspace.list" {
+        // Handled by ArteryRuntime after dispatch_line so ext-workspace-v1 updates live.
     } else if req_type == "quit" {
         state.quit_requested = true
     } else {

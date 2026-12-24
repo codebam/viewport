@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -686,6 +687,9 @@ int32_t artery_sys_spawn_child(
     }
 
     if (pid == 0) {
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
         /* Child process: unblock inherited socket fd and publish its number. */
         if (dup_fd >= 0) {
             int fl = fcntl(dup_fd, F_GETFD, 0);
@@ -782,5 +786,126 @@ void artery_sys_sleep_ms(uint32_t duration_ms) {
 
 void artery_sys_flush_stdio(void) {
     fflush(stdout);
+    fflush(stderr);
+}
+
+int32_t artery_sys_is_debug_build(void) {
+#ifdef ARTERY_RELEASE
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+int32_t artery_sys_realpath(const char *path, char *out_buf, size_t out_cap) {
+    if (!path || !path[0] || !out_buf || out_cap == 0) {
+        return -EINVAL;
+    }
+    char resolved[PATH_MAX];
+    const char *r = realpath(path, resolved);
+    if (!r) {
+        return -errno;
+    }
+    size_t len = strlen(r);
+    if (len >= out_cap) {
+        return -ENAMETOOLONG;
+    }
+    memcpy(out_buf, r, len + 1);
+    return (int32_t)len;
+}
+
+int32_t artery_sys_spawn_shell(
+    const char *exec_path,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *shell_url,
+    const char *runtime_dir,
+    int32_t wayland_fd_src,
+    int32_t *out_pid
+) {
+    if (!exec_path || !exec_path[0] || !out_pid) {
+        return -EINVAL;
+    }
+    int dup_fd = -1;
+    if (wayland_fd_src >= 0) {
+        dup_fd = fcntl(wayland_fd_src, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0) {
+            return -errno;
+        }
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        if (dup_fd >= 0) {
+            close(dup_fd);
+        }
+        return -err;
+    }
+    if (pid == 0) {
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        if (runtime_dir && runtime_dir[0]) {
+            setenv("XDG_RUNTIME_DIR", runtime_dir, 1);
+        }
+        if (wayland_display && wayland_display[0]) {
+            setenv("WAYLAND_DISPLAY", wayland_display, 1);
+        }
+        if (ipc_socket && ipc_socket[0]) {
+            setenv("VIEWPORT_IPC_SOCKET", ipc_socket, 1);
+            setenv("ARTERY_IPC_SOCKET", ipc_socket, 1);
+            setenv("VIEWPORT_SOCKET", ipc_socket, 1);
+            setenv("ARTERY_SOCKET", ipc_socket, 1);
+        }
+        if (shell_url && shell_url[0]) {
+            setenv("VIEWPORT_SHELL_URL", shell_url, 1);
+        }
+        setenv("GDK_BACKEND", "wayland", 1);
+        if (dup_fd >= 0) {
+            int fl = fcntl(dup_fd, F_GETFD, 0);
+            if (fl >= 0) {
+                fcntl(dup_fd, F_SETFD, fl & ~FD_CLOEXEC);
+            }
+            char fd_str[32];
+            snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
+            setenv("WAYLAND_SOCKET", fd_str, 1);
+        }
+        char *argv[] = { (char *)exec_path, NULL };
+        execvp(exec_path, argv);
+        _exit(127);
+    }
+    if (dup_fd >= 0) {
+        close(dup_fd);
+    }
+    *out_pid = (int32_t)pid;
+    return 0;
+}
+
+int32_t artery_sys_create_keymap_fd(const char *keymap_data, size_t len) {
+    if (!keymap_data || len == 0) {
+        return -EINVAL;
+    }
+    int fd = memfd_create("artery-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) {
+        return -errno;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, keymap_data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            close(fd);
+            return -err;
+        }
+        off += (size_t)n;
+    }
+    lseek(fd, 0, SEEK_SET);
+    return (int32_t)fd;
+}
+
+void artery_sys_eprint_raw(const char *msg, size_t len) {
+    if (!msg || len == 0) return;
+    fwrite(msg, 1, len, stderr);
     fflush(stderr);
 }

@@ -147,6 +147,7 @@ pub fn ArteryState.tick_housekeeping(mut r#self: ArteryState, now_ms: u64) needs
     if !reverted.is_empty() {
         r#self.auto_hdr_pending = true
         r#self.needs_render = true
+        artery.apply.output.broadcast_output_layout(mut r#self)
     }
     let _ = r#self.frame_clock.tick_barriers(now_ms)
     r#self.fade.prune(now_ms)

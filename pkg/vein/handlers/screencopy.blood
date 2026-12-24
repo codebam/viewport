@@ -139,6 +139,79 @@ priv fn ScreencopyState.emit_buffer_info(frame_obj: u64, w: u32, h: u32) needs {
     }
 }
 
+pub fn ScreencopyState.handle_event_with_toplevels(
+    mut s: ScreencopyState,
+    ev: vein.wl.WlEvent,
+    space: vein.desktop.Space,
+    ft: ForeignToplevelState,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind == vein.wl.EV_REQUEST && r.iface_idx == vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1 && r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION {
+        let src_id = r.args[1].obj_id
+        let opts = r.args[2].u
+        let w: u32 = 1920u32
+        let h: u32 = 1080u32
+        if space.outputs.len() > 0u64 {
+            let m = space.outputs[0].physical_mode()
+            w = std.num.max(m.width, 1i32).to_u32()
+            h = std.num.max(m.height, 1i32).to_u32()
+        }
+        for src in s.sources {
+            if src.obj_id == src_id && src.kind is .ForeignToplevel {
+                let target_win_id: u64 = 0u64
+                for fh in ft.handles {
+                    if fh.obj_id == src.target_id {
+                        target_win_id = fh.window_id
+                        break
+                    }
+                }
+                if target_win_id == 0u64 {
+                    target_win_id = vein.VeinSys.wl_obj_window_id(src.target_id)
+                }
+                if target_win_id != 0u64 {
+                    for win in space.windows {
+                        if win.id == target_win_id && win.geometry.width > 0i32 && win.geometry.height > 0i32 {
+                            w = win.geometry.width.to_u32()
+                            h = win.geometry.height.to_u32()
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+        s.sessions.push(CopyCaptureSession {
+            obj_id: r.new_obj_id,
+            source_obj_id: src_id,
+            paint_cursors: (opts & vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS) != 0u32,
+            width: w,
+            height: h,
+            active_frame: 0u64,
+        })
+        vein.wl.post_event(
+            r.new_obj_id,
+            vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_BUFFER_SIZE,
+            [vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h)],
+            [],
+        )
+        vein.wl.post_event(
+            r.new_obj_id,
+            vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT,
+            [vein.wl.RawArg.uint(WL_SHM_FORMAT_XRGB8888)],
+            [],
+        )
+        vein.wl.post_event(
+            r.new_obj_id,
+            vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT,
+            [vein.wl.RawArg.uint(WL_SHM_FORMAT_ARGB8888)],
+            [],
+        )
+        vein.wl.post_event(r.new_obj_id, vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE, [], [])
+        return true
+    }
+    s.handle_event(ev, space)
+}
+
 pub fn ScreencopyState.handle_event(
     mut s: ScreencopyState,
     ev: vein.wl.WlEvent,
@@ -251,6 +324,19 @@ pub fn ScreencopyState.handle_event(
                 let m = space.outputs[0].physical_mode()
                 w = std.num.max(m.width, 1i32).to_u32()
                 h = std.num.max(m.height, 1i32).to_u32()
+            }
+            for src in s.sources {
+                if src.obj_id == src_id && src.kind is .ForeignToplevel {
+                    // Caller-adjusted size can be stored in width/height when window handle maps to Space window.
+                    for win in space.windows {
+                        if win.id == src.target_id && win.geometry.width > 0i32 && win.geometry.height > 0i32 {
+                            w = win.geometry.width.to_u32()
+                            h = win.geometry.height.to_u32()
+                            break
+                        }
+                    }
+                    break
+                }
             }
             s.sessions.push(CopyCaptureSession {
                 obj_id: r.new_obj_id,

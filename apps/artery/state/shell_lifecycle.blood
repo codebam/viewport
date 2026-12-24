@@ -151,3 +151,27 @@ pub fn ShellLifecycle.poll_watch_changed(r#self: ShellLifecycle) -> bool needs {
     }
     artery.sys.ArterySys.inotify_drain(r#self.watch_fd) > 0
 }
+
+/// Format shell frame-pacing line matching the `scripts/bench-shell.py` contract.
+pub fn format_shell_pacing(
+    rate: f64,
+    painted: u64,
+    elapsed_s: f64,
+    window_ms: u64,
+    count: u64,
+    period_ms: f64,
+    gap_p50_ms: Option<f64>,
+    gap_p95_ms: Option<f64>,
+    gap_max_ms: Option<f64>,
+    hitches: u64,
+    stalls: u64
+) -> str {
+    match (gap_p50_ms, gap_p95_ms, gap_max_ms) {
+        (.Some(p50), .Some(p95), .Some(mx)) => {
+            "shell: $rate frames/s ($painted in ${elapsed_s}s) shell-pacing: window_ms=$window_ms count=$count period_ms=$period_ms gap_p50_ms=$p50 gap_p95_ms=$p95 gap_max_ms=$mx hitches=$hitches stalls=$stalls"
+        }
+        _ => {
+            "shell: $rate frames/s ($painted in ${elapsed_s}s) shell-pacing: window_ms=$window_ms count=$count period_ms=$period_ms"
+        }
+    }
+}

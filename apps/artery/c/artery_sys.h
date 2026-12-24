@@ -150,6 +150,32 @@ void artery_sys_sleep_ms(uint32_t duration_ms);
 /* Flush stdout and stderr. */
 void artery_sys_flush_stdio(void);
 
+/* Return 1 for debug/dev builds (honour VIEWPORT_IPC_TRUST_EXE), 0 for release builds. */
+int32_t artery_sys_is_debug_build(void);
+
+/* Canonicalize path via realpath(3). Returns length >= 0 or -errno. */
+int32_t artery_sys_realpath(const char *path, char *out_buf, size_t out_cap);
+
+/* Spawn an out-of-process shell executable with WAYLAND_DISPLAY / VIEWPORT_IPC_SOCKET
+ * / VIEWPORT_SHELL_URL / GDK_BACKEND=wayland and optional inherited WAYLAND_SOCKET fd.
+ * Writes child pid to *out_pid. Returns 0 on success or -errno. */
+int32_t artery_sys_spawn_shell(
+    const char *exec_path,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *shell_url,
+    const char *runtime_dir,
+    int32_t wayland_fd_src,
+    int32_t *out_pid
+);
+
+/* Create an in-memory memfd (sealed read-only after write) containing a minimal valid
+ * XKB keymap string for wl_keyboard.keymap. Returns fd >= 0 or -errno. */
+int32_t artery_sys_create_keymap_fd(const char *keymap_data, size_t len);
+
+/* Write formatted log line directly to stderr and flush immediately. */
+void artery_sys_eprint_raw(const char *msg, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -206,6 +206,58 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
         if read_opt_f64(op, "inactive") is .Some(inact) { cfg.opacity.inactive = inact }
         if read_opt_f64(op, "fullscreen") is .Some(fs) { cfg.opacity.fullscreen = fs }
     }
+    // Parse window rules array ("rules": [{ "app_id": ..., "capture": false, ... }]).
+    let rules_key = text.find("\"rules\"") catch { NotFound => text.len() }
+    if rules_key < text.len() {
+        let after_rk = text[rules_key..]
+        let br_open = after_rk.find("[") catch { NotFound => after_rk.len() }
+        if br_open < after_rk.len() {
+            let pos: u64 = rules_key + br_open + 1
+            loop {
+                if pos >= text.len() || cfg.rules.len() >= artery.config.rules.MAX_RULES { break }
+                let ch = text.byte(pos)
+                if ch == ']' { break }
+                if ch == '{' {
+                    let start = pos
+                    let depth: u64 = 0
+                    let end = start
+                    loop {
+                        if end >= text.len() { break }
+                        let c = text.byte(end)
+                        if c == '{' { depth += 1 }
+                        else if c == '}' {
+                            depth -= 1
+                            if depth == 0 { break }
+                        }
+                        end += 1
+                    }
+                    if end < text.len() && text.byte(end) == '}' {
+                        let obj_str = text[start..end + 1].clone()
+                        let oraw = std.bytes.of_str(obj_str)
+                        let rc = std.json.Cursor.new(oraw.view_of())
+                        let rule: artery.config.rules.WindowRule = artery.config.rules.WindowRule {}
+                        rule.app_id_pattern = read_opt_str(rc, "app_id")
+                        rule.title_pattern = read_opt_str(rc, "title")
+                        rule.capture_allowed = read_opt_bool(rc, "capture")
+                        rule.tearing = read_opt_bool(rc, "tearing")
+                        rule.blur = read_opt_bool(rc, "blur")
+                        rule.idle_inhibit = read_opt_bool(rc, "idle_inhibit")
+                        rule.confine_pointer = read_opt_bool(rc, "confine_pointer")
+                        rule.decorate = read_opt_bool(rc, "decorate")
+                        rule.floating = read_opt_bool(rc, "floating")
+                        if read_opt_f64(rc, "opacity") is .Some(rop) {
+                            rule.opacity = .Some(rop.to_f32())
+                        }
+                        cfg.rules.push(move rule)
+                        pos = end + 1
+                        continue
+                    }
+                    break
+                }
+                pos += 1
+            }
+        }
+    }
     .Ok(cfg)
 }
 

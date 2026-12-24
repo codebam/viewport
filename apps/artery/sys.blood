@@ -71,6 +71,40 @@ pub shareable extern service ArterySys {
     fn setenv(key: std.ffi.CStr, val: std.ffi.CStr) -> i32 = "artery_sys_setenv";
     fn sleep_ms(duration_ms: u32) = "artery_sys_sleep_ms";
     fn flush_stdio() = "artery_sys_flush_stdio";
+    fn is_debug_build() -> i32 = "artery_sys_is_debug_build";
+    fn realpath(path: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_realpath";
+    fn spawn_shell(
+        exec_path: std.ffi.CStr,
+        wayland_display: std.ffi.CStr,
+        ipc_socket: std.ffi.CStr,
+        shell_url: std.ffi.CStr,
+        runtime_dir: std.ffi.CStr,
+        wayland_fd_src: i32,
+        @ptr mut out_pid: [i32]
+    ) -> i32 = "artery_sys_spawn_shell";
+    fn create_keymap_fd(@ptr data: [u8], len: u64) -> i32 = "artery_sys_create_keymap_fd";
+    fn eprint_raw(@ptr msg: [u8], len: u64) = "artery_sys_eprint_raw";
+}
+
+/// Safe wrapper canonicalizing a path via realpath(3).
+pub fn resolve_realpath(path: str) -> Option<str> needs { ArterySys } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        ArterySys.realpath(cp, mut buf, 4096)
+    }
+    if n > 0 {
+        .Some(cbuf_to_str(buf[0..n.to_u64()]))
+    } else {
+        .None
+    }
+}
+
+/// Write a line to stderr and flush immediately so integration tests never stall waiting on logs.
+pub fn log_err(line: str) needs { ArterySys } {
+    let msg = if line.ends_with("\n") { line } else { "$line\n" }
+    let b = std.bytes.of_str(msg)
+    ArterySys.eprint_raw(b.view_of(), b.len())
 }
 
 /// Poll event mask bits matching artery_sys_fd_poll.
