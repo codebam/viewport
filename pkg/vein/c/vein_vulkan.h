@@ -93,3 +93,4 @@ int32_t  vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_syn
 
 // Staging readback
 int32_t  vein_vk_read_pixels(uint64_t ctx_id, uint64_t target_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_rgba, size_t out_cap);
+int32_t  vein_vk_read_pixels_bgra(uint64_t ctx_id, uint64_t target_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_bgra, size_t out_cap);

@@ -283,3 +283,14 @@ pub fn VulkanRenderer.read_pixels(r: VulkanRenderer, target_id: u64, x: i32, y: 
     }
     buf
 }
+
+pub fn VulkanRenderer.read_pixels_bgra_into(r: VulkanRenderer, target_id: u64, x: i32, y: i32, w: i32, h: i32, mut out_bgra: [u8]) -> i32 needs { VeinRenderSys } {
+    if w <= 0i32 || h <= 0i32 {
+        return -1i32
+    }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if out_bgra.len() < need {
+        return -1i32
+    }
+    VeinRenderSys.vk_read_pixels_bgra(r.handle, target_id, x, y, w, h, mut out_bgra, std.ffi.CSize.from_u64(need))
+}

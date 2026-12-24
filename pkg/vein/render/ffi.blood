@@ -199,6 +199,7 @@ pub shareable extern service VeinRenderSys {
     fn vk_capture_and_blur(ctx_id: u64, target_id: u64, x: f32, y: f32, w: f32, h: f32, alpha: f32, fb_w: i32, fb_h: i32) -> i32 = "vein_vk_capture_and_blur"
     fn vk_end_frame(ctx_id: u64, target_id: u64, wait_sync_fd: i32, mut out_signal_sync_fd: i32) -> i32 = "vein_vk_end_frame"
     fn vk_read_pixels(ctx_id: u64, target_id: u64, x: i32, y: i32, w: i32, h: i32, @ptr mut out_rgba: [u8], out_cap: std.ffi.CSize) -> i32 = "vein_vk_read_pixels"
+    fn vk_read_pixels_bgra(ctx_id: u64, target_id: u64, x: i32, y: i32, w: i32, h: i32, @ptr mut out_bgra: [u8], out_cap: std.ffi.CSize) -> i32 = "vein_vk_read_pixels_bgra"
 
     // Nested Wayland host client
     fn nested_create(title: std.ffi.CStr, width: i32, height: i32, inhibit_shortcuts: i32) -> u64 = "vein_nested_create"

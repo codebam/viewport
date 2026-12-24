@@ -153,6 +153,11 @@ typedef struct {
     VkYcbcrEntry ycbcr_cache[MAX_VK_YCBCR];
     VkTargetSlot targets[MAX_VK_TARGETS];
     VkTexSlot    texs[MAX_VK_TEXS];
+    VkBuffer     rb_buf;
+    VkDeviceMemory rb_mem;
+    void        *rb_mapped;
+    VkDeviceSize rb_cap;
+    int          rb_coherent;
 } VkCtx;
 
 static VkCtx g_vk_ctxs[MAX_VK_CTXS];
@@ -921,6 +926,15 @@ void vein_vk_destroy(uint64_t ctx_id) {
     vkDeviceWaitIdle(c->dev);
 
     vein_vk_clear_lut(ctx_id);
+
+    if (c->rb_mapped && c->rb_mem) {
+        vkUnmapMemory(c->dev, c->rb_mem);
+        c->rb_mapped = NULL;
+    }
+    if (c->rb_mem) { vkFreeMemory(c->dev, c->rb_mem, NULL); c->rb_mem = VK_NULL_HANDLE; }
+    if (c->rb_buf) { vkDestroyBuffer(c->dev, c->rb_buf, NULL); c->rb_buf = VK_NULL_HANDLE; }
+    c->rb_cap = 0;
+    c->rb_coherent = 0;
 
     for (uint32_t i = 0; i < MAX_VK_TEXS; i++) {
         if (c->texs[i].in_use) {
@@ -2466,16 +2480,102 @@ int32_t vein_vk_end_frame(uint64_t ctx_id, uint64_t target_id, int32_t wait_sync
     return rc;
 }
 
-int32_t vein_vk_read_pixels(uint64_t ctx_id, uint64_t target_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_rgba, size_t out_cap) {
+static int ensure_readback_buf(VkCtx *c, VkDeviceSize needed) {
+    if (c->rb_buf && c->rb_mem && c->rb_mapped && c->rb_cap >= needed) {
+        return 0;
+    }
+    if (c->rb_mapped && c->rb_mem) {
+        vkUnmapMemory(c->dev, c->rb_mem);
+        c->rb_mapped = NULL;
+    }
+    if (c->rb_mem) { vkFreeMemory(c->dev, c->rb_mem, NULL); c->rb_mem = VK_NULL_HANDLE; }
+    if (c->rb_buf) { vkDestroyBuffer(c->dev, c->rb_buf, NULL); c->rb_buf = VK_NULL_HANDLE; }
+    c->rb_cap = 0;
+    c->rb_coherent = 0;
+
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = needed;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(c->dev, &bci, NULL, &c->rb_buf) != VK_SUCCESS) {
+        c->rb_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->dev, c->rb_buf, &mr);
+    // Strongly prefer HOST_CACHED system RAM so CPU readback runs at ~30 GB/s instead of ~30 MB/s uncached WC BAR reads!
+    int coherent = 1;
+    uint32_t mt = find_mem_type(
+        c, mr.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+    );
+    if (mt == UINT32_MAX) {
+        mt = find_mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        coherent = 0;
+    }
+    if (mt == UINT32_MAX) {
+        mt = find_mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        coherent = 1;
+    }
+    if (mt == UINT32_MAX) {
+        vkDestroyBuffer(c->dev, c->rb_buf, NULL);
+        c->rb_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mt;
+    if (vkAllocateMemory(c->dev, &mai, NULL, &c->rb_mem) != VK_SUCCESS) {
+        vkDestroyBuffer(c->dev, c->rb_buf, NULL);
+        c->rb_buf = VK_NULL_HANDLE;
+        c->rb_mem = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (vkBindBufferMemory(c->dev, c->rb_buf, c->rb_mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(c->dev, c->rb_mem, NULL);
+        vkDestroyBuffer(c->dev, c->rb_buf, NULL);
+        c->rb_buf = VK_NULL_HANDLE;
+        c->rb_mem = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (vkMapMemory(c->dev, c->rb_mem, 0, VK_WHOLE_SIZE, 0, &c->rb_mapped) != VK_SUCCESS) {
+        vkFreeMemory(c->dev, c->rb_mem, NULL);
+        vkDestroyBuffer(c->dev, c->rb_buf, NULL);
+        c->rb_buf = VK_NULL_HANDLE;
+        c->rb_mem = VK_NULL_HANDLE;
+        c->rb_mapped = NULL;
+        return -1;
+    }
+    c->rb_cap = needed;
+    c->rb_coherent = coherent;
+    return 0;
+}
+
+static int32_t vein_vk_read_pixels_impl(
+    uint64_t ctx_id,
+    uint64_t target_id,
+    int32_t x,
+    int32_t y,
+    int32_t w,
+    int32_t h,
+    uint8_t *out_buf,
+    size_t out_cap,
+    int want_bgra
+) {
     VkCtx *c = get_vk(ctx_id);
     VkTargetSlot *t = get_target(c, target_id);
-    if (!c || !t || !out_rgba || w <= 0 || h <= 0) return -1;
+    if (!c || !t || !out_buf || w <= 0 || h <= 0) return -1;
+    if (x < 0 || y < 0 || x + w > t->width || y + h > t->height) return -1;
     size_t needed = (size_t)w * (size_t)h * 4u;
     if (out_cap < needed) return -1;
 
-    VkBuffer sb = VK_NULL_HANDLE;
-    VkDeviceMemory sm = VK_NULL_HANDLE;
-    if (create_staging_buf(c, (VkDeviceSize)needed, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &sb, &sm) != 0) return -1;
+    if (ensure_readback_buf(c, (VkDeviceSize)needed) != 0) return -1;
 
     VkImageLayout orig_layout = t->current_layout;
     if (orig_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -2488,58 +2588,86 @@ int32_t vein_vk_read_pixels(uint64_t ctx_id, uint64_t target_id, int32_t x, int3
         ? VK_ACCESS_MEMORY_READ_BIT
         : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
-    if (run_oneshot_begin(c) == 0) {
-        VkImageMemoryBarrier bar;
-        memset(&bar, 0, sizeof(bar));
-        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        bar.oldLayout = orig_layout;
-        bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        bar.srcAccessMask = orig_access;
-        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        bar.image = t->image;
-        bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        bar.subresourceRange.levelCount = 1;
-        bar.subresourceRange.layerCount = 1;
-        vkCmdPipelineBarrier(c->cmd_buf, orig_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
+    if (run_oneshot_begin(c) != 0) return -1;
+    VkImageMemoryBarrier bar;
+    memset(&bar, 0, sizeof(bar));
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.oldLayout = orig_layout;
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    bar.srcAccessMask = orig_access;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bar.image = t->image;
+    bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bar.subresourceRange.levelCount = 1;
+    bar.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(c->cmd_buf, orig_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &bar);
 
-        VkBufferImageCopy reg;
-        memset(&reg, 0, sizeof(reg));
-        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        reg.imageSubresource.layerCount = 1;
-        reg.imageOffset.x = x;
-        reg.imageOffset.y = y;
-        reg.imageExtent.width = (uint32_t)w;
-        reg.imageExtent.height = (uint32_t)h;
-        reg.imageExtent.depth = 1;
-        vkCmdCopyImageToBuffer(c->cmd_buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sb, 1, &reg);
+    VkBufferImageCopy reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.layerCount = 1;
+    reg.imageOffset.x = x;
+    reg.imageOffset.y = y;
+    reg.imageExtent.width = (uint32_t)w;
+    reg.imageExtent.height = (uint32_t)h;
+    reg.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(c->cmd_buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->rb_buf, 1, &reg);
 
-        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        bar.newLayout = orig_layout;
-        bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        bar.dstAccessMask = orig_access;
-        vkCmdPipelineBarrier(c->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, orig_stage, 0, 0, NULL, 0, NULL, 1, &bar);
-        run_oneshot_end(c);
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    bar.newLayout = orig_layout;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bar.dstAccessMask = orig_access;
+    VkBufferMemoryBarrier bbar;
+    memset(&bbar, 0, sizeof(bbar));
+    bbar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    bbar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bbar.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    bbar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bbar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bbar.buffer = c->rb_buf;
+    bbar.offset = 0;
+    bbar.size = (VkDeviceSize)needed;
+    vkCmdPipelineBarrier(
+        c->cmd_buf,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        orig_stage | VK_PIPELINE_STAGE_HOST_BIT,
+        0,
+        0, NULL,
+        1, &bbar,
+        1, &bar
+    );
+    run_oneshot_end(c);
+
+    if (!c->rb_coherent) {
+        VkMappedMemoryRange rng;
+        memset(&rng, 0, sizeof(rng));
+        rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = c->rb_mem;
+        rng.offset = 0;
+        rng.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(c->dev, 1, &rng);
     }
 
-    void *mapped = NULL;
-    int rc = -1;
-    if (vkMapMemory(c->dev, sm, 0, (VkDeviceSize)needed, 0, &mapped) == VK_SUCCESS) {
-        if (t->is_bgra) {
-            const uint8_t *src = (const uint8_t *)mapped;
-            size_t pixels = (size_t)w * (size_t)h;
-            for (size_t i = 0; i < pixels; i++) {
-                out_rgba[i * 4u + 0u] = src[i * 4u + 2u];
-                out_rgba[i * 4u + 1u] = src[i * 4u + 1u];
-                out_rgba[i * 4u + 2u] = src[i * 4u + 0u];
-                out_rgba[i * 4u + 3u] = src[i * 4u + 3u];
-            }
-        } else {
-            memcpy(out_rgba, mapped, needed);
+    int need_swizzle = (want_bgra != (t->is_bgra ? 1 : 0));
+    if (!need_swizzle) {
+        memcpy(out_buf, c->rb_mapped, needed);
+    } else {
+        const uint8_t *src = (const uint8_t *)c->rb_mapped;
+        size_t pixels = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < pixels; i++) {
+            out_buf[i * 4u + 0u] = src[i * 4u + 2u];
+            out_buf[i * 4u + 1u] = src[i * 4u + 1u];
+            out_buf[i * 4u + 2u] = src[i * 4u + 0u];
+            out_buf[i * 4u + 3u] = src[i * 4u + 3u];
         }
-        vkUnmapMemory(c->dev, sm);
-        rc = (int32_t)needed;
     }
-    vkFreeMemory(c->dev, sm, NULL);
-    vkDestroyBuffer(c->dev, sb, NULL);
-    return rc;
+    return (int32_t)needed;
+}
+
+int32_t vein_vk_read_pixels(uint64_t ctx_id, uint64_t target_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_rgba, size_t out_cap) {
+    return vein_vk_read_pixels_impl(ctx_id, target_id, x, y, w, h, out_rgba, out_cap, 0);
+}
+
+int32_t vein_vk_read_pixels_bgra(uint64_t ctx_id, uint64_t target_id, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out_bgra, size_t out_cap) {
+    return vein_vk_read_pixels_impl(ctx_id, target_id, x, y, w, h, out_bgra, out_cap, 1);
 }
