@@ -306,8 +306,16 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             let msg = v.message ?? "authentication failed"
             state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"session.unlock\",\"message\":\"$msg\"}")
         }
-    } else if req_type == "workspace.list" {
-        // Handled by ArteryRuntime after dispatch_line so ext-workspace-v1 updates live.
+    } else if req_type == "workspace.list"
+        || req_type == "clipboard.query"
+        || req_type == "clipboard.paste"
+        || req_type == "clipboard.forget"
+        || req_type == "input.pointer"
+        || req_type == "input.button"
+        || req_type == "input.key"
+        || req_type == "input.scroll"
+        || req_type == "shell.overlay" {
+        // Handled by ArteryRuntime after dispatch_line for live Wayland/XWayland state.
     } else if req_type == "quit" {
         state.quit_requested = true
     } else {

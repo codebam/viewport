@@ -47,7 +47,18 @@
 #define VEIN_ATOM_XSETTINGS_S0                  38u
 #define VEIN_ATOM_XSETTINGS_SETTINGS            39u
 #define VEIN_ATOM_NET_WM_NAME                   40u
-#define VEIN_ATOM_COUNT                         41u
+#define VEIN_ATOM_NET_ACTIVE_WINDOW             41u
+#define VEIN_ATOM_WM_CHANGE_STATE               42u
+#define VEIN_ATOM_WM_NAME                       43u
+#define VEIN_ATOM_WM_CLASS                      44u
+#define VEIN_ATOM_WM_NORMAL_HINTS               45u
+#define VEIN_ATOM_WM_TRANSIENT_FOR              46u
+#define VEIN_ATOM_GTK_FRAME_EXTENTS             47u
+#define VEIN_ATOM_TEXT_PLAIN                    48u
+#define VEIN_ATOM_TEXT_PLAIN_UTF8               49u
+#define VEIN_ATOM_STRING                        50u
+#define VEIN_ATOM_ATOM                          51u
+#define VEIN_ATOM_COUNT                         52u
 
 // _NET_WM_STATE bitmask flags
 #define VEIN_X11_STATE_MAXIMIZED_VERT 0x01u
@@ -73,6 +84,7 @@
 #define VEIN_X11_EV_SELECTION_CLEAR    12u
 #define VEIN_X11_EV_CREATE_NOTIFY      13u
 #define VEIN_X11_EV_ERROR              14u
+#define VEIN_X11_EV_XFIXES_SEL_NOTIFY  15u
 
 typedef struct {
     uint32_t kind;
@@ -118,6 +130,7 @@ uint64_t vein_xw_wm_connect(int32_t wm_fd);
 void     vein_xw_wm_disconnect(uint64_t wm_id);
 int32_t  vein_xw_wm_fd(uint64_t wm_id);
 uint32_t vein_xw_wm_root(uint64_t wm_id);
+uint32_t vein_xw_wm_window(uint64_t wm_id);
 uint32_t vein_xw_wm_atom(uint64_t wm_id, uint32_t atom_id);
 int32_t  vein_xw_wm_poll_event(uint64_t wm_id, VeinX11Event *out_ev);
 int32_t  vein_xw_wm_flush(uint64_t wm_id);
@@ -135,6 +148,22 @@ int32_t  vein_xw_wm_get_window_attrs(uint64_t wm_id, uint32_t win, int32_t *out_
 int32_t  vein_xw_wm_set_net_wm_state(uint64_t wm_id, uint32_t win, uint32_t flags);
 int32_t  vein_xw_wm_set_xsettings(uint64_t wm_id, const uint8_t *data, size_t data_len);
 int32_t  vein_xw_wm_set_selection_owner(uint64_t wm_id, uint32_t sel_atom_id, uint32_t time);
+int32_t  vein_xw_wm_clear_selection_owner(uint64_t wm_id, uint32_t sel_atom_id, uint32_t time);
+int32_t  vein_xw_wm_get_selection_owner(uint64_t wm_id, uint32_t sel_atom_id, uint32_t *out_owner);
 int32_t  vein_xw_wm_convert_selection(uint64_t wm_id, uint32_t sel_atom_id, uint32_t target_atom, uint32_t prop_atom, uint32_t time);
 int32_t  vein_xw_wm_change_property_bytes(uint64_t wm_id, uint32_t win, uint32_t prop_atom, uint32_t type_atom, const uint8_t *data, size_t data_len);
+int32_t  vein_xw_wm_change_property_atoms(uint64_t wm_id, uint32_t win, uint32_t prop_atom, const uint32_t *atoms, size_t count);
+int32_t  vein_xw_wm_change_property_u32(uint64_t wm_id, uint32_t win, uint32_t prop_atom, uint32_t type_atom, uint32_t val);
+int32_t  vein_xw_wm_delete_property(uint64_t wm_id, uint32_t win, uint32_t prop_atom);
+int32_t  vein_xw_wm_get_property_bytes(uint64_t wm_id, uint32_t win, uint32_t prop_atom, int32_t delete_prop, uint32_t *out_type, uint32_t *out_format, uint32_t *out_after, uint8_t *out_buf, size_t out_cap);
+int32_t  vein_xw_wm_get_property_atoms(uint64_t wm_id, uint32_t win, uint32_t prop_atom, uint32_t *out_atoms, size_t max_atoms);
 int32_t  vein_xw_wm_send_selection_notify(uint64_t wm_id, uint32_t requestor, uint32_t selection, uint32_t target, uint32_t property, uint32_t time);
+int32_t  vein_xw_wm_select_window_events(uint64_t wm_id, uint32_t win, uint32_t is_or);
+int32_t  vein_xw_wm_get_wm_class(uint64_t wm_id, uint32_t win, uint8_t *out_name, size_t name_cap, uint8_t *out_class, size_t class_cap);
+int32_t  vein_xw_wm_get_size_hints(uint64_t wm_id, uint32_t win, uint32_t *out_flags, int32_t *out_min_w, int32_t *out_min_h, int32_t *out_max_w, int32_t *out_max_h);
+int32_t  vein_xw_wm_get_transient_for(uint64_t wm_id, uint32_t win, uint32_t *out_parent);
+int32_t  vein_xw_wm_get_net_wm_state(uint64_t wm_id, uint32_t win, uint32_t *out_flags);
+int32_t  vein_xw_wm_get_window_type_floating(uint64_t wm_id, uint32_t win);
+int32_t  vein_xw_wm_get_fullscreen_monitors(uint64_t wm_id, uint32_t win, uint32_t *out_top, uint32_t *out_bottom, uint32_t *out_left, uint32_t *out_right);
+int32_t  vein_xw_wm_set_active_window(uint64_t wm_id, uint32_t win);
+int32_t  vein_xw_wm_warp_pointer(uint64_t wm_id, uint32_t win, int32_t x, int32_t y);

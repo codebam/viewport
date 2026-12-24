@@ -297,6 +297,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     // Start XWayland BEFORE announcing sockets so clients never race or time out
     // against Xwayland's startup handshake.
+    rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
 
     let sock: Option<str> = match opts.socket_path {
@@ -333,6 +334,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     // Connect session D-Bus when DBUS_SESSION_BUS_ADDRESS is set (fail-soft).
     rt.try_connect_dbus()
+    rt.init_dbus_portal()
 
     // Launch out-of-process shell when VIEWPORT_SHELL_BIN is set and shell is not disabled.
     if !opts.no_shell && state.shell.backend != .None {
@@ -391,8 +393,10 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             if pair.1.contains("\"workspace.list\"") {
                 rt.apply_workspace_list(pair.1)
             }
+            rt.handle_ipc_xwayland(mut state, pair.0, pair.1, now_ms)
         }
         state.ipc.flush_and_reap(now_ms)
+        rt.poll_xw_pending_reads(now_ms)
 
         // Poll XWayland WM events if running.
         if rt.x11wm.is_some() {
@@ -403,13 +407,12 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
                 let _ = wm.poll_events()
                 rt.x11wm = .Some(move wm)
             }
+            rt.sync_x11_selections()
             rt.sync_x11_views(mut state, now_ms)
         }
 
-        // Poll D-Bus session events if connected.
-        if rt.dbus_session is .Some(dc) {
-            let _ = dc.dispatch(0i32)
-        }
+        // Poll D-Bus session events + RemoteDesktop portal (fail-closed headless).
+        rt.poll_dbus_portal()
 
         // Poll --watch-shell debounced reload.
         rt.poll_shell_watch(mut state, now_ms)

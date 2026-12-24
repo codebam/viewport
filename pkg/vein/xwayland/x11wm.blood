@@ -7,18 +7,38 @@ pub enum FocusTarget {
     X11 { window: u32 }
 }
 
+pub const INCR_CHUNK_BYTES: u64 = 65536u64
+pub const SEL_MAX_BYTES: u64 = 4_194_304u64
+
 pub struct X11WindowState {
     pub x11_win: u32
     pub wl_surface_id: u64
     pub wl_surface_serial: u64
     pub title: str
+    pub app_id: str
+    pub wm_class: str
     pub x: i32
     pub y: i32
     pub width: i32
     pub height: i32
+    pub min_width: i32
+    pub min_height: i32
+    pub max_width: i32
+    pub max_height: i32
+    pub has_min_size: bool
+    pub has_max_size: bool
+    pub transient_for: u32
+    pub type_floating: bool
+    pub floating: bool
     pub override_redirect: bool
     pub mapped: bool
     pub state_flags: u32
+    pub fs_mon_top: u32
+    pub fs_mon_bottom: u32
+    pub fs_mon_left: u32
+    pub fs_mon_right: u32
+    pub has_fs_monitors: bool
+    pub restore_focus_pending: bool
 }
 
 pub fn X11WindowState.new(x11_win: u32) -> X11WindowState {
@@ -27,14 +47,43 @@ pub fn X11WindowState.new(x11_win: u32) -> X11WindowState {
         wl_surface_id: 0u64,
         wl_surface_serial: 0u64,
         title: "",
+        app_id: "",
+        wm_class: "",
         x: 0i32,
         y: 0i32,
         width: 1i32,
         height: 1i32,
+        min_width: 0i32,
+        min_height: 0i32,
+        max_width: 0i32,
+        max_height: 0i32,
+        has_min_size: false,
+        has_max_size: false,
+        transient_for: 0u32,
+        type_floating: false,
+        floating: false,
         override_redirect: false,
         mapped: false,
         state_flags: 0u32,
+        fs_mon_top: 0u32,
+        fs_mon_bottom: 0u32,
+        fs_mon_left: 0u32,
+        fs_mon_right: 0u32,
+        has_fs_monitors: false,
+        restore_focus_pending: false,
     }
+}
+
+pub fn compute_x11_floating(w: X11WindowState) -> bool {
+    if w.type_floating || w.transient_for != 0u32 {
+        return true
+    }
+    if w.has_min_size && w.has_max_size
+        && w.min_width > 0i32 && w.min_height > 0i32
+        && w.min_width == w.max_width && w.min_height == w.max_height {
+        return true
+    }
+    false
 }
 
 pub const XSETTINGS_TYPE_INT: u8 = 0u8
@@ -138,6 +187,27 @@ pub struct SelectionBridgeState {
     pub wayland_clipboard_mimes: Vec<str>
     pub wayland_primary_mimes: Vec<str>
     pub pending_wl_data_bytes: Vec<u8>
+    pub pending_wl_primary_bytes: Vec<u8>
+    pub x11_clipboard_owner: u32
+    pub x11_primary_owner: u32
+    pub x11_clipboard_bytes: Vec<u8>
+    pub x11_primary_bytes: Vec<u8>
+    pub x11_clipboard_mimes: Vec<str>
+    pub x11_primary_mimes: Vec<str>
+    pub x11_clipboard_changed: bool
+    pub x11_primary_changed: bool
+    pub x11_clipboard_cleared: bool
+    pub x11_primary_cleared: bool
+    pub incr_in_active: bool
+    pub incr_in_is_primary: bool
+    pub incr_in_prop: u32
+    pub incr_in_buf: Vec<u8>
+    pub incr_out_active: bool
+    pub incr_out_win: u32
+    pub incr_out_prop: u32
+    pub incr_out_type: u32
+    pub incr_out_bytes: Vec<u8>
+    pub incr_out_offset: u64
 }
 
 pub fn SelectionBridgeState.new() -> SelectionBridgeState {
@@ -147,21 +217,45 @@ pub fn SelectionBridgeState.new() -> SelectionBridgeState {
         wayland_clipboard_mimes: [],
         wayland_primary_mimes: [],
         pending_wl_data_bytes: [],
+        pending_wl_primary_bytes: [],
+        x11_clipboard_owner: 0u32,
+        x11_primary_owner: 0u32,
+        x11_clipboard_bytes: [],
+        x11_primary_bytes: [],
+        x11_clipboard_mimes: [],
+        x11_primary_mimes: [],
+        x11_clipboard_changed: false,
+        x11_primary_changed: false,
+        x11_clipboard_cleared: false,
+        x11_primary_cleared: false,
+        incr_in_active: false,
+        incr_in_is_primary: false,
+        incr_in_prop: 0u32,
+        incr_in_buf: [],
+        incr_out_active: false,
+        incr_out_win: 0u32,
+        incr_out_prop: 0u32,
+        incr_out_type: 0u32,
+        incr_out_bytes: [],
+        incr_out_offset: 0u64,
     }
 }
 
 pub struct X11Wm {
     pub handle: u64
     pub root: u32
+    pub wm_window: u32
     pub client_scale: i32
+    pub publish_xsettings: bool
     pub xsettings_serial: u32
     pub focus: FocusTarget
     pub keyboard_grabbed_win: u32
+    pub auto_focus_on_map: bool
     pub windows: Vec<X11WindowState>
     pub selection: SelectionBridgeState
 }
 
-pub fn X11Wm.connect(wm_fd: i32, client_scale: i32) -> Option<X11Wm> needs { VeinXwaylandSys } {
+pub fn X11Wm.connect_with_xsettings(wm_fd: i32, client_scale: i32, publish_xsettings: bool) -> Option<X11Wm> needs { VeinXwaylandSys } {
     let h = VeinXwaylandSys.wm_connect(wm_fd)
     if h == 0u64 {
         return .None
@@ -170,15 +264,24 @@ pub fn X11Wm.connect(wm_fd: i32, client_scale: i32) -> Option<X11Wm> needs { Vei
     let wm = X11Wm {
         handle: h,
         root: VeinXwaylandSys.wm_root(h),
+        wm_window: VeinXwaylandSys.wm_window(h),
         client_scale: sc,
+        publish_xsettings,
         xsettings_serial: 1u32,
         focus: .None,
         keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
         windows: [],
         selection: SelectionBridgeState.new(),
     }
-    wm.apply_xsettings()
+    if publish_xsettings {
+        wm.apply_xsettings()
+    }
     .Some(wm)
+}
+
+pub fn X11Wm.connect(wm_fd: i32, client_scale: i32) -> Option<X11Wm> needs { VeinXwaylandSys } {
+    X11Wm.connect_with_xsettings(wm_fd, client_scale, true)
 }
 
 pub fn X11Wm.disconnect(mut wm: X11Wm) needs { VeinXwaylandSys } {
@@ -201,7 +304,9 @@ pub fn X11Wm.apply_xsettings(mut wm: X11Wm) needs { VeinXwaylandSys } {
 pub fn X11Wm.set_client_scale(mut wm: X11Wm, scale: i32) needs { VeinXwaylandSys } {
     if scale > 0i32 {
         wm.client_scale = scale
-        wm.apply_xsettings()
+        if wm.publish_xsettings {
+            wm.apply_xsettings()
+        }
     }
 }
 
@@ -214,6 +319,127 @@ priv fn X11Wm.ensure_window(mut wm: X11Wm, x11_win: u32) -> u64 {
     let idx = wm.windows.len()
     wm.windows.push(X11WindowState.new(x11_win))
     idx
+}
+
+priv fn cbuf_utf8(buf: [u8], n_raw: i32) -> str {
+    if n_raw <= 0i32 {
+        return ""
+    }
+    let n = std.num.min(n_raw.to_u64(), buf.len())
+    let end = n
+    for i in 0..n {
+        if buf[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+pub fn X11Wm.refresh_window_title(mut wm: X11Wm, idx: u64) needs { VeinXwaylandSys } {
+    let win = wm.windows[idx].x11_win
+    let tbuf: Vec<u8> = std.Vec.filled(512u64, 0u8)
+    let tlen = VeinXwaylandSys.wm_get_property_text(wm.handle, win, ATOM_NET_WM_NAME, mut tbuf.slice_mut(0u64, 512u64), std.ffi.CSize.from_u64(512u64))
+    let net_title = cbuf_utf8(tbuf.view_of(), tlen)
+    if !net_title.is_empty() {
+        wm.windows[idx].title = net_title
+        return
+    }
+    let lbuf: Vec<u8> = std.Vec.filled(512u64, 0u8)
+    let llen = VeinXwaylandSys.wm_get_property_text(wm.handle, win, ATOM_WM_NAME, mut lbuf.slice_mut(0u64, 512u64), std.ffi.CSize.from_u64(512u64))
+    wm.windows[idx].title = cbuf_utf8(lbuf.view_of(), llen)
+}
+
+pub fn X11Wm.refresh_window_class(mut wm: X11Wm, idx: u64) needs { VeinXwaylandSys } {
+    let win = wm.windows[idx].x11_win
+    let nbuf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+    let cbuf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+    let rc = VeinXwaylandSys.wm_get_wm_class(
+        wm.handle,
+        win,
+        mut nbuf.slice_mut(0u64, 256u64),
+        std.ffi.CSize.from_u64(256u64),
+        mut cbuf.slice_mut(0u64, 256u64),
+        std.ffi.CSize.from_u64(256u64),
+    )
+    if rc >= 0i32 {
+        let inst = cbuf_utf8(nbuf.view_of(), 255i32)
+        let cls = cbuf_utf8(cbuf.view_of(), 255i32)
+        wm.windows[idx].wm_class = cls.clone()
+        wm.windows[idx].app_id = if !cls.is_empty() { cls } else { inst }
+    }
+}
+
+pub fn X11Wm.refresh_window_hints(mut wm: X11Wm, idx: u64) needs { VeinXwaylandSys } {
+    let win = wm.windows[idx].x11_win
+    let flags: u32 = 0u32
+    let min_w: i32 = 0i32
+    let min_h: i32 = 0i32
+    let max_w: i32 = 0i32
+    let max_h: i32 = 0i32
+    if VeinXwaylandSys.wm_get_size_hints(wm.handle, win, mut flags, mut min_w, mut min_h, mut max_w, mut max_h) == 0i32 {
+        wm.windows[idx].has_min_size = (flags & 1u32) != 0u32
+        wm.windows[idx].has_max_size = (flags & 2u32) != 0u32
+        wm.windows[idx].min_width = if wm.windows[idx].has_min_size && min_w > 0i32 {
+            scale_x11_size_to_logical(min_w.to_u32(), wm.client_scale).to_i32()
+        } else {
+            0i32
+        }
+        wm.windows[idx].min_height = if wm.windows[idx].has_min_size && min_h > 0i32 {
+            scale_x11_size_to_logical(min_h.to_u32(), wm.client_scale).to_i32()
+        } else {
+            0i32
+        }
+        wm.windows[idx].max_width = if wm.windows[idx].has_max_size && max_w > 0i32 {
+            scale_x11_size_to_logical(max_w.to_u32(), wm.client_scale).to_i32()
+        } else {
+            0i32
+        }
+        wm.windows[idx].max_height = if wm.windows[idx].has_max_size && max_h > 0i32 {
+            scale_x11_size_to_logical(max_h.to_u32(), wm.client_scale).to_i32()
+        } else {
+            0i32
+        }
+    }
+    let parent: u32 = 0u32
+    if VeinXwaylandSys.wm_get_transient_for(wm.handle, win, mut parent) == 0i32 {
+        wm.windows[idx].transient_for = parent
+    } else {
+        wm.windows[idx].transient_for = 0u32
+    }
+    wm.windows[idx].type_floating = VeinXwaylandSys.wm_get_window_type_floating(wm.handle, win) != 0i32
+    wm.windows[idx].floating = compute_x11_floating(wm.windows[idx])
+}
+
+pub fn X11Wm.refresh_window_state(mut wm: X11Wm, idx: u64) needs { VeinXwaylandSys } {
+    let win = wm.windows[idx].x11_win
+    let was_hidden = (wm.windows[idx].state_flags & X11_STATE_HIDDEN) != 0u32
+    let st: u32 = 0u32
+    if VeinXwaylandSys.wm_get_net_wm_state(wm.handle, win, mut st) == 0i32 {
+        wm.windows[idx].state_flags = st
+        let now_hidden = (st & X11_STATE_HIDDEN) != 0u32
+        if was_hidden && !now_hidden {
+            wm.windows[idx].restore_focus_pending = true
+        }
+    }
+}
+
+pub fn X11Wm.refresh_window_fs_monitors(mut wm: X11Wm, idx: u64) needs { VeinXwaylandSys } {
+    let win = wm.windows[idx].x11_win
+    let top: u32 = 0u32
+    let bot: u32 = 0u32
+    let left: u32 = 0u32
+    let right: u32 = 0u32
+    if VeinXwaylandSys.wm_get_fullscreen_monitors(wm.handle, win, mut top, mut bot, mut left, mut right) == 0i32 {
+        wm.windows[idx].fs_mon_top = top
+        wm.windows[idx].fs_mon_bottom = bot
+        wm.windows[idx].fs_mon_left = left
+        wm.windows[idx].fs_mon_right = right
+        wm.windows[idx].has_fs_monitors = true
+    }
 }
 
 pub fn X11Wm.set_focus(mut wm: X11Wm, target: FocusTarget, time: u32) needs { VeinXwaylandSys } {
@@ -232,9 +458,11 @@ pub fn X11Wm.set_focus(mut wm: X11Wm, target: FocusTarget, time: u32) needs { Ve
     match target {
         .X11 { window } => {
             let _ = VeinXwaylandSys.wm_set_focus(wm.handle, window, time)
+            let _ = VeinXwaylandSys.wm_set_active_window(wm.handle, window)
         },
         _ => {
             let _ = VeinXwaylandSys.wm_set_focus(wm.handle, 0u32, time)
+            let _ = VeinXwaylandSys.wm_set_active_window(wm.handle, 0u32)
         },
     }
 }
@@ -266,13 +494,151 @@ pub fn X11Wm.notify_wayland_clipboard(mut wm: X11Wm, mimes: Vec<str>, bytes: Vec
     wm.selection.wayland_clipboard_mimes = mimes.clone()
     wm.selection.pending_wl_data_bytes = bytes.clone()
     wm.selection.x11_owns_clipboard = false
-    let _ = VeinXwaylandSys.wm_set_selection_owner(wm.handle, ATOM_CLIPBOARD, time)
+    if bytes.is_empty() && mimes.is_empty() {
+        let _ = VeinXwaylandSys.wm_clear_selection_owner(wm.handle, ATOM_CLIPBOARD, time)
+    } else {
+        let _ = VeinXwaylandSys.wm_set_selection_owner(wm.handle, ATOM_CLIPBOARD, time)
+    }
 }
 
-pub fn X11Wm.notify_wayland_primary(mut wm: X11Wm, mimes: Vec<str>, time: u32) needs { VeinXwaylandSys } {
+pub fn X11Wm.clear_wayland_clipboard(mut wm: X11Wm, time: u32) needs { VeinXwaylandSys } {
+    wm.selection.wayland_clipboard_mimes = []
+    wm.selection.pending_wl_data_bytes = []
+    wm.selection.x11_owns_clipboard = false
+    wm.selection.x11_clipboard_owner = 0u32
+    let _ = VeinXwaylandSys.wm_clear_selection_owner(wm.handle, ATOM_CLIPBOARD, time)
+}
+
+pub fn X11Wm.notify_wayland_primary(mut wm: X11Wm, mimes: Vec<str>, bytes: Vec<u8>, time: u32) needs { VeinXwaylandSys } {
     wm.selection.wayland_primary_mimes = mimes.clone()
+    wm.selection.pending_wl_primary_bytes = bytes.clone()
     wm.selection.x11_owns_primary = false
-    let _ = VeinXwaylandSys.wm_set_selection_owner(wm.handle, ATOM_PRIMARY, time)
+    if bytes.is_empty() && mimes.is_empty() {
+        let _ = VeinXwaylandSys.wm_clear_selection_owner(wm.handle, ATOM_PRIMARY, time)
+    } else {
+        let _ = VeinXwaylandSys.wm_set_selection_owner(wm.handle, ATOM_PRIMARY, time)
+    }
+}
+
+priv fn X11Wm.finish_x11_selection_read(mut wm: X11Wm, is_primary: bool, move data: Vec<u8>) {
+    if is_primary {
+        wm.selection.x11_primary_bytes = move data
+        wm.selection.x11_primary_mimes = ["text/plain;charset=utf-8", "text/plain"]
+        wm.selection.x11_primary_changed = true
+        wm.selection.x11_primary_cleared = false
+    } else {
+        wm.selection.x11_clipboard_bytes = move data
+        wm.selection.x11_clipboard_mimes = ["text/plain;charset=utf-8", "text/plain"]
+        wm.selection.x11_clipboard_changed = true
+        wm.selection.x11_clipboard_cleared = false
+    }
+}
+
+priv fn X11Wm.read_selection_property(mut wm: X11Wm, sel_atom: u32, prop_atom: u32) needs { VeinXwaylandSys } {
+    let prim_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
+    let is_primary = sel_atom == prim_atom
+    let incr_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_INCR)
+    let buf: Vec<u8> = std.Vec.filled(INCR_CHUNK_BYTES, 0u8)
+    let ptype: u32 = 0u32
+    let pfmt: u32 = 0u32
+    let pafter: u32 = 0u32
+    let n = VeinXwaylandSys.wm_get_property_bytes(
+        wm.handle,
+        wm.wm_window,
+        prop_atom,
+        1i32,
+        mut ptype,
+        mut pfmt,
+        mut pafter,
+        mut buf.slice_mut(0u64, INCR_CHUNK_BYTES),
+        std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
+    )
+    if n < 0i32 {
+        return
+    }
+    if ptype == incr_atom {
+        wm.selection.incr_in_active = true
+        wm.selection.incr_in_is_primary = is_primary
+        wm.selection.incr_in_prop = prop_atom
+        wm.selection.incr_in_buf = []
+        return
+    }
+    if n == 0i32 {
+        return
+    }
+    let un = n.to_u64()
+    let data: Vec<u8> = []
+    for i in 0..un {
+        data.push(buf[i])
+    }
+    wm.finish_x11_selection_read(is_primary, move data)
+}
+
+priv fn X11Wm.handle_selection_request(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSys } {
+    let clip_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
+    let prim_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
+    let targets_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_TARGETS)
+    let utf8_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_UTF8_STRING)
+    let plain_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_TEXT_PLAIN)
+    let plain_utf8_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_TEXT_PLAIN_UTF8)
+    let str_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_STRING)
+    let incr_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_INCR)
+
+    let req_win = ev.parent
+    let sel = ev.atom
+    let target = ev.target
+    let prop = if ev.data0 != 0u32 { ev.data0 } else { target }
+    let time = ev.data1
+
+    let is_primary = sel == prim_atom
+    let is_clip = sel == clip_atom
+    if !is_primary && !is_clip {
+        let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, 0u32, time)
+        return
+    }
+    let data = if is_primary { wm.selection.pending_wl_primary_bytes.view_of() } else { wm.selection.pending_wl_data_bytes.view_of() }
+    let mimes_empty = if is_primary { wm.selection.wayland_primary_mimes.is_empty() } else { wm.selection.wayland_clipboard_mimes.is_empty() }
+    if data.len() == 0u64 && mimes_empty {
+        let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, 0u32, time)
+        return
+    }
+
+    if target == targets_atom {
+        let offered: [u32; 5] = [targets_atom, utf8_atom, plain_utf8_atom, plain_atom, str_atom]
+        let _ = VeinXwaylandSys.wm_change_property_atoms(wm.handle, req_win, prop, offered, std.ffi.CSize.from_u64(5u64))
+        let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, prop, time)
+        return
+    }
+
+    let is_text = target == utf8_atom || target == plain_utf8_atom || target == plain_atom || target == str_atom
+    if !is_text {
+        let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, 0u32, time)
+        return
+    }
+
+    if data.len() > INCR_CHUNK_BYTES {
+        // ICCCM INCR outgoing transfer
+        let _ = VeinXwaylandSys.wm_select_window_events(wm.handle, req_win, 1u32)
+        let _ = VeinXwaylandSys.wm_change_property_u32(wm.handle, req_win, prop, incr_atom, data.len().to_u32())
+        wm.selection.incr_out_active = true
+        wm.selection.incr_out_win = req_win
+        wm.selection.incr_out_prop = prop
+        wm.selection.incr_out_type = target
+        wm.selection.incr_out_bytes = data.to_vec()
+        wm.selection.incr_out_offset = 0u64
+        let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, prop, time)
+        return
+    }
+
+    let _ = VeinXwaylandSys.wm_change_property_bytes(
+        wm.handle,
+        req_win,
+        prop,
+        target,
+        data,
+        std.ffi.CSize.from_u64(data.len()),
+    )
+    let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, prop, time)
 }
 
 pub fn X11Wm.poll_events(mut wm: X11Wm) -> Vec<RawX11Event> needs { VeinXwaylandSys } {
@@ -289,12 +655,26 @@ pub fn X11Wm.poll_events(mut wm: X11Wm) -> Vec<RawX11Event> needs { VeinXwayland
 
 pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSys } {
     if ev.kind == X11_EV_CREATE_NOTIFY {
+        if ev.window == wm.root || ev.window == wm.wm_window {
+            return
+        }
         let idx = wm.ensure_window(ev.window)
         wm.windows[idx].x = scale_x11_to_logical(ev.x, wm.client_scale)
         wm.windows[idx].y = scale_x11_to_logical(ev.y, wm.client_scale)
         wm.windows[idx].width = scale_x11_size_to_logical(std.num.max(ev.width, 1i32).to_u32(), wm.client_scale).to_i32()
         wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(ev.height, 1i32).to_u32(), wm.client_scale).to_i32()
         wm.windows[idx].override_redirect = ev.override_redirect != 0u32
+        let _ = VeinXwaylandSys.wm_select_window_events(wm.handle, ev.window, ev.override_redirect)
+        if wm.windows[idx].override_redirect {
+            let sid: u32 = 0u32
+            if VeinXwaylandSys.wm_get_property_u32(wm.handle, ev.window, ATOM_WL_SURFACE_ID, mut sid) == 0i32 {
+                wm.windows[idx].wl_surface_id = sid.to_u64()
+            }
+            let sser: u64 = 0u64
+            if VeinXwaylandSys.wm_get_property_u64(wm.handle, ev.window, ATOM_WL_SURFACE_SERIAL, mut sser) == 0i32 {
+                wm.windows[idx].wl_surface_serial = sser
+            }
+        }
     } else if ev.kind == X11_EV_MAP_REQUEST {
         let idx = wm.ensure_window(ev.window)
         let x: i32 = 0i32
@@ -309,6 +689,7 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
             wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(h, 1i32).to_u32(), wm.client_scale).to_i32()
             wm.windows[idx].override_redirect = or_flag != 0u32
         }
+        let _ = VeinXwaylandSys.wm_select_window_events(wm.handle, ev.window, or_flag)
         let sid: u32 = 0u32
         if VeinXwaylandSys.wm_get_property_u32(wm.handle, ev.window, ATOM_WL_SURFACE_ID, mut sid) == 0i32 {
             wm.windows[idx].wl_surface_id = sid.to_u64()
@@ -317,15 +698,14 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         if VeinXwaylandSys.wm_get_property_u64(wm.handle, ev.window, ATOM_WL_SURFACE_SERIAL, mut sser) == 0i32 {
             wm.windows[idx].wl_surface_serial = sser
         }
-        let tbuf: Vec<u8> = std.Vec.filled(512u64, 0u8)
-        let tlen = VeinXwaylandSys.wm_get_property_text(wm.handle, ev.window, ATOM_NET_WM_NAME, mut tbuf.slice_mut(0u64, 512u64), std.ffi.CSize.from_u64(512u64))
-        if tlen > 0i32 {
-            let n = std.num.max(tlen.to_i64(), 0i64).to_u64()
-            wm.windows[idx].title = std.text.from_utf8_slice(tbuf.view_of()[0..n]) ?? ""
-        }
+        wm.refresh_window_title(idx)
+        wm.refresh_window_class(idx)
+        wm.refresh_window_hints(idx)
+        wm.refresh_window_state(idx)
+        wm.refresh_window_fs_monitors(idx)
         wm.windows[idx].mapped = true
         let _ = VeinXwaylandSys.wm_map_window(wm.handle, ev.window)
-        if !wm.windows[idx].override_redirect {
+        if !wm.windows[idx].override_redirect && wm.auto_focus_on_map {
             wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
         }
     } else if ev.kind == X11_EV_CONFIGURE_REQUEST {
@@ -341,17 +721,91 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(nh, 1i32).to_u32(), wm.client_scale).to_i32()
         let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, nx, ny, nw.to_u32(), nh.to_u32(), mask)
     } else if ev.kind == X11_EV_PROPERTY_NOTIFY {
-        let atom_name = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_NAME)
+        // Handle incoming INCR selection chunks on wm_window (XCB_PROPERTY_NEW_VALUE == 0)
+        if wm.selection.incr_in_active && ev.window == wm.wm_window && ev.atom == wm.selection.incr_in_prop && ev.data0 == 0u32 {
+            let cbuf: Vec<u8> = std.Vec.filled(INCR_CHUNK_BYTES, 0u8)
+            let ptype: u32 = 0u32
+            let pfmt: u32 = 0u32
+            let pafter: u32 = 0u32
+            let n = VeinXwaylandSys.wm_get_property_bytes(
+                wm.handle,
+                wm.wm_window,
+                ev.atom,
+                1i32,
+                mut ptype,
+                mut pfmt,
+                mut pafter,
+                mut cbuf.slice_mut(0u64, INCR_CHUNK_BYTES),
+                std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
+            )
+            if n <= 0i32 {
+                let done = wm.selection.incr_in_buf.clone()
+                let isp = wm.selection.incr_in_is_primary
+                wm.selection.incr_in_active = false
+                wm.selection.incr_in_buf = []
+                wm.finish_x11_selection_read(isp, move done)
+            } else {
+                let un = n.to_u64()
+                for i in 0..un {
+                    if wm.selection.incr_in_buf.len() < SEL_MAX_BYTES {
+                        wm.selection.incr_in_buf.push(cbuf[i])
+                    }
+                }
+            }
+            return
+        }
+        // Handle outgoing INCR selection chunks (XCB_PROPERTY_DELETE == 1)
+        if wm.selection.incr_out_active && ev.window == wm.selection.incr_out_win && ev.atom == wm.selection.incr_out_prop && ev.data0 == 1u32 {
+            let total = wm.selection.incr_out_bytes.len()
+            let off = wm.selection.incr_out_offset
+            if off >= total {
+                let empty: [u8; 0] = []
+                let _ = VeinXwaylandSys.wm_change_property_bytes(wm.handle, ev.window, ev.atom, wm.selection.incr_out_type, empty, std.ffi.CSize.from_u64(0u64))
+                wm.selection.incr_out_active = false
+                wm.selection.incr_out_bytes = []
+                wm.selection.incr_out_offset = 0u64
+            } else {
+                let end = std.num.min(off + INCR_CHUNK_BYTES, total)
+                let slice = wm.selection.incr_out_bytes.view_of()[off..end]
+                let _ = VeinXwaylandSys.wm_change_property_bytes(
+                    wm.handle,
+                    ev.window,
+                    ev.atom,
+                    wm.selection.incr_out_type,
+                    slice,
+                    std.ffi.CSize.from_u64(end - off),
+                )
+                wm.selection.incr_out_offset = end
+            }
+            return
+        }
+
+        let atom_net_name = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_NAME)
+        let atom_wm_name = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WM_NAME)
+        let atom_wm_class = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WM_CLASS)
+        let atom_hints = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WM_NORMAL_HINTS)
+        let atom_transient = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WM_TRANSIENT_FOR)
+        let atom_wtype = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_WINDOW_TYPE)
+        let atom_state = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE)
+        let atom_fs_mon = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_FULLSCREEN_MONITORS)
         let atom_sid = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WL_SURFACE_ID)
         let atom_ser = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WL_SURFACE_SERIAL)
-        if ev.atom == atom_name {
+
+        if ev.atom == atom_net_name || ev.atom == atom_wm_name {
             let idx = wm.ensure_window(ev.window)
-            let tbuf: Vec<u8> = std.Vec.filled(512u64, 0u8)
-            let tlen = VeinXwaylandSys.wm_get_property_text(wm.handle, ev.window, ATOM_NET_WM_NAME, mut tbuf.slice_mut(0u64, 512u64), std.ffi.CSize.from_u64(512u64))
-            if tlen > 0i32 {
-                let n = std.num.max(tlen.to_i64(), 0i64).to_u64()
-                wm.windows[idx].title = std.text.from_utf8_slice(tbuf.view_of()[0..n]) ?? ""
-            }
+            wm.refresh_window_title(idx)
+        } else if ev.atom == atom_wm_class {
+            let idx = wm.ensure_window(ev.window)
+            wm.refresh_window_class(idx)
+        } else if ev.atom == atom_hints || ev.atom == atom_transient || ev.atom == atom_wtype {
+            let idx = wm.ensure_window(ev.window)
+            wm.refresh_window_hints(idx)
+        } else if ev.atom == atom_state {
+            let idx = wm.ensure_window(ev.window)
+            wm.refresh_window_state(idx)
+        } else if ev.atom == atom_fs_mon {
+            let idx = wm.ensure_window(ev.window)
+            wm.refresh_window_fs_monitors(idx)
         } else if ev.atom == atom_sid {
             let idx = wm.ensure_window(ev.window)
             let sid: u32 = 0u32
@@ -367,7 +821,18 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         }
     } else if ev.kind == X11_EV_CLIENT_MESSAGE {
         let atom_state = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE)
-        if ev.atom == atom_state {
+        let atom_active = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_ACTIVE_WINDOW)
+        let atom_change_state = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WM_CHANGE_STATE)
+        let atom_fs_mon = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_FULLSCREEN_MONITORS)
+        let atom_wl_ser = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WL_SURFACE_SERIAL)
+        let atom_wl_id = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WL_SURFACE_ID)
+        if ev.atom == atom_wl_ser {
+            let idx = wm.ensure_window(ev.window)
+            wm.windows[idx].wl_surface_serial = (ev.data1.to_u64() << 32) | ev.data0.to_u64()
+        } else if ev.atom == atom_wl_id {
+            let idx = wm.ensure_window(ev.window)
+            wm.windows[idx].wl_surface_id = ev.data0.to_u64()
+        } else if ev.atom == atom_state {
             let idx = wm.ensure_window(ev.window)
             let action = ev.data0
             let max_v = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE_MAXIMIZED_VERT)
@@ -383,6 +848,7 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
                 else if prop_atom == modal { flag |= X11_STATE_MODAL }
                 else if prop_atom == hidden { flag |= X11_STATE_HIDDEN }
             }
+            let was_hidden = (wm.windows[idx].state_flags & X11_STATE_HIDDEN) != 0u32
             if action == 0u32 {
                 wm.windows[idx].state_flags &= (~flag)
             } else if action == 1u32 {
@@ -390,16 +856,35 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
             } else if action == 2u32 {
                 wm.windows[idx].state_flags ^= flag
             }
+            let now_hidden = (wm.windows[idx].state_flags & X11_STATE_HIDDEN) != 0u32
+            if was_hidden && !now_hidden {
+                wm.windows[idx].restore_focus_pending = true
+            }
             let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
-        } else {
-            // _NET_ACTIVE_WINDOW moves input focus to the requesting window.
-            let atom_active = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE)
-            if ev.atom != atom_active && ev.window != 0u32 {
-                for i in 0..wm.windows.len() {
-                    if wm.windows[i].x11_win == ev.window && wm.windows[i].mapped && !wm.windows[i].override_redirect {
-                        wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
-                        break
-                    }
+        } else if ev.atom == atom_change_state {
+            let idx = wm.ensure_window(ev.window)
+            // ICCCM WM_CHANGE_STATE: 3 = IconicState, 1 = NormalState
+            if ev.data0 == 3u32 {
+                wm.windows[idx].state_flags |= X11_STATE_HIDDEN
+                let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
+            } else if ev.data0 == 1u32 {
+                wm.windows[idx].state_flags &= (~X11_STATE_HIDDEN)
+                wm.windows[idx].restore_focus_pending = true
+                let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
+                wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+            }
+        } else if ev.atom == atom_fs_mon {
+            let idx = wm.ensure_window(ev.window)
+            wm.windows[idx].fs_mon_top = ev.data0
+            wm.windows[idx].fs_mon_bottom = ev.data1
+            wm.windows[idx].fs_mon_left = ev.data2
+            wm.windows[idx].fs_mon_right = ev.data3
+            wm.windows[idx].has_fs_monitors = true
+        } else if ev.atom == atom_active || (ev.window != 0u32 && ev.atom != atom_state) {
+            for i in 0..wm.windows.len() {
+                if wm.windows[i].x11_win == ev.window && wm.windows[i].mapped && !wm.windows[i].override_redirect {
+                    wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                    break
                 }
             }
         }
@@ -415,23 +900,10 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         }
         wm.windows.retain { w => w.x11_win != ev.window }
     } else if ev.kind == X11_EV_SELECTION_REQUEST {
-        // Respond to X11 clipboard readers with Wayland selection bytes if available
-        let utf8 = VeinXwaylandSys.wm_atom(wm.handle, ATOM_UTF8_STRING)
-        let prop = ev.data0
-        let req_win = ev.parent
-        let time = ev.data1
-        if prop != 0u32 && ev.target == utf8 && wm.selection.pending_wl_data_bytes.len() > 0u64 {
-            let _ = VeinXwaylandSys.wm_change_property_bytes(
-                wm.handle,
-                req_win,
-                prop,
-                utf8,
-                wm.selection.pending_wl_data_bytes.view_of(),
-                std.ffi.CSize.from_u64(wm.selection.pending_wl_data_bytes.len()),
-            )
-            let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, ev.atom, ev.target, prop, time)
-        } else {
-            let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, ev.atom, ev.target, 0u32, time)
+        wm.handle_selection_request(ev)
+    } else if ev.kind == X11_EV_SELECTION_NOTIFY {
+        if ev.data0 != 0u32 {
+            wm.read_selection_property(ev.atom, ev.data0)
         }
     } else if ev.kind == X11_EV_SELECTION_CLEAR {
         let clip = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
@@ -440,6 +912,39 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
             wm.selection.x11_owns_clipboard = true
         } else if ev.atom == prim {
             wm.selection.x11_owns_primary = true
+        }
+    } else if ev.kind == X11_EV_XFIXES_SEL_NOTIFY {
+        let clip = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
+        let prim = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
+        let utf8 = VeinXwaylandSys.wm_atom(wm.handle, ATOM_UTF8_STRING)
+        let owner = ev.window
+        if owner == wm.wm_window {
+            return
+        }
+        if ev.atom == clip {
+            wm.selection.x11_clipboard_owner = owner
+            if owner == 0u32 {
+                wm.selection.x11_owns_clipboard = false
+                wm.selection.x11_clipboard_bytes = []
+                wm.selection.x11_clipboard_mimes = []
+                wm.selection.x11_clipboard_cleared = true
+            } else {
+                wm.selection.x11_owns_clipboard = true
+                wm.selection.x11_clipboard_cleared = false
+                let _ = VeinXwaylandSys.wm_convert_selection(wm.handle, ATOM_CLIPBOARD, utf8, clip, 0u32)
+            }
+        } else if ev.atom == prim {
+            wm.selection.x11_primary_owner = owner
+            if owner == 0u32 {
+                wm.selection.x11_owns_primary = false
+                wm.selection.x11_primary_bytes = []
+                wm.selection.x11_primary_mimes = []
+                wm.selection.x11_primary_cleared = true
+            } else {
+                wm.selection.x11_owns_primary = true
+                wm.selection.x11_primary_cleared = false
+                let _ = VeinXwaylandSys.wm_convert_selection(wm.handle, ATOM_PRIMARY, utf8, prim, 0u32)
+            }
         }
     }
 }

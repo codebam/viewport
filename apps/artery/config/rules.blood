@@ -16,6 +16,7 @@ pub struct WindowRule {
     pub confine_pointer: Option<bool> = .None
     pub decorate: Option<bool> = .None
     pub floating: Option<bool> = .None
+    pub focus: Option<bool> = .None
 }
 
 /// Layer-shell rule (namespace pattern + blur/ignore_alpha).

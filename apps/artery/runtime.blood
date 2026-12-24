@@ -37,6 +37,8 @@ pub struct X11ViewLink {
     pub view_id: u32
     pub x11_win: u32
     pub last_title: str = ""
+    pub last_app_id: str = ""
+    pub last_state_flags: u32 = 0u32
     pub announced: bool = false
 }
 
@@ -79,6 +81,7 @@ pub struct ArteryRuntime {
     pub appearance: artery.services.AppearanceSettings = artery.services.AppearanceSettings.default()
     pub cm_enabled: bool = true
     pub blur_enabled: bool = true
+    pub xw: XWaylandBridgeState = XWaylandBridgeState.new()
 }
 
 priv fn push_str_arg(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
@@ -358,6 +361,8 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         vein.xwayland.VeinXwaylandSys.close_fd(wl_child)
         return
     }
+    let ei = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS").is_some() && vein.xwayland.probe_ei_portal()
+    rt.xw.enable_ei_portal = ei
     let pid: i32 = 0i32
     let spawn_rc: i32 = -1i32
     provide { std.mem.Arena } {
@@ -366,8 +371,8 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
             wl_child,
             disp_write,
             -1i32,
-            0i32,
-            0i32,
+            if ei { 1i32 } else { 0i32 },
+            rt.xw.dpi,
             24i32,
             c"Xwayland",
             mut pid
@@ -383,6 +388,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         return
     }
     let client_id = rt.display.create_client_fd(wl_parent, vein.wl.CAP_DEFAULT | vein.wl.CAP_XWAYLAND)
+    rt.xw.xw_client_id = client_id
     if client_id == 0u64 {
         vein.xwayland.VeinXwaylandSys.close_fd(wm_parent)
         vein.xwayland.VeinXwaylandSys.close_fd(wl_parent)
@@ -401,6 +407,34 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         let now_ns = artery.sys.ArterySys.monotonic_ns()
         for ei in 0..evs.len() {
             let ev = evs[ei]
+            if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_OUTPUT {
+                rt.wl_outputs.push((ev.raw.obj_id, 1u64))
+                rt.send_wl_output_info_scaled(ev.raw.obj_id)
+                continue
+            }
+            if ev.raw.kind == vein.wl.EV_GLOBAL_BIND && ev.raw.iface_idx == vein.proto.IFACE_WL_SEAT {
+                rt.wl_seats.push(ev.raw.obj_id)
+                ArteryRuntime.send_wl_seat_info(ev.raw.obj_id)
+                continue
+            }
+            if ev.raw.kind == vein.wl.EV_REQUEST && ev.raw.iface_idx == vein.proto.IFACE_WL_SEAT {
+                if ev.raw.opcode == vein.proto.REQ_WL_SEAT_GET_POINTER && ev.raw.new_obj_id != 0u64 {
+                    rt.wl_pointers.push(ev.raw.new_obj_id)
+                    continue
+                }
+                if ev.raw.opcode == vein.proto.REQ_WL_SEAT_GET_KEYBOARD && ev.raw.new_obj_id != 0u64 {
+                    rt.wl_keyboards.push(ev.raw.new_obj_id)
+                    ArteryRuntime.send_keyboard_keymap(ev.raw.new_obj_id)
+                    continue
+                }
+            }
+            if ev.raw.kind == vein.wl.EV_REQUEST && ev.raw.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_MANAGER_V1 && ev.raw.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT {
+                if ev.raw.new_obj_id != 0u64 {
+                    rt.xdg_outputs.push((ev.raw.new_obj_id, ev.raw.args[1].obj_id))
+                    rt.send_xdg_output_info_scaled(ev.raw.new_obj_id)
+                }
+                continue
+            }
             if !rt.compositor.handle_request(ev, now_ns, -1i32) {
                 let _ = rt.handlers.dispatch(ev, mut rt.space)
             }
@@ -428,7 +462,16 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         let cd = std.ffi.CStr.from_str(disp_name) catch { std.Malformed { .. } => c"" }
         artery.sys.ArterySys.setenv(c"DISPLAY", cd)
     }
-    rt.x11wm = vein.xwayland.X11Wm.connect(wm_parent, 1i32)
+    rt.x11wm = vein.xwayland.X11Wm.connect_with_xsettings(wm_parent, rt.xw.client_scale, rt.xw.publish_xsettings)
+    if rt.x11wm.is_some() {
+        let taken = rt.x11wm.clone()
+        rt.x11wm = .None
+        if taken is .Some(wm_in) {
+            let wm = wm_in.clone()
+            wm.auto_focus_on_map = !rt.xw.has_no_focus_rule
+            rt.x11wm = .Some(move wm)
+        }
+    }
     if wm_parent >= 0 {
         rt.xwayland_tok = rt.event_loop.register_fd(wm_parent, vein.loop.MASK_IN) catch {
             _ => 0u64
@@ -440,7 +483,7 @@ pub fn ArteryRuntime.try_start_xwayland(mut rt: ArteryRuntime) needs { vein.Vein
         display_name: disp_name.clone(),
         wm_fd: wm_parent,
         wl_client_id: client_id,
-        ei_portal_enabled: false,
+        ei_portal_enabled: ei,
     })
     artery.sys.log_err("Xwayland ready on $disp_name")
 }
@@ -1073,7 +1116,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     mut rt: ArteryRuntime,
     mut state: artery.state.ArteryState,
     now_ns: u64
-) needs { vein.VeinSys, artery.sys.ArterySys } {
+) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let _ = rt.display.dispatch(0i32)
     let events = rt.display.drain_events()
     let now_ms = now_ns / 1_000_000u64
@@ -1093,10 +1136,12 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         if r.kind == vein.wl.EV_GLOBAL_BIND {
             if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
                 rt.wl_outputs.push((r.obj_id, 1u64))
+                rt.send_wl_output_info_scaled(r.obj_id)
                 continue
             }
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
                 rt.wl_seats.push(r.obj_id)
+                ArteryRuntime.send_wl_seat_info(r.obj_id)
                 continue
             }
         }
@@ -1226,6 +1271,9 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 }
             }
         }
+        if rt.handle_xwayland_wl_event(mut state, ev, now_ms) {
+            continue
+        }
         let _ = rt.handlers.dispatch(ev, mut rt.space)
     }
 
@@ -1295,83 +1343,177 @@ pub fn ArteryRuntime.apply_workspace_list(mut rt: ArteryRuntime, line: str) need
 
 /// Sync mapped XWayland windows into `ArteryState.views` and broadcast
 /// `view.added` / `view.props` / `view.removed` over the control socket.
-pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { artery.sys.ArterySys } {
-    if rt.x11wm is .Some(wm) {
-        for wi in 0..wm.windows.len() {
-            let xw = wm.windows[wi]
-            if !xw.mapped || xw.override_redirect {
-                continue
+pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    if rt.x11wm.is_none() {
+        return
+    }
+    let snapshot_wins: Vec<vein.xwayland.X11WindowState> = []
+    let restore_wins: Vec<u32> = []
+    if rt.x11wm is .Some(wm_read) {
+        snapshot_wins = wm_read.windows.clone()
+        for wi in 0..snapshot_wins.len() {
+            if snapshot_wins[wi].restore_focus_pending {
+                restore_wins.push(snapshot_wins[wi].x11_win)
             }
-            let link_idx: Option<u64> = .None
-            for li in 0..rt.x11_links.len() {
-                if rt.x11_links[li].x11_win == xw.x11_win {
-                    link_idx = .Some(li)
-                    break
+        }
+    }
+    if !restore_wins.is_empty() {
+        let taken = rt.x11wm.clone()
+        rt.x11wm = .None
+        if taken is .Some(wm_in) {
+            let wm = wm_in.clone()
+            for wi in 0..wm.windows.len() {
+                if wm.windows[wi].restore_focus_pending {
+                    wm.windows[wi].restore_focus_pending = false
+                    wm.set_focus(vein.xwayland.FocusTarget.X11 { window: wm.windows[wi].x11_win }, 0u32)
                 }
             }
-            let vid: u32 = 0u32
-            if link_idx is .Some(li) {
-                vid = rt.x11_links[li].view_id
-            } else {
-                vid = state.views.insert(xw.wl_surface_id, true, .None)
+            rt.x11wm = .Some(move wm)
+        }
+    }
+
+    for wi in 0..snapshot_wins.len() {
+        let xw = snapshot_wins[wi]
+        if !xw.mapped || xw.override_redirect {
+            continue
+        }
+        let resolved_surf = if xw.wl_surface_id != 0u64 {
+            xw.wl_surface_id
+        } else if xw.wl_surface_serial != 0u64 {
+            rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+        } else {
+            0u64
+        }
+        let link_idx: Option<u64> = .None
+        for li in 0..rt.x11_links.len() {
+            if rt.x11_links[li].x11_win == xw.x11_win {
+                link_idx = .Some(li)
+                break
+            }
+        }
+        let vid: u32 = 0u32
+        if link_idx is .Some(li) {
+            vid = rt.x11_links[li].view_id
+            if state.views.find_index(vid) is .Some(vidx) {
+                if resolved_surf != 0u64 && state.views.items[vidx].surface_id == 0u64 {
+                    state.views.items[vidx].surface_id = resolved_surf
+                }
+                state.views.items[vidx].floating = xw.floating
+                state.views.items[vidx].min_width = xw.min_width
+                state.views.items[vidx].min_height = xw.min_height
+                state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                state.views.items[vidx].maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
+                state.views.items[vidx].minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+            }
+        } else {
+            let allow_focus = x11_rule_allows_focus(state.config.rules.view_of(), xw.app_id, xw.wm_class, xw.title)
+            vid = state.views.insert(resolved_surf, true, .None)
+            if state.views.find_index(vid) is .Some(vidx) {
+                state.views.items[vidx].x11_win = xw.x11_win
+                state.views.items[vidx].title = xw.title.clone()
+                state.views.items[vidx].app_id = xw.app_id.clone()
+                state.views.items[vidx].floating = xw.floating
+                state.views.items[vidx].min_width = xw.min_width
+                state.views.items[vidx].min_height = xw.min_height
+                state.views.items[vidx].fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+                state.views.items[vidx].maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
+                state.views.items[vidx].minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+                state.views.items[vidx].mapped = true
+                state.views.items[vidx].placed = true
+                state.views.items[vidx].placed_at_ms = .Some(now_ms)
+                state.views.items[vidx].box_rect = artery.state.views.Rect { x: xw.x, y: xw.y, width: xw.width, height: xw.height }
+                if !state.stack_order.contains(vid) {
+                    state.stack_order.push(vid)
+                }
+                if allow_focus {
+                    state.focused_view_id = vid
+                    state.input.keyboard_focus = .X11 { window_id: xw.x11_win, view_id: vid }
+                    if rt.xw.has_no_focus_rule {
+                        let taken = rt.x11wm.clone()
+                        rt.x11wm = .None
+                        if taken is .Some(wm_in) {
+                            let wm = wm_in.clone()
+                            wm.set_focus(vein.xwayland.FocusTarget.X11 { window: xw.x11_win }, 0u32)
+                            rt.x11wm = .Some(move wm)
+                        }
+                    }
+                }
+            }
+            rt.x11_links.push(X11ViewLink {
+                view_id: vid,
+                x11_win: xw.x11_win,
+                last_title: xw.title.clone(),
+                last_app_id: xw.app_id.clone(),
+                last_state_flags: xw.state_flags,
+                announced: true,
+            })
+            let fl_str = if xw.floating { "true" } else { "false" }
+            artery.sys.log_err("view $vid: x11 \"${xw.title}\"")
+            state.ipc.broadcast(
+                "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(xw.app_id)}\",\"title\":\"${escape_json(xw.title)}\",\"visible\":true,\"minimized\":false,\"capture\":true,\"xwayland\":true,\"floating\":$fl_str,\"width\":${xw.width},\"height\":${xw.height},\"min_width\":${xw.min_width},\"min_height\":${xw.min_height}}",
+                false
+            )
+            if allow_focus {
+                state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
+            }
+            let xw_sync = xw.clone()
+            xw_sync.wl_surface_id = resolved_surf
+            rt.sync_ft_handle_for_x11(xw_sync, allow_focus || state.focused_view_id == vid)
+            continue
+        }
+        if link_idx is .Some(li) {
+            let props_changed = rt.x11_links[li].last_title != xw.title || rt.x11_links[li].last_app_id != xw.app_id
+            let state_changed = rt.x11_links[li].last_state_flags != xw.state_flags
+            if props_changed {
+                rt.x11_links[li].last_title = xw.title.clone()
+                rt.x11_links[li].last_app_id = xw.app_id.clone()
                 if state.views.find_index(vid) is .Some(vidx) {
                     state.views.items[vidx].title = xw.title.clone()
-                    state.views.items[vidx].mapped = true
-                    state.views.items[vidx].placed = true
-                    state.views.items[vidx].placed_at_ms = .Some(now_ms)
-                    state.views.items[vidx].box_rect = artery.state.views.Rect { x: xw.x, y: xw.y, width: xw.width, height: xw.height }
-                    if !state.stack_order.contains(vid) {
-                        state.stack_order.push(vid)
-                    }
-                    state.focused_view_id = vid
+                    state.views.items[vidx].app_id = xw.app_id.clone()
                 }
-                rt.x11_links.push(X11ViewLink {
-                    view_id: vid,
-                    x11_win: xw.x11_win,
-                    last_title: xw.title.clone(),
-                    announced: true,
-                })
-                artery.sys.log_err("view $vid: x11 \"${xw.title}\"")
                 state.ipc.broadcast(
-                    "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"\",\"title\":\"${escape_json(xw.title)}\",\"visible\":true,\"minimized\":false,\"capture\":true}",
+                    "{\"type\":\"view.props\",\"id\":$vid,\"app_id\":\"${escape_json(xw.app_id)}\",\"title\":\"${escape_json(xw.title)}\"}",
                     false
                 )
-                state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
-                continue
             }
-            if link_idx is .Some(li) {
-                if rt.x11_links[li].last_title != xw.title {
-                    rt.x11_links[li].last_title = xw.title.clone()
-                    if state.views.find_index(vid) is .Some(vidx) {
-                        state.views.items[vidx].title = xw.title.clone()
-                    }
-                    state.ipc.broadcast(
-                        "{\"type\":\"view.props\",\"id\":$vid,\"app_id\":\"\",\"title\":\"${escape_json(xw.title)}\"}",
-                        false
-                    )
-                }
-            }
-        }
-        let keep: Vec<X11ViewLink> = []
-        for li in 0..rt.x11_links.len() {
-            let xid = rt.x11_links[li].x11_win
-            let alive = false
-            for wi in 0..wm.windows.len() {
-                if wm.windows[wi].x11_win == xid && wm.windows[wi].mapped {
-                    alive = true
+            let was_restored = false
+            for ri in 0..restore_wins.len() {
+                if restore_wins[ri] == xw.x11_win {
+                    was_restored = true
                     break
                 }
             }
-            if alive {
-                keep.push(rt.x11_links[li].clone())
-            } else {
-                let vid = rt.x11_links[li].view_id
-                artery.handlers.policy.on_view_closed(mut state, vid, now_ms)
-                state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid}", false)
+            if was_restored {
+                state.focused_view_id = vid
+                state.input.keyboard_focus = .X11 { window_id: xw.x11_win, view_id: vid }
+            }
+            if props_changed || state_changed || was_restored {
+                rt.x11_links[li].last_state_flags = xw.state_flags
+                let xw_sync = xw.clone()
+                xw_sync.wl_surface_id = resolved_surf
+                rt.sync_ft_handle_for_x11(xw_sync, state.focused_view_id == vid)
             }
         }
-        rt.x11_links = keep
     }
+    let keep: Vec<X11ViewLink> = []
+    for li in 0..rt.x11_links.len() {
+        let xid = rt.x11_links[li].x11_win
+        let alive = false
+        for wi in 0..snapshot_wins.len() {
+            if snapshot_wins[wi].x11_win == xid && snapshot_wins[wi].mapped {
+                alive = true
+                break
+            }
+        }
+        if alive {
+            keep.push(rt.x11_links[li].clone())
+        } else {
+            let vid = rt.x11_links[li].view_id
+            artery.handlers.policy.on_view_closed(mut state, vid, now_ms)
+            state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid}", false)
+        }
+    }
+    rt.x11_links = keep
 }
 
 /// Fire queued `wl_surface.frame` callbacks on the 16ms vblank cadence (avoids

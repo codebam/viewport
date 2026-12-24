@@ -292,15 +292,15 @@ pub fn types() -> Vec<MsgTypeSpec> {
     },
     MsgTypeSpec {
         name: "input.key",
-        fields: ["keycode", "state"],
+        fields: ["keycode", "state", "pressed"],
         string_fields: ["state"],
-        hint: "--keycode N --state pressed|released",
+        hint: "--keycode N --state pressed|released | --pressed BOOL",
     },
     MsgTypeSpec {
         name: "input.button",
-        fields: ["button", "state"],
+        fields: ["button", "state", "pressed"],
         string_fields: ["state"],
-        hint: "--button 272 --state pressed|released",
+        hint: "--button 272 --state pressed|released | --pressed BOOL",
     },
     MsgTypeSpec {
         name: "input.pointer",

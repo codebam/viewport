@@ -14,8 +14,10 @@
 #include <unistd.h>
 
 #include <xcb/xcb.h>
+#include <xcb/composite.h>
 #include <xcb/xcb_ewmh.h>
 #include <xcb/xcb_icccm.h>
+#include <xcb/xfixes.h>
 #include <xcb/xproto.h>
 
 #define MAX_XW_WMS 8u
@@ -62,6 +64,17 @@ static const char *const k_atom_names[VEIN_ATOM_COUNT] = {
     "_XSETTINGS_S0",
     "_XSETTINGS_SETTINGS",
     "_NET_WM_NAME",
+    "_NET_ACTIVE_WINDOW",
+    "WM_CHANGE_STATE",
+    "WM_NAME",
+    "WM_CLASS",
+    "WM_NORMAL_HINTS",
+    "WM_TRANSIENT_FOR",
+    "_GTK_FRAME_EXTENTS",
+    "text/plain",
+    "text/plain;charset=utf-8",
+    "STRING",
+    "ATOM",
 };
 
 typedef struct {
@@ -72,6 +85,8 @@ typedef struct {
     xcb_window_t wm_window;
     xcb_window_t xsettings_window;
     xcb_atom_t atoms[VEIN_ATOM_COUNT];
+    uint8_t xfixes_event_base;
+    uint8_t xfixes_ready;
     uint32_t gen;
     uint8_t in_use;
 } VeinXwWm;
@@ -205,6 +220,7 @@ int32_t vein_xw_spawn(
         char dfd_str[16];
         char lfd_str[16];
         char dpi_str[16];
+        char disp_arg[16];
         char ws_env[32];
         char cs_env[32];
 
@@ -212,9 +228,26 @@ int32_t vein_xw_spawn(
         snprintf(dfd_str, sizeof(dfd_str), "%d", display_write_fd);
         snprintf(ws_env, sizeof(ws_env), "WAYLAND_SOCKET=%d", wl_fd);
 
-        char *argv[20];
+        char *argv[24];
         int argc = 0;
         argv[argc++] = (char *)bin;
+        if (listen_fd < 0) {
+            int chosen = -1;
+            for (int d = 1; d < 100; d++) {
+                char lock_path[64];
+                char sock_path[64];
+                snprintf(lock_path, sizeof(lock_path), "/tmp/.X%d-lock", d);
+                snprintf(sock_path, sizeof(sock_path), "/tmp/.X11-unix/X%d", d);
+                if (access(lock_path, F_OK) != 0 && access(sock_path, F_OK) != 0) {
+                    chosen = d;
+                    break;
+                }
+            }
+            if (chosen > 0) {
+                snprintf(disp_arg, sizeof(disp_arg), ":%d", chosen);
+                argv[argc++] = disp_arg;
+            }
+        }
         argv[argc++] = "-rootless";
         argv[argc++] = "-terminate";
         argv[argc++] = "-core";
@@ -371,6 +404,18 @@ uint64_t vein_xw_wm_connect(int32_t wm_fd) {
                   | XCB_EVENT_MASK_PROPERTY_CHANGE;
     xcb_change_window_attributes(conn, wm->root, XCB_CW_EVENT_MASK, &mask);
 
+    // Redirect root subwindows for rootless Xwayland wl_surface backing &
+    // pointer-constraint / xwayland_shell_v1 surface association.
+    const xcb_query_extension_reply_t *comp_ext = xcb_get_extension_data(conn, &xcb_composite_id);
+    if (comp_ext && comp_ext->present) {
+        xcb_composite_query_version_cookie_t cck = xcb_composite_query_version(conn, 0, 4);
+        xcb_composite_query_version_reply_t *crep = xcb_composite_query_version_reply(conn, cck, NULL);
+        if (crep) {
+            free(crep);
+            xcb_composite_redirect_subwindows(conn, wm->root, XCB_COMPOSITE_REDIRECT_MANUAL);
+        }
+    }
+
     // Create hidden WM owner window & xsettings owner window
     wm->wm_window = xcb_generate_id(conn);
     xcb_create_window(
@@ -406,8 +451,27 @@ uint64_t vein_xw_wm_connect(int32_t wm_fd) {
             wm->atoms[VEIN_ATOM_NET_WM_MOVERESIZE],
             wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE],
             wm->atoms[VEIN_ATOM_NET_WM_NAME],
+            wm->atoms[VEIN_ATOM_NET_ACTIVE_WINDOW],
         };
         xcb_ewmh_set_supported(&wm->ewmh, 0, sizeof(supported) / sizeof(supported[0]), supported);
+    }
+
+    // Initialize XFixes so we get SelectionNotify whenever ANY X11 client takes
+    // or relinquishes CLIPBOARD / PRIMARY (even when WM didn't previously own it).
+    const xcb_query_extension_reply_t *xf_ext = xcb_get_extension_data(conn, &xcb_xfixes_id);
+    if (xf_ext && xf_ext->present) {
+        xcb_xfixes_query_version_cookie_t vck = xcb_xfixes_query_version(conn, 5, 0);
+        xcb_xfixes_query_version_reply_t *vrep = xcb_xfixes_query_version_reply(conn, vck, NULL);
+        if (vrep) {
+            wm->xfixes_event_base = xf_ext->first_event;
+            wm->xfixes_ready = 1u;
+            free(vrep);
+            uint32_t xf_mask = XCB_XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER
+                             | XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_WINDOW_DESTROY
+                             | XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_CLIENT_CLOSE;
+            xcb_xfixes_select_selection_input(conn, wm->wm_window, wm->atoms[VEIN_ATOM_CLIPBOARD], xf_mask);
+            xcb_xfixes_select_selection_input(conn, wm->wm_window, wm->atoms[VEIN_ATOM_PRIMARY], xf_mask);
+        }
     }
 
     xcb_flush(conn);
@@ -440,6 +504,12 @@ uint32_t vein_xw_wm_root(uint64_t wm_id) {
     return wm->root;
 }
 
+uint32_t vein_xw_wm_window(uint64_t wm_id) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm) return 0u;
+    return wm->wm_window;
+}
+
 uint32_t vein_xw_wm_atom(uint64_t wm_id, uint32_t atom_id) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || atom_id >= VEIN_ATOM_COUNT) return 0u;
@@ -457,6 +527,18 @@ int32_t vein_xw_wm_poll_event(uint64_t wm_id, VeinX11Event *out_ev) {
     if (!ev) return 0;
 
     uint8_t rt = ev->response_type & ~0x80u;
+    if (wm->xfixes_ready && rt == (uint8_t)(wm->xfixes_event_base + XCB_XFIXES_SELECTION_NOTIFY)) {
+        xcb_xfixes_selection_notify_event_t *e = (xcb_xfixes_selection_notify_event_t *)ev;
+        out_ev->kind = VEIN_X11_EV_XFIXES_SEL_NOTIFY;
+        out_ev->window = e->owner;
+        out_ev->parent = e->window;
+        out_ev->atom = e->selection;
+        out_ev->data0 = e->subtype;
+        out_ev->data1 = e->timestamp;
+        out_ev->data2 = e->selection_timestamp;
+        free(ev);
+        return 1;
+    }
     switch (rt) {
     case XCB_CREATE_NOTIFY: {
         xcb_create_notify_event_t *e = (xcb_create_notify_event_t *)ev;
@@ -821,6 +903,24 @@ int32_t vein_xw_wm_set_selection_owner(uint64_t wm_id, uint32_t sel_atom_id, uin
     return xcb_flush(wm->conn);
 }
 
+int32_t vein_xw_wm_clear_selection_owner(uint64_t wm_id, uint32_t sel_atom_id, uint32_t time) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || sel_atom_id >= VEIN_ATOM_COUNT) return -1;
+    xcb_set_selection_owner(wm->conn, XCB_NONE, wm->atoms[sel_atom_id], time);
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_get_selection_owner(uint64_t wm_id, uint32_t sel_atom_id, uint32_t *out_owner) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !out_owner || sel_atom_id >= VEIN_ATOM_COUNT) return -1;
+    xcb_get_selection_owner_cookie_t ck = xcb_get_selection_owner(wm->conn, wm->atoms[sel_atom_id]);
+    xcb_get_selection_owner_reply_t *rep = xcb_get_selection_owner_reply(wm->conn, ck, NULL);
+    if (!rep) return -1;
+    *out_owner = rep->owner;
+    free(rep);
+    return 0;
+}
+
 int32_t vein_xw_wm_convert_selection(uint64_t wm_id, uint32_t sel_atom_id, uint32_t target_atom, uint32_t prop_atom, uint32_t time) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || !wm->conn || sel_atom_id >= VEIN_ATOM_COUNT) return -1;
@@ -837,6 +937,82 @@ int32_t vein_xw_wm_change_property_bytes(uint64_t wm_id, uint32_t win, uint32_t 
     return xcb_flush(wm->conn);
 }
 
+int32_t vein_xw_wm_change_property_atoms(uint64_t wm_id, uint32_t win, uint32_t prop_atom, const uint32_t *atoms, size_t count) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_change_property(
+        wm->conn, XCB_PROP_MODE_REPLACE, win, prop_atom, XCB_ATOM_ATOM, 32, (uint32_t)count, atoms
+    );
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_change_property_u32(uint64_t wm_id, uint32_t win, uint32_t prop_atom, uint32_t type_atom, uint32_t val) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_change_property(
+        wm->conn, XCB_PROP_MODE_REPLACE, win, prop_atom, type_atom, 32, 1u, &val
+    );
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_delete_property(uint64_t wm_id, uint32_t win, uint32_t prop_atom) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_delete_property(wm->conn, win, prop_atom);
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_get_property_bytes(
+    uint64_t wm_id,
+    uint32_t win,
+    uint32_t prop_atom,
+    int32_t delete_prop,
+    uint32_t *out_type,
+    uint32_t *out_format,
+    uint32_t *out_after,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    uint32_t long_len = (uint32_t)((out_cap + 3u) / 4u);
+    if (long_len == 0u) long_len = 1u;
+    xcb_get_property_cookie_t ck = xcb_get_property(
+        wm->conn, delete_prop ? 1 : 0, win, prop_atom, XCB_GET_PROPERTY_TYPE_ANY, 0u, long_len
+    );
+    xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
+    if (!rep) return -1;
+    if (out_type) *out_type = rep->type;
+    if (out_format) *out_format = rep->format;
+    if (out_after) *out_after = rep->bytes_after;
+    int len = xcb_get_property_value_length(rep);
+    if (len < 0) len = 0;
+    size_t copy = (out_buf && out_cap > 0) ? ((size_t)len < out_cap ? (size_t)len : out_cap) : 0u;
+    if (copy > 0) {
+        memcpy(out_buf, xcb_get_property_value(rep), copy);
+    }
+    free(rep);
+    return (int32_t)copy;
+}
+
+int32_t vein_xw_wm_get_property_atoms(uint64_t wm_id, uint32_t win, uint32_t prop_atom, uint32_t *out_atoms, size_t max_atoms) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win || !out_atoms || max_atoms == 0) return -1;
+    xcb_get_property_cookie_t ck = xcb_get_property(
+        wm->conn, 0, win, prop_atom, XCB_ATOM_ATOM, 0u, (uint32_t)max_atoms
+    );
+    xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
+    if (!rep) return -1;
+    int len = xcb_get_property_value_length(rep);
+    size_t count = len > 0 ? (size_t)len / 4u : 0u;
+    if (count > max_atoms) count = max_atoms;
+    if (count > 0) {
+        memcpy(out_atoms, xcb_get_property_value(rep), count * 4u);
+    }
+    free(rep);
+    return (int32_t)count;
+}
+
 int32_t vein_xw_wm_send_selection_notify(uint64_t wm_id, uint32_t requestor, uint32_t selection, uint32_t target, uint32_t property, uint32_t time) {
     VeinXwWm *wm = get_wm(wm_id);
     if (!wm || !wm->conn || !requestor) return -1;
@@ -849,5 +1025,159 @@ int32_t vein_xw_wm_send_selection_notify(uint64_t wm_id, uint32_t requestor, uin
     ev.property = property;
     ev.time = time;
     xcb_send_event(wm->conn, 0, requestor, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_select_window_events(uint64_t wm_id, uint32_t win, uint32_t is_or) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win || win == wm->root || win == wm->wm_window || win == wm->xsettings_window) return -1;
+    uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    if (!is_or) {
+        mask |= XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+    }
+    xcb_change_window_attributes(wm->conn, win, XCB_CW_EVENT_MASK, &mask);
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_get_wm_class(uint64_t wm_id, uint32_t win, uint8_t *out_name, size_t name_cap, uint8_t *out_class, size_t class_cap) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_icccm_get_wm_class_reply_t rep;
+    if (!xcb_icccm_get_wm_class_reply(wm->conn, xcb_icccm_get_wm_class(wm->conn, win), &rep, NULL)) {
+        return -1;
+    }
+    int32_t rc = 0;
+    if (out_name && name_cap > 0) {
+        size_t n = rep.instance_name ? strlen(rep.instance_name) : 0u;
+        if (n >= name_cap) n = name_cap - 1u;
+        if (n > 0) memcpy(out_name, rep.instance_name, n);
+        out_name[n] = '\0';
+        rc = (int32_t)n;
+    }
+    if (out_class && class_cap > 0) {
+        size_t c = rep.class_name ? strlen(rep.class_name) : 0u;
+        if (c >= class_cap) c = class_cap - 1u;
+        if (c > 0) memcpy(out_class, rep.class_name, c);
+        out_class[c] = '\0';
+    }
+    xcb_icccm_get_wm_class_reply_wipe(&rep);
+    return rc;
+}
+
+int32_t vein_xw_wm_get_size_hints(
+    uint64_t wm_id,
+    uint32_t win,
+    uint32_t *out_flags,
+    int32_t *out_min_w,
+    int32_t *out_min_h,
+    int32_t *out_max_w,
+    int32_t *out_max_h
+) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_size_hints_t hints;
+    memset(&hints, 0, sizeof(hints));
+    if (!xcb_icccm_get_wm_normal_hints_reply(wm->conn, xcb_icccm_get_wm_normal_hints(wm->conn, win), &hints, NULL)) {
+        return -1;
+    }
+    uint32_t f = 0u;
+    if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) f |= 1u;
+    if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) f |= 2u;
+    if (out_flags) *out_flags = f;
+    if (out_min_w) *out_min_w = hints.min_width;
+    if (out_min_h) *out_min_h = hints.min_height;
+    if (out_max_w) *out_max_w = hints.max_width;
+    if (out_max_h) *out_max_h = hints.max_height;
+    return 0;
+}
+
+int32_t vein_xw_wm_get_transient_for(uint64_t wm_id, uint32_t win, uint32_t *out_parent) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win || !out_parent) return -1;
+    xcb_window_t parent = XCB_NONE;
+    if (!xcb_icccm_get_wm_transient_for_reply(wm->conn, xcb_icccm_get_wm_transient_for(wm->conn, win), &parent, NULL)) {
+        *out_parent = 0u;
+        return -1;
+    }
+    *out_parent = parent;
+    return 0;
+}
+
+int32_t vein_xw_wm_get_net_wm_state(uint64_t wm_id, uint32_t win, uint32_t *out_flags) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win || !out_flags) return -1;
+    uint32_t atoms[16];
+    int32_t cnt = vein_xw_wm_get_property_atoms(wm_id, win, wm->atoms[VEIN_ATOM_NET_WM_STATE], atoms, 16);
+    if (cnt < 0) return -1;
+    uint32_t flags = 0u;
+    for (int32_t i = 0; i < cnt; i++) {
+        if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_MAXIMIZED_VERT]) flags |= VEIN_X11_STATE_MAXIMIZED_VERT;
+        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_MAXIMIZED_HORZ]) flags |= VEIN_X11_STATE_MAXIMIZED_HORZ;
+        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_FULLSCREEN]) flags |= VEIN_X11_STATE_FULLSCREEN;
+        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_MODAL]) flags |= VEIN_X11_STATE_MODAL;
+        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_HIDDEN]) flags |= VEIN_X11_STATE_HIDDEN;
+        else if (atoms[i] == wm->atoms[VEIN_ATOM_NET_WM_STATE_DEMANDS_ATTN]) flags |= VEIN_X11_STATE_DEMANDS_ATTN;
+    }
+    *out_flags = flags;
+    return 0;
+}
+
+int32_t vein_xw_wm_get_window_type_floating(uint64_t wm_id, uint32_t win) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return 0;
+    uint32_t atoms[16];
+    int32_t cnt = vein_xw_wm_get_property_atoms(wm_id, win, wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE], atoms, 16);
+    if (cnt <= 0) return 0;
+    for (int32_t i = 0; i < cnt; i++) {
+        xcb_atom_t a = atoms[i];
+        if (a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_DIALOG]
+            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_UTILITY]
+            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_POPUP_MENU]
+            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_DROPDOWN]
+            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_TOOLTIP]
+            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_NOTIF]
+            || a == wm->atoms[VEIN_ATOM_NET_WM_WINDOW_TYPE_SPLASH]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t vein_xw_wm_get_fullscreen_monitors(uint64_t wm_id, uint32_t win, uint32_t *out_top, uint32_t *out_bottom, uint32_t *out_left, uint32_t *out_right) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_get_property_cookie_t ck = xcb_get_property(
+        wm->conn, 0, win, wm->atoms[VEIN_ATOM_NET_WM_FULLSCREEN_MONITORS], XCB_ATOM_CARDINAL, 0u, 4u
+    );
+    xcb_get_property_reply_t *rep = xcb_get_property_reply(wm->conn, ck, NULL);
+    if (!rep) return -1;
+    int32_t rc = -1;
+    if (xcb_get_property_value_length(rep) >= 16) {
+        uint32_t vals[4];
+        memcpy(vals, xcb_get_property_value(rep), 16);
+        if (out_top) *out_top = vals[0];
+        if (out_bottom) *out_bottom = vals[1];
+        if (out_left) *out_left = vals[2];
+        if (out_right) *out_right = vals[3];
+        rc = 0;
+    }
+    free(rep);
+    return rc;
+}
+
+int32_t vein_xw_wm_set_active_window(uint64_t wm_id, uint32_t win) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn) return -1;
+    xcb_change_property(
+        wm->conn, XCB_PROP_MODE_REPLACE, wm->root,
+        wm->atoms[VEIN_ATOM_NET_ACTIVE_WINDOW], XCB_ATOM_WINDOW, 32, 1u, &win
+    );
+    return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_warp_pointer(uint64_t wm_id, uint32_t win, int32_t x, int32_t y) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win) return -1;
+    xcb_warp_pointer(wm->conn, XCB_NONE, win, 0, 0, 0, 0, (int16_t)x, (int16_t)y);
     return xcb_flush(wm->conn);
 }

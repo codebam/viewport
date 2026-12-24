@@ -71,6 +71,7 @@ pub struct ConfigFile {
     pub cm_auto_hdr: Option<bool> = .None
     pub enable_anr_dialog: Option<bool> = .None
     pub xwayland_scale: Option<f64> = .None
+    pub xwayland_scale_auto: bool = false
     pub wallpaper: Option<str> = .None
     pub wallpaper_mode: Option<str> = .None
     pub wallpaper_extension: Option<str> = .None
@@ -168,6 +169,22 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     cfg.cm_auto_hdr = read_opt_bool(root, "cm_auto_hdr")
     cfg.enable_anr_dialog = read_opt_bool(root, "enable_anr_dialog")
     cfg.xwayland_scale = read_opt_f64(root, "xwayland_scale")
+    if (try { Option<std.json.Cursor>.Some(root.field("xwayland")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(xw) {
+        if read_opt_str(xw, "scale") is .Some(sc_str) {
+            if sc_str.trim() == "auto" {
+                cfg.xwayland_scale_auto = true
+            } else {
+                let parsed = std.num.parse_f64(sc_str.trim()) catch { std.Malformed { .. } => 0.0 }
+                if parsed >= 1.0 && !parsed.is_nan() {
+                    cfg.xwayland_scale = .Some(parsed)
+                }
+            }
+        } else if read_opt_f64(xw, "scale") is .Some(sc_num) {
+            if sc_num >= 1.0 {
+                cfg.xwayland_scale = .Some(sc_num)
+            }
+        }
+    }
     cfg.wallpaper = read_opt_str(root, "wallpaper")
     cfg.wallpaper_mode = read_opt_str(root, "wallpaper_mode")
     cfg.wallpaper_extension = read_opt_str(root, "wallpaper_extension")
@@ -245,6 +262,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                         rule.confine_pointer = read_opt_bool(rc, "confine_pointer")
                         rule.decorate = read_opt_bool(rc, "decorate")
                         rule.floating = read_opt_bool(rc, "floating")
+                        rule.focus = read_opt_bool(rc, "focus")
                         if read_opt_f64(rc, "opacity") is .Some(rop) {
                             rule.opacity = .Some(rop.to_f32())
                         }

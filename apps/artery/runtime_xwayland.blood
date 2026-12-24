@@ -1,0 +1,1315 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// XWayland runtime parity: ICCCM/EWMH properties, float/scale/XSETTINGS,
+/// Wayland <-> X11 CLIPBOARD/PRIMARY/INCR bridge, pointer lock / warp-hint
+/// & overlay isolation, focus-gated keyboard grab, override-redirect stacking,
+/// and D-Bus RemoteDesktop portal fail-closed handling for XTEST (-enable-ei-portal).
+namespace artery.runtime
+
+pub struct ClipHistoryEntry {
+    pub id: u64
+    pub mime: str
+    pub text: str
+    pub bytes: Vec<u8>
+}
+
+pub struct ClipOfferRecord {
+    pub obj_id: u64
+    pub is_primary: bool
+}
+
+pub struct PendingSourceRead {
+    pub fd: i32
+    pub is_primary: bool
+    pub mimes: Vec<str>
+    pub buf: Vec<u8>
+    pub started_ms: u64
+}
+
+pub struct XwSurfaceSerial {
+    pub xw_surf_obj: u64
+    pub wl_surface_id: u64
+    pub serial: u64
+}
+
+pub struct XWaylandBridgeState {
+    pub client_scale: i32 = 1
+    pub dpi: i32 = 0
+    pub publish_xsettings: bool = false
+    pub enable_ei_portal: bool = false
+    pub xw_client_id: u64 = 0
+    pub has_no_focus_rule: bool = false
+    pub xw_surfaces: Vec<XwSurfaceSerial> = []
+    pub surface_by_serial: Map<u64, u64> = Map.new()
+    pub ft_handles_by_xwin: Map<u32, Vec<u64>> = Map.new()
+    pub locked_pointer_obj: u64 = 0
+    pub locked_pointer_surface: u64 = 0
+    pub locked_pointer_active: bool = false
+    pub locked_hint_x: f64 = 0.0
+    pub locked_hint_y: f64 = 0.0
+    pub has_locked_hint: bool = false
+    pub last_pointer_surface: u64 = 0
+    pub last_pointer_x: f64 = 0.0
+    pub last_pointer_y: f64 = 0.0
+    pub last_kbd_surface: u64 = 0
+    pub last_focused_view_id: u32 = 0
+    pub wl_clip_bytes: Vec<u8> = []
+    pub wl_clip_mimes: Vec<str> = []
+    pub wl_primary_bytes: Vec<u8> = []
+    pub wl_primary_mimes: Vec<str> = []
+    pub clip_is_x11: bool = false
+    pub clip_active: bool = false
+    pub primary_active: bool = false
+    pub clip_history: Vec<ClipHistoryEntry> = []
+    pub next_clip_id: u64 = 1
+    pub clip_offers: Vec<ClipOfferRecord> = []
+    pub pending_reads: Vec<PendingSourceRead> = []
+    pub pending_wl_clip_src: u64 = 0
+    pub pending_wl_clip_is_wlr: bool = false
+    pub pending_wl_clip_is_ext: bool = false
+    pub pending_wl_clip_mimes: Vec<str> = []
+    pub wl_data_devices: Vec<u64> = []
+    pub wlr_dc_devices: Vec<u64> = []
+    pub ext_dc_devices: Vec<u64> = []
+    pub zwp_prim_devices: Vec<u64> = []
+    pub gtk_prim_devices: Vec<u64> = []
+    pub dbus_portal_inited: bool = false
+    pub portal_frontend_seen: bool = false
+    pub remote_desktop: artery.services.ScreencastPortal = artery.services.ScreencastPortal.new(false)
+}
+
+pub fn XWaylandBridgeState.new() -> XWaylandBridgeState {
+    XWaylandBridgeState {}
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Case-insensitive rule match for X11 WM_CLASS/title (handles `viewportgrab` vs `ViewportGrab`).
+priv fn x11_rule_allows_focus(rules: [artery.config.rules.WindowRule], app_id: str, wm_class: str, title: str) -> bool {
+    let la = ascii_lower(app_id)
+    let lc = ascii_lower(wm_class)
+    let lt = ascii_lower(title)
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let ok = true
+        if r.app_id_pattern is .Some(pat) {
+            let lp = ascii_lower(pat)
+            if !la.contains(lp) && !lc.contains(lp) {
+                ok = false
+            }
+        }
+        if ok {
+            if r.title_pattern is .Some(pat) {
+                let lp = ascii_lower(pat)
+                if !lt.contains(lp) {
+                    ok = false
+                }
+            }
+        }
+        if ok {
+            if r.focus is .Some(f) {
+                return f
+            }
+        }
+    }
+    true
+}
+
+/// Resolve XWayland scale, DPI, and whether to publish `_XSETTINGS_S0` from config.
+pub fn ArteryRuntime.configure_xwayland_from_config(mut rt: ArteryRuntime, cfg: artery.config.ConfigFile) {
+    let has_no_focus = false
+    for i in 0..cfg.rules.len() {
+        if cfg.rules[i].focus is .Some(false) {
+            has_no_focus = true
+            break
+        }
+    }
+    rt.xw.has_no_focus_rule = has_no_focus
+
+    if cfg.xwayland_scale is .Some(sc_f) {
+        let sc = sc_f.round().to_i32()
+        let clamped = if sc < 1i32 { 1i32 } else { sc }
+        rt.xw.client_scale = clamped
+        rt.xw.dpi = 96i32 * clamped
+        rt.xw.publish_xsettings = true
+    } else if cfg.xwayland_scale_auto {
+        let max_sc: i32 = 1i32
+        for i in 0..rt.space.outputs.len() {
+            if rt.space.outputs[i].scale > max_sc {
+                max_sc = rt.space.outputs[i].scale
+            }
+        }
+        rt.xw.client_scale = max_sc
+        rt.xw.dpi = 96i32 * max_sc
+        rt.xw.publish_xsettings = true
+    } else {
+        rt.xw.client_scale = 1i32
+        rt.xw.dpi = 0i32
+        rt.xw.publish_xsettings = false
+    }
+}
+
+priv fn ArteryRuntime.client_scale_for_obj(rt: ArteryRuntime, obj_id: u64) -> i32 needs { vein.VeinSys } {
+    if rt.xw.xw_client_id != 0u64 && rt.xw.client_scale > 1i32 {
+        if vein.VeinSys.wl_obj_client(obj_id) == rt.xw.xw_client_id {
+            return rt.xw.client_scale
+        }
+    }
+    1i32
+}
+
+pub fn ArteryRuntime.send_wl_seat_info(obj_id: u64) needs { vein.VeinSys } {
+    let caps = vein.proto.ENUM_WL_SEAT_CAPABILITY_POINTER | vein.proto.ENUM_WL_SEAT_CAPABILITY_KEYBOARD
+    vein.wl.post_event(obj_id, vein.proto.EV_WL_SEAT_CAPABILITIES, [vein.wl.RawArg.uint(caps)], [])
+    if vein.VeinSys.wl_obj_version(obj_id) >= 2u32 {
+        let p: Vec<u8> = []
+        let na = push_str_arg(mut p, "seat0")
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_SEAT_NAME, [na], p.view_of())
+    }
+}
+
+pub fn ArteryRuntime.send_wl_output_info_scaled(rt: ArteryRuntime, obj_id: u64) needs { vein.VeinSys } {
+    if rt.space.outputs.len() == 0u64 {
+        return
+    }
+    let o = rt.space.outputs[0]
+    let m = o.physical_mode()
+    let sc = rt.client_scale_for_obj(obj_id)
+    let mw = m.width * sc
+    let mh = m.height * sc
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+
+    let p_geo: Vec<u8> = []
+    let mk = push_str_arg(mut p_geo, o.make)
+    let md = push_str_arg(mut p_geo, o.model)
+    vein.wl.post_event(
+        obj_id,
+        vein.proto.EV_WL_OUTPUT_GEOMETRY,
+        [
+            vein.wl.RawArg.int(o.x * sc),
+            vein.wl.RawArg.int(o.y * sc),
+            vein.wl.RawArg.int(o.physical_w_mm),
+            vein.wl.RawArg.int(o.physical_h_mm),
+            vein.wl.RawArg.int(0i32),
+            mk,
+            md,
+            vein.wl.RawArg.int(o.transform.to_i32()),
+        ],
+        p_geo.view_of()
+    )
+    vein.wl.post_event(
+        obj_id,
+        vein.proto.EV_WL_OUTPUT_MODE,
+        [
+            vein.wl.RawArg.uint(3u32),
+            vein.wl.RawArg.int(mw),
+            vein.wl.RawArg.int(mh),
+            vein.wl.RawArg.int(m.refresh_mhz),
+        ],
+        []
+    )
+    if ver >= 2u32 {
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_SCALE, [vein.wl.RawArg.int(if sc > 1i32 { 1i32 } else { o.scale })], [])
+    }
+    if ver >= 4u32 {
+        let p_n: Vec<u8> = []
+        let na = push_str_arg(mut p_n, o.name)
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_NAME, [na], p_n.view_of())
+        let p_d: Vec<u8> = []
+        let da = push_str_arg(mut p_d, o.description)
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_DESCRIPTION, [da], p_d.view_of())
+    }
+    if ver >= 2u32 {
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_DONE, [], [])
+    }
+}
+
+pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64) needs { vein.VeinSys } {
+    if rt.space.outputs.len() == 0u64 {
+        return
+    }
+    let o = rt.space.outputs[0]
+    let (lw, lh) = o.logical_size()
+    let sc = rt.client_scale_for_obj(obj_id)
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION, [vein.wl.RawArg.int(o.x * sc), vein.wl.RawArg.int(o.y * sc)], [])
+    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE, [vein.wl.RawArg.int(lw * sc), vein.wl.RawArg.int(lh * sc)], [])
+    if ver >= 2u32 {
+        let p_n: Vec<u8> = []
+        let na = push_str_arg(mut p_n, o.name)
+        vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_NAME, [na], p_n.view_of())
+        let p_d: Vec<u8> = []
+        let da = push_str_arg(mut p_d, o.description)
+        vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DESCRIPTION, [da], p_d.view_of())
+    }
+    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
+}
+
+priv fn ArteryRuntime.next_serial(mut rt: ArteryRuntime) -> u32 {
+    let s = rt.next_wl_serial
+    rt.next_wl_serial = rt.next_wl_serial.wrapping_add(1u32)
+    if rt.next_wl_serial == 0u32 { rt.next_wl_serial = 1u32 }
+    s
+}
+
+priv fn ArteryRuntime.send_wl_kbd_focus(mut rt: ArteryRuntime, surf_id: u64) needs { vein.VeinSys } {
+    if rt.xw.last_kbd_surface == surf_id {
+        return
+    }
+    let prev = rt.xw.last_kbd_surface
+    let serial = rt.next_serial()
+    for i in 0..rt.wl_keyboards.len() {
+        let kbd = rt.wl_keyboards[i]
+        let kc = vein.VeinSys.wl_obj_client(kbd)
+        if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == kc {
+            vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
+        }
+        if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == kc {
+            let empty: [u8; 0] = []
+            let a = vein.wl.RawArg.empty()
+            a.kind = vein.wl.ARG_ARRAY
+            a.offset = 0u32
+            a.len = 0u32
+            vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), a], empty)
+        }
+    }
+    rt.xw.last_kbd_surface = surf_id
+}
+
+priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u64, local_x: f64, local_y: f64, now_ms: u64) needs { vein.VeinSys } {
+    if rt.xw.locked_pointer_active {
+        // Locked pointer: never synthesize absolute motion/leave/enter!
+        return
+    }
+    let fx = (local_x * 256.0).to_i32()
+    let fy = (local_y * 256.0).to_i32()
+    let prev = rt.xw.last_pointer_surface
+    let serial = rt.next_serial()
+    for i in 0..rt.wl_pointers.len() {
+        let ptr = rt.wl_pointers[i]
+        let pc = vein.VeinSys.wl_obj_client(ptr)
+        if prev != surf_id {
+            if prev != 0u64 && vein.VeinSys.wl_obj_client(prev) == pc {
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(prev)], [])
+            }
+            if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_ENTER, [vein.wl.RawArg.uint(serial), vein.wl.RawArg.obj(surf_id), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+            }
+        } else if surf_id != 0u64 && vein.VeinSys.wl_obj_client(surf_id) == pc {
+            vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_MOTION, [vein.wl.RawArg.uint(now_ms.to_u32()), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)], [])
+        }
+        if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
+            vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
+        }
+    }
+    rt.xw.last_pointer_surface = surf_id
+    rt.xw.last_pointer_x = local_x
+    rt.xw.last_pointer_y = local_y
+}
+
+priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mime: str, bytes: [u8]) {
+    if bytes.len() == 0u64 {
+        return
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    let id = rt.xw.next_clip_id
+    rt.xw.next_clip_id += 1u64
+    let bvec = bytes.to_vec()
+    rt.xw.clip_history.push(ClipHistoryEntry { id, mime: mime.clone(), text, bytes: bvec })
+    if rt.xw.clip_history.len() > 64u64 {
+        let keep: Vec<ClipHistoryEntry> = []
+        let start = rt.xw.clip_history.len() - 64u64
+        for i in start..rt.xw.clip_history.len() {
+            keep.push(rt.xw.clip_history[i].clone())
+        }
+        rt.xw.clip_history = keep
+    }
+}
+
+priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool, mimes: [str], clear: bool) needs { vein.VeinSys } {
+    // wlr data control devices
+    for i in 0..rt.xw.wlr_dc_devices.len() {
+        let dev = rt.xw.wlr_dc_devices[i]
+        let cid = vein.VeinSys.wl_obj_client(dev)
+        if clear || mimes.len() == 0u64 {
+            let op = if is_primary { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_SELECTION }
+            vein.wl.post_event(dev, op, [vein.wl.RawArg.obj(0u64)], [])
+        } else {
+            let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1, 1u32)
+            if offer != 0u64 {
+                rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary })
+                vein.wl.post_event(dev, vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                for mi in 0..mimes.len() {
+                    let p: Vec<u8> = []
+                    let ma = push_str_arg(mut p, mimes[mi])
+                    vein.wl.post_event(offer, vein.proto.EV_ZWLR_DATA_CONTROL_OFFER_V1_OFFER, [ma], p.view_of())
+                }
+                let op = if is_primary { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_SELECTION }
+                vein.wl.post_event(dev, op, [vein.wl.RawArg.obj(offer)], [])
+            }
+        }
+    }
+    // ext data control devices
+    for i in 0..rt.xw.ext_dc_devices.len() {
+        let dev = rt.xw.ext_dc_devices[i]
+        let cid = vein.VeinSys.wl_obj_client(dev)
+        if clear || mimes.len() == 0u64 {
+            let op = if is_primary { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION }
+            vein.wl.post_event(dev, op, [vein.wl.RawArg.obj(0u64)], [])
+        } else {
+            let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1, 1u32)
+            if offer != 0u64 {
+                rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary })
+                vein.wl.post_event(dev, vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                for mi in 0..mimes.len() {
+                    let p: Vec<u8> = []
+                    let ma = push_str_arg(mut p, mimes[mi])
+                    vein.wl.post_event(offer, vein.proto.EV_EXT_DATA_CONTROL_OFFER_V1_OFFER, [ma], p.view_of())
+                }
+                let op = if is_primary { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION }
+                vein.wl.post_event(dev, op, [vein.wl.RawArg.obj(offer)], [])
+            }
+        }
+    }
+    // wl_data_device (clipboard only)
+    if !is_primary {
+        for i in 0..rt.xw.wl_data_devices.len() {
+            let dev = rt.xw.wl_data_devices[i]
+            let cid = vein.VeinSys.wl_obj_client(dev)
+            if clear || mimes.len() == 0u64 {
+                vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_SELECTION, [vein.wl.RawArg.obj(0u64)], [])
+            } else {
+                let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_OFFER, 3u32)
+                if offer != 0u64 {
+                    rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: false })
+                    vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                    for mi in 0..mimes.len() {
+                        let p: Vec<u8> = []
+                        let ma = push_str_arg(mut p, mimes[mi])
+                        vein.wl.post_event(offer, vein.proto.EV_WL_DATA_OFFER_OFFER, [ma], p.view_of())
+                    }
+                    vein.wl.post_event(dev, vein.proto.EV_WL_DATA_DEVICE_SELECTION, [vein.wl.RawArg.obj(offer)], [])
+                }
+            }
+        }
+    } else {
+        for i in 0..rt.xw.zwp_prim_devices.len() {
+            let dev = rt.xw.zwp_prim_devices[i]
+            let cid = vein.VeinSys.wl_obj_client(dev)
+            if clear || mimes.len() == 0u64 {
+                vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(0u64)], [])
+            } else {
+                let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1, 1u32)
+                if offer != 0u64 {
+                    rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: true })
+                    vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                    for mi in 0..mimes.len() {
+                        let p: Vec<u8> = []
+                        let ma = push_str_arg(mut p, mimes[mi])
+                        vein.wl.post_event(offer, vein.proto.EV_ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER, [ma], p.view_of())
+                    }
+                    vein.wl.post_event(dev, vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(offer)], [])
+                }
+            }
+        }
+    }
+    rt.display.flush()
+}
+
+priv fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    if is_primary {
+        rt.xw.wl_primary_mimes = mimes.clone()
+        rt.xw.wl_primary_bytes = bytes.clone()
+        rt.xw.primary_active = !bytes.is_empty() || !mimes.is_empty()
+        rt.broadcast_wl_offer(true, mimes.view_of(), !rt.xw.primary_active)
+        if !from_x11 {
+            if rt.x11wm.is_some() {
+                let taken = rt.x11wm.clone()
+                rt.x11wm = .None
+                if taken is .Some(wm_in) {
+                    let wm = wm_in.clone()
+                    wm.notify_wayland_primary(mimes, bytes, 0u32)
+                    rt.x11wm = .Some(move wm)
+                }
+            }
+        }
+    } else {
+        rt.xw.wl_clip_mimes = mimes.clone()
+        rt.xw.wl_clip_bytes = bytes.clone()
+        rt.xw.clip_is_x11 = from_x11
+        rt.xw.clip_active = !bytes.is_empty() || !mimes.is_empty()
+        if !bytes.is_empty() {
+            let m0 = if mimes.len() > 0u64 { mimes[0] } else { "text/plain;charset=utf-8" }
+            rt.record_clip_history(m0, bytes.view_of())
+        }
+        rt.broadcast_wl_offer(false, mimes.view_of(), !rt.xw.clip_active)
+        if !from_x11 {
+            if rt.x11wm.is_some() {
+                let taken = rt.x11wm.clone()
+                rt.x11wm = .None
+                if taken is .Some(wm_in) {
+                    let wm = wm_in.clone()
+                    wm.notify_wayland_clipboard(mimes, bytes, 0u32)
+                    rt.x11wm = .Some(move wm)
+                }
+            }
+        }
+    }
+}
+
+priv fn ArteryRuntime.clear_clipboard(mut rt: ArteryRuntime, is_primary: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    if is_primary {
+        rt.xw.wl_primary_mimes = []
+        rt.xw.wl_primary_bytes = []
+        rt.xw.primary_active = false
+        rt.broadcast_wl_offer(true, [], true)
+        if rt.x11wm.is_some() {
+            let taken = rt.x11wm.clone()
+            rt.x11wm = .None
+            if taken is .Some(wm_in) {
+                let wm = wm_in.clone()
+                wm.notify_wayland_primary([], [], 0u32)
+                rt.x11wm = .Some(move wm)
+            }
+        }
+    } else {
+        rt.xw.wl_clip_mimes = []
+        rt.xw.wl_clip_bytes = []
+        rt.xw.clip_active = false
+        rt.xw.clip_is_x11 = false
+        rt.broadcast_wl_offer(false, [], true)
+        if rt.x11wm.is_some() {
+            let taken = rt.x11wm.clone()
+            rt.x11wm = .None
+            if taken is .Some(wm_in) {
+                let wm = wm_in.clone()
+                wm.clear_wayland_clipboard(0u32)
+                rt.x11wm = .Some(move wm)
+            }
+        }
+    }
+}
+
+priv fn ArteryRuntime.start_source_read(mut rt: ArteryRuntime, src_obj: u64, send_opcode: u32, is_primary: bool, now_ms: u64) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    if src_obj == 0u64 {
+        rt.clear_clipboard(is_primary)
+        return
+    }
+    // Look up offered mime types from ProtocolHandlers selection sources.
+    let mimes: Vec<str> = []
+    for i in 0..rt.handlers.selection.sources.len() {
+        if rt.handlers.selection.sources[i].obj_id == src_obj {
+            mimes = rt.handlers.selection.sources[i].mimes.clone()
+            break
+        }
+    }
+    let chosen_mime = "text/plain;charset=utf-8"
+    let found_utf8 = false
+    for i in 0..mimes.len() {
+        if mimes[i] == "text/plain;charset=utf-8" {
+            chosen_mime = "text/plain;charset=utf-8"
+            found_utf8 = true
+            break
+        }
+    }
+    if !found_utf8 && mimes.len() > 0u64 {
+        chosen_mime = mimes[0].clone()
+    }
+    let rfd: i32 = -1i32
+    let wfd: i32 = -1i32
+    if vein.xwayland.VeinXwaylandSys.pipe(mut rfd, mut wfd) < 0i32 {
+        return
+    }
+    let p: Vec<u8> = []
+    let ma = push_str_arg(mut p, chosen_mime)
+    vein.wl.post_event(src_obj, send_opcode, [ma, vein.wl.RawArg.fd(wfd)], p.view_of())
+    vein.xwayland.VeinXwaylandSys.close_fd(wfd)
+    rt.display.flush()
+    rt.xw.pending_reads.push(PendingSourceRead {
+        fd: rfd,
+        is_primary,
+        mimes: if mimes.len() > 0u64 { mimes } else { ["text/plain;charset=utf-8"] },
+        buf: [],
+        started_ms: now_ms,
+    })
+}
+
+pub fn ArteryRuntime.poll_xw_pending_reads(mut rt: ArteryRuntime, now_ms: u64) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    if rt.xw.pending_reads.is_empty() {
+        return
+    }
+    let keep: Vec<PendingSourceRead> = []
+    let finished: Vec<PendingSourceRead> = []
+    let scratch: [u8; 4096] = [0; 4096]
+    for i in 0..rt.xw.pending_reads.len() {
+        let pr = rt.xw.pending_reads[i].clone()
+        let done = false
+        loop {
+            let n = artery.sys.ArterySys.fd_read(pr.fd, mut scratch, 4096u64)
+            if n > 0 {
+                let un = n.to_u64()
+                for k in 0..un {
+                    if pr.buf.len() < vein.xwayland.SEL_MAX_BYTES {
+                        pr.buf.push(scratch[k])
+                    }
+                }
+            } else if n == 0 {
+                done = true
+                break
+            } else {
+                // EAGAIN (-11)
+                if now_ms > pr.started_ms && (now_ms - pr.started_ms) > 1500u64 {
+                    done = true
+                }
+                break
+            }
+        }
+        if done {
+            vein.xwayland.VeinXwaylandSys.close_fd(pr.fd)
+            finished.push(move pr)
+        } else {
+            keep.push(move pr)
+        }
+    }
+    rt.xw.pending_reads = keep
+    for i in 0..finished.len() {
+        let f = finished[i].clone()
+        rt.publish_clipboard_bytes(f.is_primary, f.mimes, f.buf, false)
+    }
+}
+
+priv fn ArteryRuntime.answer_offer_receive(rt: ArteryRuntime, offer_obj: u64, fd: i32) needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let found = false
+    let is_primary = false
+    for i in 0..rt.xw.clip_offers.len() {
+        if rt.xw.clip_offers[i].obj_id == offer_obj {
+            is_primary = rt.xw.clip_offers[i].is_primary
+            found = true
+            break
+        }
+    }
+    if found {
+        let data = if is_primary { rt.xw.wl_primary_bytes.view_of() } else { rt.xw.wl_clip_bytes.view_of() }
+        if data.len() > 0u64 {
+            let off: u64 = 0u64
+            while off < data.len() {
+                let chunk = data[off..]
+                let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
+                if n <= 0 {
+                    break
+                }
+                off += n.to_u64()
+            }
+        }
+    }
+    vein.xwayland.VeinXwaylandSys.close_fd(fd)
+}
+
+/// Intercept XWayland, output-scale, selection, pointer-constraint, and keyboard-grab Wayland events.
+pub fn ArteryRuntime.handle_xwayland_wl_event(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    ev: vein.wl.WlEvent,
+    now_ms: u64
+) -> bool needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let r = ev.raw
+
+    if r.kind == vein.wl.EV_GLOBAL_BIND {
+        if r.iface_idx == vein.proto.IFACE_WL_OUTPUT {
+            rt.wl_outputs.push((r.obj_id, 1u64))
+            rt.send_wl_output_info_scaled(r.obj_id)
+            return true
+        }
+        return false
+    }
+
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_MANAGER_V1 && r.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT {
+        if r.new_obj_id != 0u64 {
+            rt.xdg_outputs.push((r.new_obj_id, r.args[1].obj_id))
+            rt.send_xdg_output_info_scaled(r.new_obj_id)
+        }
+        return true
+    }
+
+    // XWayland shell surface serial association
+    if r.iface_idx == vein.proto.IFACE_XWAYLAND_SHELL_V1 {
+        if r.opcode == vein.proto.REQ_XWAYLAND_SHELL_V1_GET_XWAYLAND_SURFACE && r.new_obj_id != 0u64 {
+            rt.xw.xw_surfaces.push(XwSurfaceSerial {
+                xw_surf_obj: r.new_obj_id,
+                wl_surface_id: r.args[1].obj_id,
+                serial: 0u64,
+            })
+        } else if r.opcode == vein.proto.REQ_XWAYLAND_SHELL_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+    if r.iface_idx == vein.proto.IFACE_XWAYLAND_SURFACE_V1 {
+        if r.opcode == vein.proto.REQ_XWAYLAND_SURFACE_V1_SET_SERIAL {
+            let ser = (r.args[1].u.to_u64() << 32) | r.args[0].u.to_u64()
+            for i in 0..rt.xw.xw_surfaces.len() {
+                if rt.xw.xw_surfaces[i].xw_surf_obj == r.obj_id {
+                    rt.xw.xw_surfaces[i].serial = ser
+                    rt.xw.surface_by_serial.insert(ser, rt.xw.xw_surfaces[i].wl_surface_id)
+                    break
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_XWAYLAND_SURFACE_V1_DESTROY {
+            rt.xw.xw_surfaces.retain { s => s.xw_surf_obj != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    // Focus-gated zwp_xwayland_keyboard_grab_v1
+    if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD {
+            let surf_id = r.args[1].obj_id
+            let allow = false
+            if rt.x11wm is .Some(wm) {
+                if wm.focus is .X11 { window } {
+                    for wi in 0..wm.windows.len() {
+                        if wm.windows[wi].x11_win == window && wm.windows[wi].wl_surface_id == surf_id {
+                            allow = true
+                            break
+                        }
+                    }
+                    if !allow && rt.xw.last_kbd_surface == surf_id {
+                        allow = true
+                    }
+                }
+            }
+            if allow {
+                rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: r.new_obj_id, surface_id: surf_id })
+                rt.send_wl_kbd_focus(surf_id)
+            }
+        } else if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    // Pointer lock & cursor position hint (xwayland-warp-hint / xwayland-capture-overlay)
+    if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
+            || r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER {
+            let surf_id = r.args[1].obj_id
+            let locked = r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
+            artery.sys.log_err("pointer: a client asked for a ${if locked { "pointer lock" } else { "pointer confinement" }} (surface $surf_id)")
+            rt.xw.locked_pointer_obj = r.new_obj_id
+            rt.xw.locked_pointer_surface = surf_id
+            rt.xw.locked_pointer_active = locked
+            rt.xw.has_locked_hint = false
+            if locked {
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWP_LOCKED_POINTER_V1_LOCKED, [], [])
+            }
+            let _ = rt.handlers.dispatch(ev, mut rt.space)
+            return true
+        }
+        return false
+    }
+    if r.iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT {
+            let hx = r.args[0].fixed_raw.to_f64() / 256.0
+            let hy = r.args[1].fixed_raw.to_f64() / 256.0
+            rt.xw.locked_hint_x = hx
+            rt.xw.locked_hint_y = hy
+            rt.xw.has_locked_hint = true
+            return true
+        }
+        if r.opcode == vein.proto.REQ_ZWP_LOCKED_POINTER_V1_DESTROY {
+            let had_hint = rt.xw.has_locked_hint
+            let hx = rt.xw.locked_hint_x
+            let hy = rt.xw.locked_hint_y
+            let surf = rt.xw.locked_pointer_surface
+            rt.xw.locked_pointer_active = false
+            rt.xw.locked_pointer_obj = 0u64
+            rt.xw.locked_pointer_surface = 0u64
+            rt.xw.has_locked_hint = false
+            // Restore pointer silently to surface-local hint (no synthetic motion!).
+            if had_hint {
+                for vi in 0..state.views.items.len() {
+                    if state.views.items[vi].surface_id == surf && state.views.items[vi].is_x11 {
+                        let gx = state.views.items[vi].box_rect.x.to_f64() + hx
+                        let gy = state.views.items[vi].box_rect.y.to_f64() + hy
+                        state.input.pointer_x = gx
+                        state.input.pointer_y = gy
+                        break
+                    }
+                }
+            }
+            return false
+        }
+        return false
+    }
+
+    // Track data devices for Wayland selection fanout
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE_MANAGER && r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE {
+        rt.xw.wl_data_devices.push(r.new_obj_id)
+        return false
+    }
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1 && r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE {
+        rt.xw.wlr_dc_devices.push(r.new_obj_id)
+        if rt.xw.clip_active {
+            let dev = r.new_obj_id
+            let cid = vein.VeinSys.wl_obj_client(dev)
+            let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1, 1u32)
+            if offer != 0u64 {
+                rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: false })
+                vein.wl.post_event(dev, vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                for mi in 0..rt.xw.wl_clip_mimes.len() {
+                    let p: Vec<u8> = []
+                    let ma = push_str_arg(mut p, rt.xw.wl_clip_mimes[mi])
+                    vein.wl.post_event(offer, vein.proto.EV_ZWLR_DATA_CONTROL_OFFER_V1_OFFER, [ma], p.view_of())
+                }
+                vein.wl.post_event(dev, vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(offer)], [])
+            }
+        }
+        return false
+    }
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1 && r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE {
+        rt.xw.ext_dc_devices.push(r.new_obj_id)
+        if rt.xw.clip_active {
+            let dev = r.new_obj_id
+            let cid = vein.VeinSys.wl_obj_client(dev)
+            let offer = vein.wl.create_server_resource(cid, vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1, 1u32)
+            if offer != 0u64 {
+                rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer, is_primary: false })
+                vein.wl.post_event(dev, vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_DATA_OFFER, [vein.wl.RawArg.obj(offer)], [])
+                for mi in 0..rt.xw.wl_clip_mimes.len() {
+                    let p: Vec<u8> = []
+                    let ma = push_str_arg(mut p, rt.xw.wl_clip_mimes[mi])
+                    vein.wl.post_event(offer, vein.proto.EV_EXT_DATA_CONTROL_OFFER_V1_OFFER, [ma], p.view_of())
+                }
+                vein.wl.post_event(dev, vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION, [vein.wl.RawArg.obj(offer)], [])
+            }
+        }
+        return false
+    }
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 && r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE {
+        rt.xw.zwp_prim_devices.push(r.new_obj_id)
+        return false
+    }
+
+    // Receive from our compositor-owned clipboard/primary offers
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_RECEIVE {
+        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return true
+    }
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1 && r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_RECEIVE {
+        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return true
+    }
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER && r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
+        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return true
+    }
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 && r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
+        rt.answer_offer_receive(r.obj_id, r.args[1].fd)
+        return true
+    }
+
+    // Handle set_selection / set_primary_selection from Wayland clients (wl-copy etc.)
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
+            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND, false, now_ms)
+            return false
+        }
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
+            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND, true, now_ms)
+            return false
+        }
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_DESTROY {
+            rt.xw.wlr_dc_devices.retain { d => d != r.obj_id }
+        }
+    }
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
+            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND, false, now_ms)
+            return false
+        }
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
+            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND, true, now_ms)
+            return false
+        }
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_DESTROY {
+            rt.xw.ext_dc_devices.retain { d => d != r.obj_id }
+        }
+    }
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE {
+        if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION {
+            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_WL_DATA_SOURCE_SEND, false, now_ms)
+            return false
+        }
+        if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_RELEASE {
+            rt.xw.wl_data_devices.retain { d => d != r.obj_id }
+        }
+    }
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION {
+            rt.start_source_read(r.args[0].obj_id, vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND, true, now_ms)
+            return false
+        }
+        if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY {
+            rt.xw.zwp_prim_devices.retain { d => d != r.obj_id }
+        }
+    }
+
+    false
+}
+
+/// Handle IPC messages routed to XWayland runtime (`clipboard.*`, `input.*`, `shell.overlay`, `view.focus`).
+pub fn ArteryRuntime.handle_ipc_xwayland(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    line: str,
+    now_ms: u64
+) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let req_type = (try { cur.field("type")? } catch { std.json.Bad { .. } => return }).as_str() catch { std.json.Bad { .. } => return }
+
+    if req_type == "clipboard.query" {
+        let entries_json = std.bytes.Bytes.new()
+        entries_json.push_byte('[')
+        for i in 0..rt.xw.clip_history.len() {
+            if i > 0u64 { entries_json.push_byte(',') }
+            let e = rt.xw.clip_history[i]
+            entries_json.push_str("{\"id\":${e.id},\"mime\":\"${escape_json(e.mime)}\",\"text\":\"${escape_json(e.text)}\"}")
+        }
+        entries_json.push_byte(']')
+        let arr = entries_json.to_str() ?? "[]"
+        state.ipc.send_to(client_id, "{\"type\":\"clipboard.history\",\"entries\":$arr}")
+        return
+    }
+    if req_type == "clipboard.paste" {
+        let id = (try { cur.field("id")? } catch { std.json.Bad { .. } => return }).as_u64() catch { std.json.Bad { .. } => return }
+        for i in 0..rt.xw.clip_history.len() {
+            if rt.xw.clip_history[i].id == id {
+                let e = rt.xw.clip_history[i].clone()
+                rt.xw.wl_clip_mimes = [e.mime.clone()]
+                rt.xw.wl_clip_bytes = e.bytes.clone()
+                rt.xw.clip_is_x11 = false
+                rt.xw.clip_active = true
+                rt.broadcast_wl_offer(false, [e.mime.clone()], false)
+                if rt.x11wm.is_some() {
+                    let taken = rt.x11wm.clone()
+                    rt.x11wm = .None
+                    if taken is .Some(wm_in) {
+                        let wm = wm_in.clone()
+                        wm.notify_wayland_clipboard([e.mime], e.bytes, 0u32)
+                        rt.x11wm = .Some(move wm)
+                    }
+                }
+                return
+            }
+        }
+        return
+    }
+    if req_type == "clipboard.forget" {
+        rt.clear_clipboard(false)
+        rt.xw.clip_history = []
+        return
+    }
+    if req_type == "view.focus" {
+        let vid = (try { cur.field("id")? } catch { std.json.Bad { .. } => return }).as_u64() catch { std.json.Bad { .. } => return }
+        if state.views.find_index(vid.to_u32()) is .Some(vidx) {
+            let v = state.views.items[vidx]
+            rt.xw.last_focused_view_id = v.id
+            state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":${v.id}}", false)
+            if v.is_x11 && v.x11_win != 0u32 {
+                if rt.x11wm.is_some() {
+                    let taken = rt.x11wm.clone()
+                    rt.x11wm = .None
+                    if taken is .Some(wm_in) {
+                        let wm = wm_in.clone()
+                        wm.set_focus(vein.xwayland.FocusTarget.X11 { window: v.x11_win }, 0u32)
+                        rt.x11wm = .Some(move wm)
+                    }
+                }
+                if v.surface_id != 0u64 {
+                    rt.send_wl_kbd_focus(v.surface_id)
+                }
+            }
+        }
+        return
+    }
+    if req_type == "input.pointer" {
+        let px = (try { cur.field("x")? } catch { std.json.Bad { .. } => return }).as_f64() catch { std.json.Bad { .. } => return }
+        let py = (try { cur.field("y")? } catch { std.json.Bad { .. } => return }).as_f64() catch { std.json.Bad { .. } => return }
+        let old_x = state.input.pointer_x
+        let old_y = state.input.pointer_y
+        state.input.move_pointer(px, py, now_ms)
+        let dx = px - old_x
+        let dy = py - old_y
+        if rt.xw.locked_pointer_active {
+            // Forward relative motion to Xwayland's warp emulator while locked.
+            for ri in 0..rt.handlers.input_ext.relative_pointers.len() {
+                let rp = rt.handlers.input_ext.relative_pointers[ri]
+                let ut_hi = (now_ms / 1000u64).to_u32()
+                let ut_lo = ((now_ms % 1000u64) * 1000u64).to_u32()
+                let fx = (dx * 256.0).to_i32()
+                let fy = (dy * 256.0).to_i32()
+                vein.wl.post_event(rp, vein.proto.EV_ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION, [
+                    vein.wl.RawArg.uint(ut_hi),
+                    vein.wl.RawArg.uint(ut_lo),
+                    vein.wl.RawArg.fixed_raw(fx),
+                    vein.wl.RawArg.fixed_raw(fy),
+                    vein.wl.RawArg.fixed_raw(fx),
+                    vein.wl.RawArg.fixed_raw(fy),
+                ], [])
+            }
+            rt.display.flush()
+            return
+        }
+        // Hit-test topmost mapped view under pointer.
+        let hit_surf: u64 = 0u64
+        let lx: f64 = 0.0
+        let ly: f64 = 0.0
+        let si = state.stack_order.len()
+        while si > 0u64 {
+            si -= 1u64
+            let vid = state.stack_order[si]
+            if state.views.find_index(vid) is .Some(vidx) {
+                let v = state.views.items[vidx]
+                if v.mapped && v.visible && v.surface_id != 0u64 {
+                    let rx = v.box_rect.x.to_f64()
+                    let ry = v.box_rect.y.to_f64()
+                    let rw = v.box_rect.width.to_f64()
+                    let rh = v.box_rect.height.to_f64()
+                    if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+                        hit_surf = v.surface_id
+                        lx = px - rx
+                        ly = py - ry
+                        break
+                    }
+                }
+            }
+        }
+        rt.send_wl_ptr_enter_motion(hit_surf, lx, ly, now_ms)
+        rt.display.flush()
+        return
+    }
+    if req_type == "input.button" {
+        let btn = ((try { cur.field("button")? } catch { std.json.Bad { .. } => return }).as_u64() catch { std.json.Bad { .. } => return }).to_u32()
+        let pressed = if (try { Option<std.json.Cursor>.Some(cur.field("pressed")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(pf) {
+            pf.as_bool() catch { std.json.Bad { .. } => false }
+        } else if (try { Option<std.json.Cursor>.Some(cur.field("state")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(sf) {
+            (sf.as_str() catch { std.json.Bad { .. } => "" }) == "pressed"
+        } else {
+            return
+        }
+        let serial = rt.next_serial()
+        let bstate = if pressed { 1u32 } else { 0u32 }
+        // Forward button ONLY — never synthesize motion while locked!
+        for i in 0..rt.wl_pointers.len() {
+            let ptr = rt.wl_pointers[i]
+            vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_BUTTON, [
+                vein.wl.RawArg.uint(serial),
+                vein.wl.RawArg.uint(now_ms.to_u32()),
+                vein.wl.RawArg.uint(btn),
+                vein.wl.RawArg.uint(bstate),
+            ], [])
+            if vein.VeinSys.wl_obj_version(ptr) >= 5u32 {
+                vein.wl.post_event(ptr, vein.proto.EV_WL_POINTER_FRAME, [], [])
+            }
+        }
+        rt.display.flush()
+        return
+    }
+    if req_type == "input.key" {
+        let kc = ((try { cur.field("keycode")? } catch { std.json.Bad { .. } => return }).as_u64() catch { std.json.Bad { .. } => return }).to_u32()
+        let pressed = if (try { Option<std.json.Cursor>.Some(cur.field("pressed")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(pf) {
+            pf.as_bool() catch { std.json.Bad { .. } => false }
+        } else if (try { Option<std.json.Cursor>.Some(cur.field("state")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(sf) {
+            (sf.as_str() catch { std.json.Bad { .. } => "" }) == "pressed"
+        } else {
+            return
+        }
+        let serial = rt.next_serial()
+        let kstate = if pressed { 1u32 } else { 0u32 }
+        // Keep FocusTarget.X11 intact — send wl_keyboard.key directly without any leave!
+        let target_surf = rt.xw.last_kbd_surface
+        let target_client: u64 = if target_surf != 0u64 { vein.VeinSys.wl_obj_client(target_surf) } else { rt.xw.xw_client_id }
+        for i in 0..rt.wl_keyboards.len() {
+            let kbd = rt.wl_keyboards[i]
+            if target_client == 0u64 || vein.VeinSys.wl_obj_client(kbd) == target_client {
+                vein.wl.post_event(kbd, vein.proto.EV_WL_KEYBOARD_KEY, [
+                    vein.wl.RawArg.uint(serial),
+                    vein.wl.RawArg.uint(now_ms.to_u32()),
+                    vein.wl.RawArg.uint(kc),
+                    vein.wl.RawArg.uint(kstate),
+                ], [])
+            }
+        }
+        rt.display.flush()
+        return
+    }
+    if req_type == "shell.overlay" {
+        // Update overlay state; NEVER re-hit-test or send motion while pointer is locked!
+        state.needs_render = true
+        return
+    }
+}
+
+/// Drain X11 selection changes (XFixes + SelectionNotify + INCR) into Wayland offers.
+pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+    if rt.x11wm is .Some(wm_in) {
+        let clip_changed = wm_in.selection.x11_clipboard_changed
+        let clip_cleared = wm_in.selection.x11_clipboard_cleared
+        let clip_bytes = wm_in.selection.x11_clipboard_bytes.clone()
+        let clip_mimes = wm_in.selection.x11_clipboard_mimes.clone()
+        let prim_changed = wm_in.selection.x11_primary_changed
+        let prim_cleared = wm_in.selection.x11_primary_cleared
+        let prim_bytes = wm_in.selection.x11_primary_bytes.clone()
+        let prim_mimes = wm_in.selection.x11_primary_mimes.clone()
+
+        if clip_changed || clip_cleared || prim_changed || prim_cleared {
+            let taken = rt.x11wm.clone()
+            rt.x11wm = .None
+            if taken is .Some(wmc) {
+                let wm = wmc.clone()
+                wm.selection.x11_clipboard_changed = false
+                wm.selection.x11_clipboard_cleared = false
+                wm.selection.x11_primary_changed = false
+                wm.selection.x11_primary_cleared = false
+                rt.x11wm = .Some(move wm)
+            }
+            if clip_changed {
+                rt.publish_clipboard_bytes(false, clip_mimes, clip_bytes, true)
+            } else if clip_cleared && rt.xw.clip_is_x11 {
+                rt.xw.clip_active = false
+                rt.xw.clip_is_x11 = false
+                rt.xw.wl_clip_bytes = []
+                rt.xw.wl_clip_mimes = []
+                rt.broadcast_wl_offer(false, [], true)
+            }
+            if prim_changed {
+                rt.publish_clipboard_bytes(true, prim_mimes, prim_bytes, true)
+            } else if prim_cleared {
+                rt.xw.primary_active = false
+                rt.xw.wl_primary_bytes = []
+                rt.xw.wl_primary_mimes = []
+                rt.broadcast_wl_offer(true, [], true)
+            }
+        }
+    }
+}
+
+pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xwayland.X11WindowState, is_focused: bool) needs { vein.VeinSys } {
+    let win = vein.desktop.Window.new_x11(0x1000_0000u64 + xw.x11_win.to_u64(), xw.x11_win, xw.x, xw.y, xw.width, xw.height)
+    win.surface_id = xw.wl_surface_id
+    win.title = xw.title.clone()
+    win.app_id = xw.app_id.clone()
+    win.mapped = xw.mapped
+    win.fullscreen = (xw.state_flags & vein.xwayland.X11_STATE_FULLSCREEN) != 0u32
+    win.maximized = (xw.state_flags & (vein.xwayland.X11_STATE_MAXIMIZED_VERT | vein.xwayland.X11_STATE_MAXIMIZED_HORZ)) != 0u32
+    win.minimized = (xw.state_flags & vein.xwayland.X11_STATE_HIDDEN) != 0u32
+    win.activated = is_focused && !win.minimized
+
+    let existing_opt = rt.xw.ft_handles_by_xwin.get_cloned(xw.x11_win)
+    let handles: Vec<u64> = existing_opt ?? []
+    // Ensure every currently bound wlr_foreign_toplevel_manager has a handle for this X11 window.
+    for mi in 0..rt.handlers.foreign_toplevel.wlr_managers.len() {
+        let mgr = rt.handlers.foreign_toplevel.wlr_managers[mi]
+        let cid = vein.VeinSys.wl_obj_client(mgr)
+        let already = false
+        for hi in 0..handles.len() {
+            if vein.VeinSys.wl_obj_client(handles[hi]) == cid {
+                already = true
+                break
+            }
+        }
+        if !already {
+            let h = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
+            if h != 0u64 {
+                vein.wl.post_event(mgr, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
+                handles.push(h)
+                rt.handlers.foreign_toplevel.handles.push(vein.handlers.ForeignToplevelHandle { obj_id: h, window_id: win.id, is_ext: false })
+            }
+        }
+    }
+    for hi in 0..handles.len() {
+        vein.handlers.ForeignToplevelState.sync_window_to_handle(handles[hi], false, win)
+    }
+    rt.xw.ft_handles_by_xwin.insert(xw.x11_win, move handles)
+
+    // Keep space.windows synced too so late-binding watchers see X11 windows!
+    let found_sw = false
+    for si in 0..rt.space.windows.len() {
+        if rt.space.windows[si].id == win.id {
+            rt.space.windows[si].title = win.title.clone()
+            rt.space.windows[si].app_id = win.app_id.clone()
+            rt.space.windows[si].mapped = win.mapped
+            rt.space.windows[si].fullscreen = win.fullscreen
+            rt.space.windows[si].maximized = win.maximized
+            rt.space.windows[si].minimized = win.minimized
+            rt.space.windows[si].activated = win.activated
+            found_sw = true
+            break
+        }
+    }
+    if !found_sw {
+        rt.space.windows.push(move win)
+    }
+    rt.display.flush()
+}
+
+/// Initialize D-Bus RemoteDesktop portal frontend/backend watch when session bus is connected.
+pub fn ArteryRuntime.init_dbus_portal(mut rt: ArteryRuntime) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys } {
+    if rt.xw.dbus_portal_inited {
+        return
+    }
+    if rt.dbus_session is .Some(dc) {
+        rt.xw.dbus_portal_inited = true
+        let _ = provide { std.mem.Arena } {
+            let _ = dc.request_name("org.freedesktop.impl.portal.desktop.viewport", artery.services.name_flags()) catch { std.Malformed { .. } => 0i32 }
+            let _ = dc.add_match("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'") catch { std.Malformed { .. } => false }
+            let _ = dc.add_match("type='method_call',path='/org/freedesktop/portal/desktop'") catch { std.Malformed { .. } => false }
+            let enc = artery.services.TlvEncoder.new()
+            enc.push_str(artery.services.PORTAL_FRONTEND_NAME)
+            let rep_opt = try {
+                Option<artery.services.DbusMessage>.Some(dc.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", enc, 500i32)?)
+            } catch {
+                _ => Option<artery.services.DbusMessage>.None
+            }
+            if rep_opt is .Some(rep) {
+                if rep.kind == artery.services.EVENT_REPLY {
+                    let dec = artery.services.TlvDecoder.new(rep.body.clone())
+                    let owner = dec.read_str() catch { std.Malformed { .. } => "" }
+                    if !owner.is_empty() {
+                        rt.xw.portal_frontend_seen = true
+                        rt.xw.remote_desktop.frontend_owner = owner.clone()
+                        artery.sys.log_err("the portal frontend is now $owner")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Poll D-Bus session events for RemoteDesktop portal requests (fail-closed when headless!).
+pub fn ArteryRuntime.poll_dbus_portal(mut rt: ArteryRuntime) needs { artery.services.ArteryDbusSys, artery.sys.ArterySys } {
+    if rt.dbus_session is .Some(dc) {
+        let _ = dc.dispatch(0i32)
+        loop {
+            let msg_opt = dc.poll_event()
+            let msg = match msg_opt {
+                .Some(m) => m
+                .None => break,
+            }
+            if msg.kind == artery.services.EVENT_SIGNAL && msg.member == "NameOwnerChanged" {
+                let dec = artery.services.TlvDecoder.new(msg.body.clone())
+                let name = dec.read_str() catch { std.Malformed { .. } => "" }
+                let _old = dec.read_str() catch { std.Malformed { .. } => "" }
+                let new_owner = dec.read_str() catch { std.Malformed { .. } => "" }
+                if name == artery.services.PORTAL_FRONTEND_NAME && !new_owner.is_empty() {
+                    rt.xw.portal_frontend_seen = true
+                    rt.xw.remote_desktop.frontend_owner = new_owner.clone()
+                    artery.sys.log_err("the portal frontend is now $new_owner")
+                }
+                continue
+            }
+            if msg.kind != artery.services.EVENT_METHOD_CALL {
+                continue
+            }
+            if msg.iface == "org.freedesktop.DBus.Properties" {
+                let dec = artery.services.TlvDecoder.new(msg.body.clone())
+                let iface = dec.read_str() catch { std.Malformed { .. } => "" }
+                if msg.member == "Get" {
+                    let prop = dec.read_str() catch { std.Malformed { .. } => "" }
+                    let enc = artery.services.TlvEncoder.new()
+                    if iface == artery.services.REMOTE_DESKTOP_IFACE && prop == "AvailableDeviceTypes" {
+                        enc.push_variant_u32(artery.services.ALL_DEVICES)
+                    } else if prop == "version" {
+                        enc.push_variant_u32(if iface == artery.services.SCREENCAST_IFACE { 4u32 } else { 2u32 })
+                    } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableSourceTypes" {
+                        enc.push_variant_u32(3u32)
+                    } else if iface == artery.services.SCREENCAST_IFACE && prop == "AvailableCursorModes" {
+                        enc.push_variant_u32(7u32)
+                    } else {
+                        enc.push_variant_u32(0u32)
+                    }
+                    let _ = provide { std.mem.Arena } {
+                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
+                    }
+                } else {
+                    let enc = artery.services.TlvEncoder.new()
+                    enc.push_empty_array("{sv}")
+                    let _ = provide { std.mem.Arena } {
+                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
+                    }
+                }
+                continue
+            }
+            if msg.iface == artery.services.REMOTE_DESKTOP_IFACE {
+                if msg.member == "CreateSession" {
+                    let enc = artery.services.TlvEncoder.new()
+                    enc.push_u32(artery.services.PORTAL_RESPONSE_SUCCESS)
+                    enc.push_empty_array("{sv}")
+                    let _ = provide { std.mem.Arena } {
+                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
+                    }
+                } else if msg.member == "SelectDevices" {
+                    let wanted: u32 = 3u32
+                    let dec = artery.services.TlvDecoder.new(msg.body.clone())
+                    let _req = dec.read_str() catch { std.Malformed { .. } => "" }
+                    let _sess = dec.read_str() catch { std.Malformed { .. } => "" }
+                    let _app = dec.read_str() catch { std.Malformed { .. } => "" }
+                    if (try { Option<(str, u32)>.Some(dec.enter_array()?) } catch { std.Malformed { .. } => Option<(str, u32)>.None }) is .Some(arr_info) {
+                        for _ in 0..arr_info.1 {
+                            let ok_d = try { dec.enter_dict()?; true } catch { std.Malformed { .. } => false }
+                            if !ok_d { break }
+                            let k = dec.read_str() catch { std.Malformed { .. } => "" }
+                            let _sig = dec.enter_variant() catch { std.Malformed { .. } => "" }
+                            if k == "types" {
+                                wanted = dec.read_u32() catch { std.Malformed { .. } => wanted }
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    artery.sys.log_err("remote desktop: select devices $wanted")
+                    let offered = artery.services.shape_grant(wanted, false)
+                    if wanted == (artery.services.DEVICE_KEYBOARD | artery.services.DEVICE_POINTER)
+                        && offered == artery.services.DEVICE_POINTER {
+                        artery.sys.log_err("asked for the keyboard, mouse and is being offered the mouse")
+                    }
+                    let enc = artery.services.TlvEncoder.new()
+                    enc.push_u32(artery.services.PORTAL_RESPONSE_SUCCESS)
+                    enc.push_empty_array("{sv}")
+                    let _ = provide { std.mem.Arena } {
+                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
+                    }
+                } else if msg.member == "Start" {
+                    artery.sys.log_err("no desktop page is drawing, so refusing")
+                    let enc = artery.services.TlvEncoder.new()
+                    enc.push_u32(artery.services.PORTAL_RESPONSE_FAILED)
+                    enc.push_empty_array("{sv}")
+                    let _ = provide { std.mem.Arena } {
+                        let _ = dc.send_reply(msg.sender, msg.serial, enc) catch { std.Malformed { .. } => false }
+                    }
+                } else {
+                    let _ = provide { std.mem.Arena } {
+                        let _ = dc.send_error(msg.sender, msg.serial, "org.freedesktop.DBus.Error.AccessDenied", "refused") catch { std.Malformed { .. } => false }
+                    }
+                }
+            }
+        }
+    }
+}

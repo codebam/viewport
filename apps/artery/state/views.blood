@@ -159,6 +159,9 @@ pub struct View {
     pub capture_resolved: bool = false
     pub overview_scaled: bool = false
     pub box_rect: Rect = Rect {}
+    pub min_width: i32 = 0
+    pub min_height: i32 = 0
+    pub x11_win: u32 = 0
     pub clip: Option<Rect> = .None
     pub frame: Option<Rect> = .None
     pub scale: f64 = 1.0
