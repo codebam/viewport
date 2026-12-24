@@ -1,0 +1,211 @@
+namespace vein.render
+
+@derive(Copy, Show)
+pub enum MockOpKind {
+    Clear
+    Solid
+    Texture
+    Blur
+    Memory
+    Clip
+}
+
+@derive(Copy, Show)
+pub struct MockOp {
+    pub kind: MockOpKind
+    pub rect: vein.desktop.Rect
+    pub color: Color4
+    pub radii: CornerRadii
+    pub alpha: f32
+    pub tex_id: u64
+    pub blur_radius: f32
+}
+
+// Pure-Blood deterministic recording & software-rasterizing renderer for tests/fallback.
+pub struct MockRenderer {
+    pub width: i32
+    pub height: i32
+    pub next_tex_id: u64
+    pub ops: Vec<MockOp>
+    pub frames_rendered: u64
+    pub pixels: Vec<u8>
+}
+
+pub fn MockRenderer.new(width: i32, height: i32) -> MockRenderer {
+    let w = std.num.max(width, 1i32)
+    let h = std.num.max(height, 1i32)
+    let sz = w.to_u64() * h.to_u64() * 4u64
+    MockRenderer {
+        width: w,
+        height: h,
+        next_tex_id: 1u64,
+        ops: [],
+        frames_rendered: 0u64,
+        pixels: std.Vec.filled(sz, 0u8),
+    }
+}
+
+priv fn f32_to_u8(v: f32) -> u8 {
+    let c = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    (c * 255.0f32 + 0.5f32).to_u32().to_u8()
+}
+
+pub fn MockRenderer.upload_shm(mut m: MockRenderer, _pixels: [u8], _width: u32, _height: u32, _stride: u32, _fourcc: u32) -> TextureId {
+    let id = m.next_tex_id
+    m.next_tex_id += 1u64
+    TextureId.new(id)
+}
+
+pub fn MockRenderer.import_dmabuf(mut m: MockRenderer, _desc: DmabufDesc) -> TextureId {
+    let id = m.next_tex_id
+    m.next_tex_id += 1u64
+    TextureId.new(id)
+}
+
+pub fn MockRenderer.resize(mut m: MockRenderer, width: i32, height: i32) {
+    let w = std.num.max(width, 1i32)
+    let h = std.num.max(height, 1i32)
+    if w != m.width || h != m.height {
+        m.width = w
+        m.height = h
+        m.pixels = std.Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    }
+}
+
+priv fn mock_fill_rect(mut m: MockRenderer, r: vein.desktop.Rect, color: Color4, alpha: f32) {
+    let bounds = vein.desktop.Rect.new(0i32, 0i32, m.width, m.height)
+    if bounds.intersection(r) is .Some(clip) {
+        let cr = f32_to_u8(color.r)
+        let cg = f32_to_u8(color.g)
+        let cb = f32_to_u8(color.b)
+        let ca = f32_to_u8(color.a * alpha)
+        for py in clip.y..(clip.y + clip.height) {
+            for px in clip.x..(clip.x + clip.width) {
+                let off = (py.to_u64() * m.width.to_u64() + px.to_u64()) * 4u64
+                if off + 3u64 < m.pixels.len() {
+                    m.pixels[off] = cr
+                    m.pixels[off + 1u64] = cg
+                    m.pixels[off + 2u64] = cb
+                    m.pixels[off + 3u64] = ca
+                }
+            }
+        }
+    }
+}
+
+priv fn mock_record_element(mut m: MockRenderer, elem: RenderElement, dx: i32, dy: i32, radii_override: Option<CornerRadii>) {
+    match elem {
+        .Solid { rect, color, radii, alpha } => {
+            let shifted = vein.desktop.Rect.new(rect.x + dx, rect.y + dy, rect.width, rect.height)
+            let rad = radii_override ?? radii
+            m.ops.push(MockOp {
+                kind: .Solid,
+                rect: shifted,
+                color,
+                radii: rad,
+                alpha,
+                tex_id: 0u64,
+                blur_radius: 0.0f32,
+            })
+            mock_fill_rect(mut m, shifted, color, alpha)
+        }
+        .Texture { tex, dst, alpha, radii, .. } => {
+            let shifted = vein.desktop.Rect.new(dst.x + dx, dst.y + dy, dst.width, dst.height)
+            let rad = radii_override ?? radii
+            m.ops.push(MockOp {
+                kind: .Texture,
+                rect: shifted,
+                color: Color4.transparent(),
+                radii: rad,
+                alpha,
+                tex_id: tex.raw,
+                blur_radius: 0.0f32,
+            })
+        }
+        .Crop { clip, inner } => {
+            m.ops.push(MockOp {
+                kind: .Clip,
+                rect: vein.desktop.Rect.new(clip.x + dx, clip.y + dy, clip.width, clip.height),
+                color: Color4.transparent(),
+                radii: CornerRadii.zero(),
+                alpha: 1.0f32,
+                tex_id: 0u64,
+                blur_radius: 0.0f32,
+            })
+            mock_record_element(mut m, inner, dx, dy, radii_override)
+        }
+        .Rounded { radii, inner } => {
+            mock_record_element(mut m, inner, dx, dy, .Some(radii))
+        }
+        .Rescale { inner, .. } => {
+            mock_record_element(mut m, inner, dx, dy, radii_override)
+        }
+        .Relocate { dx: ox, dy: oy, inner } => {
+            mock_record_element(mut m, inner, dx + ox, dy + oy, radii_override)
+        }
+        .Blur { rect, radii, alpha, radius } => {
+            let shifted = vein.desktop.Rect.new(rect.x + dx, rect.y + dy, rect.width, rect.height)
+            let rad = radii_override ?? radii
+            m.ops.push(MockOp {
+                kind: .Blur,
+                rect: shifted,
+                color: Color4.transparent(),
+                radii: rad,
+                alpha,
+                tex_id: 0u64,
+                blur_radius: radius,
+            })
+        }
+        .Memory { dst, alpha, .. } => {
+            let shifted = vein.desktop.Rect.new(dst.x + dx, dst.y + dy, dst.width, dst.height)
+            m.ops.push(MockOp {
+                kind: .Memory,
+                rect: shifted,
+                color: Color4.transparent(),
+                radii: radii_override ?? CornerRadii.zero(),
+                alpha,
+                tex_id: 0u64,
+                blur_radius: 0.0f32,
+            })
+        }
+    }
+}
+
+pub fn MockRenderer.render_frame(mut m: MockRenderer, frame: OutputFrame) {
+    m.resize(frame.ctx.width, frame.ctx.height)
+    m.ops = []
+    let cc = frame.ctx.clear_color
+    let cr = f32_to_u8(cc.r)
+    let cg = f32_to_u8(cc.g)
+    let cb = f32_to_u8(cc.b)
+    let ca = f32_to_u8(cc.a)
+    let count = m.width.to_u64() * m.height.to_u64()
+    for i in 0..count {
+        let off = i * 4u64
+        m.pixels[off] = cr
+        m.pixels[off + 1u64] = cg
+        m.pixels[off + 2u64] = cb
+        m.pixels[off + 3u64] = ca
+    }
+    m.ops.push(MockOp {
+        kind: .Clear,
+        rect: vein.desktop.Rect.new(0i32, 0i32, m.width, m.height),
+        color: cc,
+        radii: CornerRadii.zero(),
+        alpha: 1.0f32,
+        tex_id: 0u64,
+        blur_radius: 0.0f32,
+    })
+    for elem in frame.elements {
+        mock_record_element(mut m, elem, 0i32, 0i32, .None)
+    }
+    m.frames_rendered += 1u64
+}
+
+pub fn MockRenderer.read_pixel(m: MockRenderer, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    if x < 0i32 || y < 0i32 || x >= m.width || y >= m.height {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let off = (y.to_u64() * m.width.to_u64() + x.to_u64()) * 4u64
+    (m.pixels[off], m.pixels[off + 1u64], m.pixels[off + 2u64], m.pixels[off + 3u64])
+}

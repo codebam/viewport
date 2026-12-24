@@ -1,0 +1,216 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.capture
+
+pub const CAPTURE_QUEUE_TIMEOUT_MS: u64 = 10_000
+pub const MAX_SCREENSHOT_ENCODERS: u64 = 4
+
+@derive(Copy, Eq)
+pub enum HitTargetKind {
+    LockSurface
+    LayerOverlay
+    LayerTop
+    ShellOverlay
+    View
+    LayerBottom
+    LayerBackground
+    ShellBackdrop
+    None
+}
+pub struct HitResult {
+    pub kind: HitTargetKind = .None
+    pub id: u64 = 0
+    pub local_x: f64 = 0.0
+    pub local_y: f64 = 0.0
+}
+
+priv fn point_in_rect(px: f64, py: f64, r: artery.state.views.Rect) -> bool {
+    if r.is_empty() {
+        return false
+    }
+    let rx1 = r.x.to_f64()
+    let ry1 = r.y.to_f64()
+    px >= rx1 && py >= ry1 && px < rx1 + r.width.to_f64() && py < ry1 + r.height.to_f64()
+}
+
+/// Unscale a point `(px, py)` about origin `(ox, oy)` for overview thumbnail hit-testing.
+pub fn unscale_about(px: f64, py: f64, ox: f64, oy: f64, scale: f64) -> (f64, f64) {
+    if scale <= 0.0 || scale.is_nan() {
+        return (px, py)
+    }
+    (ox + (px - ox) / scale, oy + (py - oy) / scale)
+}
+
+/// Authoritative hit-test matching `crates/viewport/src/state/capture.rs::surface_under`:
+/// lock -> Top/Overlay layers -> `shell.overlay` (`keep_focus`) -> views (top-to-bottom,
+/// clip_covers + unscale_about) -> Bottom/Background layers -> shell backdrop.
+pub fn surface_under(
+    px: f64,
+    py: f64,
+    locked: bool,
+    lock_surface_id: Option<u64>,
+    layers: [artery.state.render_frame.LayerSurfaceItem],
+    overlays: [artery.state.render_frame.ShellOverlayRect],
+    views: [artery.state.views.View],
+    stack_order: [u32]
+) -> HitResult {
+    if locked {
+        return HitResult { kind: .LockSurface, id: lock_surface_id ?? 0, local_x: px, local_y: py }
+    }
+
+    // Overlay (3) then Top (2) layers.
+    for target_level in [3u8, 2u8] {
+        for i in 0..layers.len() {
+            let l = layers[layers.len() - 1 - i]
+            if l.mapped && l.level == target_level && point_in_rect(px, py, l.rect) {
+                return HitResult {
+                    kind: if target_level == 3 { .LayerOverlay } else { .LayerTop },
+                    id: l.surface_id,
+                    local_x: px - l.rect.x.to_f64(),
+                    local_y: py - l.rect.y.to_f64(),
+                }
+            }
+        }
+    }
+
+    // Shell overlay rects intercept pointer events when present.
+    for i in 0..overlays.len() {
+        let ov = overlays[i]
+        if point_in_rect(px, py, ov.rect) {
+            return HitResult {
+                kind: .ShellOverlay,
+                id: i,
+                local_x: px - ov.rect.x.to_f64(),
+                local_y: py - ov.rect.y.to_f64(),
+            }
+        }
+    }
+
+    // Views top-to-bottom in stacking order.
+    for i in 0..stack_order.len() {
+        let vid = stack_order[stack_order.len() - 1 - i]
+        for j in 0..views.len() {
+            let v = views[j]
+            if v.id != vid || !v.mapped || !v.placed || !v.visible || v.minimized {
+                continue
+            }
+            let (ux, uy) = unscale_about(px, py, v.box_rect.x.to_f64(), v.box_rect.y.to_f64(), v.scale)
+            let hit_rect = match v.clip {
+                .Some(c) => {
+                    if artery.state.views.clip_covers(c, v.box_rect) {
+                        v.box_rect
+                    } else {
+                        v.box_rect.intersection(c) ?? artery.state.views.Rect {}
+                    }
+                }
+                .None => v.box_rect,
+            }
+            if point_in_rect(ux, uy, hit_rect) {
+                return HitResult {
+                    kind: .View,
+                    id: v.id.to_u64(),
+                    local_x: ux - v.box_rect.x.to_f64(),
+                    local_y: uy - v.box_rect.y.to_f64(),
+                }
+            }
+        }
+    }
+
+    // Bottom (1) then Background (0) layers.
+    for target_level in [1u8, 0u8] {
+        for i in 0..layers.len() {
+            let l = layers[layers.len() - 1 - i]
+            if l.mapped && l.level == target_level && point_in_rect(px, py, l.rect) {
+                return HitResult {
+                    kind: if target_level == 1 { .LayerBottom } else { .LayerBackground },
+                    id: l.surface_id,
+                    local_x: px - l.rect.x.to_f64(),
+                    local_y: py - l.rect.y.to_f64(),
+                }
+            }
+        }
+    }
+
+    HitResult { kind: .ShellBackdrop, id: 0, local_x: px, local_y: py }
+}
+
+@derive(Copy, Eq)
+pub enum CaptureKind {
+    Screencopy
+    ImageCopyCapture
+    Screenshot
+}
+pub struct PendingCapture {
+    pub id: u64
+    pub kind: CaptureKind
+    pub output_name: str
+    pub queued_ms: u64
+    pub r#region: artery.state.views.Rect
+    pub expected_w: u32
+    pub expected_h: u32
+}
+
+pub fn capture_region_servable(r#region: artery.state.views.Rect, mode_w: u32, mode_h: u32) -> bool {
+    r#region.width > 0
+        && r#region.height > 0
+        && r#region.x >= 0
+        && r#region.y >= 0
+        && r#region.x.to_i64() + r#region.width.to_i64() <= mode_w.to_i64()
+        && r#region.y.to_i64() + r#region.height.to_i64() <= mode_h.to_i64()
+}
+
+/// Queue for offscreen screencopy, image-copy-capture, and portal screenshots.
+/// Fail-closed security invariant: locking immediately reaps ALL queued unlocked requests.
+pub struct CaptureQueue {
+    pub pending: Vec<PendingCapture> = []
+    pub next_id: u64 = 1
+    pub live_encoders: u64 = 0
+}
+
+pub fn CaptureQueue.new() -> CaptureQueue {
+    CaptureQueue {}
+}
+
+pub fn CaptureQueue.enqueue(mut r#self: CaptureQueue, kind: CaptureKind, output_name: str, r#region: artery.state.views.Rect, now_ms: u64, locked: bool) -> Option<u64> {
+    if locked {
+        return .None
+    }
+    let id = r#self.next_id
+    r#self.next_id += 1
+    r#self.pending.push(PendingCapture {
+        id,
+        kind,
+        output_name: output_name.clone(),
+        queued_ms: now_ms,
+        r#region,
+        expected_w: if r#region.width > 0 { r#region.width.to_u32() } else { 0 },
+        expected_h: if r#region.height > 0 { r#region.height.to_u32() } else { 0 },
+    })
+    .Some(id)
+}
+
+/// Immediately cancel and return IDs of all pending capture requests when session locks.
+pub fn CaptureQueue.reap_on_lock(mut r#self: CaptureQueue) -> Vec<u64> {
+    let reaped: Vec<u64> = []
+    for i in 0..r#self.pending.len() {
+        reaped.push(r#self.pending[i].id)
+    }
+    r#self.pending = []
+    reaped
+}
+
+/// Expire capture requests older than CAPTURE_QUEUE_TIMEOUT_MS.
+pub fn CaptureQueue.reap_expired(mut r#self: CaptureQueue, now_ms: u64) -> Vec<u64> {
+    let expired: Vec<u64> = []
+    let keep: Vec<PendingCapture> = []
+    for i in 0..r#self.pending.len() {
+        let req_id = r#self.pending[i].id
+        let qms = r#self.pending[i].queued_ms
+        if now_ms > qms && (now_ms - qms) >= CAPTURE_QUEUE_TIMEOUT_MS {
+            expired.push(req_id)
+        } else {
+            keep.push(r#self.pending[i].clone())
+        }
+    }
+    r#self.pending = keep
+    expired
+}

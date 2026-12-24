@@ -1,0 +1,724 @@
+/// SPDX-License-Identifier: MIT
+/// Comprehensive pure-Blood unit test suite for `artery_ipc`.
+/// Ports unit tests from `crates/viewport-ipc/src/{geometry,lib,js,request,event}.rs`,
+/// `request/tests.rs`, and `event/tests.rs`.
+namespace artery_ipc
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn must_parse(raw: str) -> Request {
+    match parse_str(raw) {
+        .Ok(r) => r,
+        .Err(e) => {
+            assert false
+            .Quit
+        },
+    }
+}
+
+priv fn must_parse_err(raw: str) -> ParseError {
+    match parse_str(raw) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            .NotAnObject
+        },
+    }
+}
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    if count == 0 || chunk.is_empty() { return "" }
+    let doubled: str = chunk.clone()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len() * count)
+    let rem: u64 = count
+    while rem > 0 {
+        if (rem & 1u64) == 1u64 {
+            b.push_str(doubled)
+        }
+        rem = rem >> 1u64
+        if rem > 0 {
+            let next: str = doubled.clone()
+            next.push(doubled)
+            doubled = next
+        }
+    }
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// geometry.rs tests
+// ---------------------------------------------------------------------------
+
+test "partial_box_absence_keeps_current" {
+    let current: Box = Box.new(10, 20, 300, 400)
+    let v: std.json.Value = std.json.Value.parse(r#"{"width":500}"#)?
+    let .Ok(partial) = j_parse_partial_box(v) else { assert false; return }
+    assert partial.resolve(current) == Box.new(10, 20, 500, 400)
+}
+
+test "partial_box_explicit_zero_is_not_absence" {
+    let current: Box = Box.new(10, 20, 300, 400)
+    let v: std.json.Value = std.json.Value.parse(r#"{"x":0}"#)?
+    let .Ok(partial) = j_parse_partial_box(v) else { assert false; return }
+    assert partial.resolve(current) == Box.new(0, 20, 300, 400)
+}
+
+test "degenerate_box_is_rejected" {
+    assert !Box.new(0, 0, 0, 100).is_valid()
+    assert !Box.new(0, 0, 100, -1).is_valid()
+    assert !Box.new(0, 0, 100, 0).is_valid()
+    assert Box.new(0, 0, 1, 1).is_valid()
+}
+
+test "transform_names_match_the_c_build" {
+    let cases: [(Transform, str); 8] = [
+        (.Normal, "normal"),
+        (.Rot90, "90"),
+        (.Rot180, "180"),
+        (.Rot270, "270"),
+        (.Flipped, "flipped"),
+        (.Flipped90, "flipped-90"),
+        (.Flipped180, "flipped-180"),
+        (.Flipped270, "flipped-270"),
+    ]
+    for i in 0..8 {
+        let (tr, name) = cases[i]
+        assert tr.wire_name() == name
+        assert Transform.from_wire_name(name) == .Some(tr)
+    }
+    assert Transform.from_wire_name("invalid") == .None
+}
+
+// ---------------------------------------------------------------------------
+// lib.rs / parse.blood tests
+// ---------------------------------------------------------------------------
+
+test "malformed_json_is_reported_against_ipc" {
+    let err: ParseError = must_parse_err("{ nope")
+    assert err.context() == "ipc"
+    assert err is .Malformed { .. }
+}
+
+test "a_non_object_root_is_rejected" {
+    let samples: [str; 5] = ["[]", "\"hi\"", "5", "null", "true"]
+    for i in 0..5 {
+        assert must_parse_err(samples[i]) == .NotAnObject
+    }
+}
+
+test "non_string_type_does_not_reach_dispatch" {
+    let samples: [str; 9] = [
+        r#"{"type":5}"#,
+        r#"{"type":null}"#,
+        r#"{"type":{}}"#,
+        r#"{"type":true}"#,
+        r#"{"type":[]}"#,
+        r#"{"type":{"x":[1,2,3]}}"#,
+        r#"{}"#,
+        r#"{"type":"view.close","type":5}"#,
+        r#"{"type":"view.close","type":{}}"#,
+    ]
+    for i in 0..9 {
+        assert must_parse_err(samples[i]) == .MissingType
+    }
+}
+
+test "a_broken_document_is_malformed_whatever_its_type_says" {
+    let samples: [str; 5] = [
+        "[1,",
+        "[1, 2] x",
+        "\"hi\" x",
+        "{ nope",
+        r#"{"type":"view.close","id":1} x"#,
+    ]
+    for i in 0..5 {
+        let err: ParseError = must_parse_err(samples[i])
+        assert err is .Malformed { .. }
+    }
+}
+
+test "nesting_past_the_recursion_limit_is_malformed" {
+    let deep: str = "{\"type\":\"view.focus\",\"x\":${repeat_str("[", 200)}${repeat_str("]", 200)}}"
+    let err: ParseError = must_parse_err(deep)
+    assert err.context() == "ipc"
+    assert err is .Malformed { .. }
+}
+
+test "a_repeated_type_is_reported_by_its_last_value" {
+    let e1: ParseError = must_parse_err(r#"{"type":"view.close","type":"view.teleport"}"#)
+    assert e1.context() == "view.teleport"
+    let e2: ParseError = must_parse_err(r#"{"type":5,"type":"view.teleport"}"#)
+    assert e2.context() == "view.teleport"
+}
+
+test "every_request_type_is_known" {
+    let declared: Vec<VariantSchema> = request_variants()
+    assert declared.len() == 115
+    for i in 0..declared.len() {
+        assert is_known_type(declared[i].wire_name)
+    }
+}
+
+test "wire_vocabulary_counts_and_bidirectional_set_are_exact" {
+    let reqs: Vec<VariantSchema> = request_variants()
+    let evts: Vec<VariantSchema> = event_variants()
+    let req_set: Set<str> = Set.new<str>()
+    let evt_set: Set<str> = Set.new<str>()
+    let all_set: Set<str> = Set.new<str>()
+    for i in 0..reqs.len() {
+        let _ = req_set.insert(reqs[i].wire_name.clone())
+        let _ = all_set.insert(reqs[i].wire_name.clone())
+    }
+    for i in 0..evts.len() {
+        let _ = evt_set.insert(evts[i].wire_name.clone())
+        let _ = all_set.insert(evts[i].wire_name.clone())
+    }
+    assert req_set.len() == 115
+    assert evt_set.len() == 48
+    assert all_set.len() == 159
+    let overlap_count: u64 = 0
+    for i in 0..reqs.len() {
+        let w: str = reqs[i].wire_name
+        if evt_set.contains(w) {
+            overlap_count += 1
+            assert w == "session.lock" || w == "session.unlock" || w == "shell.command" || w == "tray.menu.closed"
+        }
+    }
+    assert overlap_count == 4
+}
+
+test "unknown_type_is_reported_against_itself" {
+    let err: ParseError = must_parse_err(r#"{"type":"view.teleport"}"#)
+    assert err.context() == "view.teleport"
+    assert err.message() == "unknown IPC message type 'view.teleport'"
+}
+
+test "huge_unknown_type_name_is_truncated_before_echo" {
+    let huge_ascii: str = repeat_str("a", 5000)
+    let e1: ParseError = must_parse_err("{\"type\":\"${huge_ascii}\"}")
+    let c1: str = e1.context()
+    assert c1.len() <= MAX_TYPE_NAME_BYTES + 3
+    assert c1.ends_with("…")
+    let huge_utf8: str = repeat_str("é", 500)
+    let e2: ParseError = must_parse_err("{\"type\":\"${huge_utf8}\"}")
+    let c2: str = e2.context()
+    assert c2.len() <= MAX_TYPE_NAME_BYTES + 3
+    assert c2.ends_with("…")
+    let ev: Event = e2.to_event()
+    match ev {
+        .Error { context, message } => {
+            assert context == c2
+            assert message.len() < 200
+        },
+        _ => assert false,
+    }
+}
+
+test "huge_bad_body_message_is_truncated_before_echo" {
+    let filler: str = repeat_str("a", 5000)
+    let err: ParseError = must_parse_err("{\"type\":\"view.focus\",\"id\":\"${filler}\"}")
+    match err {
+        .BadBody { name, message } => {
+            assert name == "view.focus"
+            assert message.len() <= MAX_ERROR_MESSAGE_BYTES + 3
+            assert message.ends_with("…")
+            assert message.contains("invalid type")
+        },
+        _ => assert false,
+    }
+    let short_err: ParseError = must_parse_err(r#"{"type":"view.focus","id":"seven"}"#)
+    match short_err {
+        .BadBody { message, .. } => {
+            assert message.contains("seven")
+            assert !message.ends_with("…")
+        },
+        _ => assert false,
+    }
+}
+
+test "known_type_with_bad_body_and_view_capture" {
+    let e1: ParseError = must_parse_err(r#"{"type":"view.focus","id":"seven"}"#)
+    assert e1.context() == "view.focus"
+    assert e1 is .BadBody { .. }
+    let e2: ParseError = must_parse_err(r#"{"type":"view.capture","id":7}"#)
+    assert e2.context() == "view.capture"
+    assert e2 is .BadBody { .. }
+    let e3: ParseError = must_parse_err(r#"{"type":"view.capture","id":7,"capture":1}"#)
+    assert e3.context() == "view.capture"
+    assert e3 is .BadBody { .. }
+}
+
+test "shell_command_bad_args_is_bad_body_not_unknown" {
+    let err: ParseError = must_parse_err(r#"{"type":"shell.command","command":"view.move","args":[2]}"#)
+    assert err is .BadBody { .. }
+    assert err.context() == "shell.command"
+}
+
+test "errors_become_error_events" {
+    let ev: Event = ParseError.NotAnObject.to_event()
+    assert ev == .Error { context: "ipc", message: "JSON root is not an object" }
+}
+
+test "to_string_emits_single_line_json" {
+    let line: str = to_string(.Error { context: "ipc", message: "line1\nline2" })
+    assert !line.contains("\n")
+    assert line.contains("\\n")
+}
+
+// ---------------------------------------------------------------------------
+// js.rs tests
+// ---------------------------------------------------------------------------
+
+test "js_string_literal_escaping" {
+    assert string_literal("a\"b") == "\"a\\\"b\""
+    assert string_literal("a\\b") == "\"a\\\\b\""
+    assert string_literal("a\nb") == "\"a\\nb\""
+    assert string_literal("a\r\nb") == "\"a\\r\\nb\""
+    assert string_literal("a\u{2028}b") == "\"a\\u2028b\""
+    assert string_literal("a\u{2029}b") == "\"a\\u2029b\""
+    assert string_literal("a\u{1}b") == "\"a\\u0001b\""
+    assert string_literal(r#"{"type":"view.layout","id":1}"#) == r#""{\"type\":\"view.layout\",\"id\":1}""#
+}
+
+test "js_shim_and_subframe_guard_contracts" {
+    assert BRIDGE_SHIM.contains("window.webkit.messageHandlers.viewport")
+    assert BRIDGE_SHIM.contains("postMessage")
+    assert BRIDGE_SHIM.contains(BINDING)
+    assert BRIDGE_SHIM.contains("JSON.stringify(message)")
+    assert BRIDGE_SHIM.contains("typeof serialized !== 'string'")
+    assert BRIDGE_SHIM.contains("window.top !== window")
+    assert SUBFRAME_GUARD.contains("window.top === window")
+    assert SUBFRAME_GUARD.contains("messageHandlers")
+    assert SUBFRAME_GUARD.contains("Object.defineProperty")
+}
+
+test "js_origin_policy_local_and_rejected_urls" {
+    let locals: [str; 10] = [
+        "file:///usr/share/viewport/shell/index.html",
+        "file:/usr/share/viewport/shell/index.html",
+        "file://localhost/usr/share/viewport/shell/index.html",
+        "http://localhost:3000/",
+        "https://localhost/",
+        "http://127.0.0.1:8080/shell",
+        "http://[::1]:3000",
+        "https://[::1]",
+        "http://localhost:65535/",
+        "https://[::1]:65535",
+    ]
+    for i in 0..10 {
+        assert shell_url_allowed(locals[i])
+    }
+    let bad: [str; 22] = [
+        r"file:///\\evil.example/share",
+        r"file://\evil.example/share",
+        r"file:/\evil.example/share",
+        r"file:\\evil.example\share",
+        r"http://localhost\@evil.example/",
+        "file:localhost",
+        "file:localhost/usr/share/viewport/shell/index.html",
+        "file:127.0.0.1/usr/share/viewport/shell/index.html",
+        "http://localhost:65536/",
+        "http://localhost:99999/",
+        "http://127.0.0.1:70000/shell",
+        "https://[::1]:65536/",
+        "file://localhost:65536/usr/share/viewport/shell/index.html",
+        "http://localhost:99999999999999999999/",
+        "https://example.com/",
+        "http://localhost.evil.example/",
+        "http://evil.example/?localhost",
+        "http://localhost@evil.example/",
+        "http://127.0.0.1.evil.example/",
+        "http://127.0.0.2/",
+        "data:text/html,<script>",
+        "",
+    ]
+    for i in 0..22 {
+        assert !shell_url_allowed(bad[i])
+    }
+    assert shell_url_allowed_with("https://example.com/", true)
+    assert !shell_url_allowed_with("https://example.com/", false)
+}
+
+test "js_dispatch_and_bridge_script_and_file_url" {
+    assert dispatch(r#"{"type":"view.added","id":1}"#) == "window.dispatchEvent(new CustomEvent('viewport',{detail:JSON.parse(\"{\\\"type\\\":\\\"view.added\\\",\\\"id\\\":1}\")}));"
+    let script: str = bridge_script("a\"b", "  var ORIGIN = 'http://127.0.0.1:1';\n", "  function post(m, b) {}\n", "  pump();\n")
+    assert script.contains("if (window.top !== window) {\n    return;\n  }")
+    assert script.contains("var TOKEN = \"a\\\"b\"")
+    assert script.contains("if (!ALLOW_REMOTE && !bridgeOriginAllowed())")
+    assert script.contains("VIEWPORT_ALLOW_REMOTE_SHELL=1")
+    assert script.contains("Promise.resolve().then(flush)")
+    assert script.contains("post(batch.join('\\n'), true)")
+    assert script.contains("if (message.indexOf('\\n') !== -1)")
+    assert script.contains("window.addEventListener('pagehide', flush)")
+    assert script.contains("window.addEventListener('beforeunload', flush)")
+    assert script.contains("var ORIGIN = 'http://127.0.0.1:1';")
+    assert script.contains("function post(m, b) {}")
+    assert script.contains("pump();")
+    let sender_idx: u64 = script.find("window.__viewport_send")?
+    let shim_idx: u64 = script.find("window.webkit.messageHandlers.viewport = handler")?
+    assert sender_idx < shim_idx
+
+    let fu: str = file_url("/tmp/my wall\\pic #1?.png")
+    assert fu == "file:///tmp/my%20wall%5Cpic%20%231%3F.png"
+    assert is_local_shell_url(fu)
+}
+
+// ---------------------------------------------------------------------------
+// request.rs / request/tests.rs tests
+// ---------------------------------------------------------------------------
+
+test "secret_redaction_and_zeroize" {
+    let s: Secret = Secret.new("hunter2")
+    assert s.expose() == "hunter2"
+    assert "${s}" == "<secret>"
+    s.zeroize()
+    assert s.expose() == ""
+}
+
+test "view_id_bounds_and_extremes" {
+    assert must_parse_err(r#"{"type":"view.focus","id":4294967297}"#) is .BadBody { .. }
+    assert must_parse_err(r#"{"type":"view.focus","id":-1}"#) is .BadBody { .. }
+    assert must_parse_err(r#"{"type":"view.close","id":-1}"#) is .BadBody { .. }
+    assert must_parse_err(r#"{"type":"view.layout","id":-1,"x":0,"y":0,"width":1,"height":1}"#) is .BadBody { .. }
+    assert must_parse(r#"{"type":"view.focus","id":0}"#) == .ViewFocus { id: 0 }
+    assert must_parse(r#"{"type":"view.focus","id":4294967295}"#) == .ViewFocus { id: 4294967295 }
+}
+
+test "view_defaults_and_required_booleans" {
+    assert must_parse(r#"{"type":"view.visible","id":7}"#) == .ViewVisible { id: 7, visible: true }
+    assert must_parse(r#"{"type":"view.fullscreen","id":7}"#) == .ViewFullscreen { id: 7, fullscreen: false }
+    assert must_parse(r#"{"type":"view.maximized","id":7}"#) == .ViewMaximized { id: 7, maximized: false }
+    assert must_parse(r#"{"type":"view.minimized","id":7}"#) == .ViewMinimized { id: 7, minimized: false }
+    assert must_parse(r#"{"type":"view.opacity_rule","id":7}"#) == .ViewOpacityRule { id: 7, opacity: 1.0 }
+    assert must_parse(r#"{"type":"view.capture","id":7,"capture":false}"#) == .ViewCapture { id: 7, capture: false }
+    assert must_parse_err(r#"{"type":"view.capture","id":7,"capture":"false"}"#) is .BadBody { .. }
+    assert must_parse(r#"{"type":"view.blur","id":7,"blur":true}"#) == .ViewBlur { id: 7, blur: true }
+    assert must_parse_err(r#"{"type":"view.blur","id":7}"#) is .BadBody { .. }
+    assert must_parse(r#"{"type":"view.query"}"#) == .ViewQuery { since: .None }
+    assert must_parse(r#"{"type":"view.query","since":7}"#) == .ViewQuery { since: .Some(7) }
+    assert must_parse(r#"{"type":"view.query","since":null}"#) == .ViewQuery { since: .None }
+    assert must_parse_err(r#"{"type":"view.query","since":-1}"#) is .BadBody { .. }
+}
+
+test "view_layout_resolution_and_fast_path" {
+    let raw: str = r#"{"type":"view.layout","id":3,"x":10,"y":20,"width":800,"height":600,"scale":0.5,"clip":{"height":40},"floating":true,"square":true}"#
+    let .Some(fast) = decode_view_layout(raw) else { assert false; return }
+    assert fast.id == 3
+    assert fast.floating
+    assert fast.square
+    let .Ok(.ViewLayout(parsed)) = parse_str(raw) else { assert false; return }
+    assert parsed == fast
+    let .Some(res) = parsed.resolve(Box.new(0, 0, 1, 1)) else { assert false; return }
+    assert res.box_ == Box.new(10, 20, 800, 600)
+    assert res.scale == 0.5
+    assert res.clip == .Some(Box.new(10, 20, 800, 40))
+
+    let .ViewLayout(degen) = must_parse(r#"{"type":"view.layout","id":3,"width":0}"#) else { assert false; return }
+    assert degen.resolve(Box.new(0, 0, 100, 100)) == .None
+
+    let .ViewLayout(s0) = must_parse(r#"{"type":"view.layout","id":3,"scale":0}"#) else { assert false; return }
+    let .Some(rs0) = s0.resolve(Box.new(0, 0, 10, 10)) else { assert false; return }
+    assert rs0.scale == 1.0
+    let .ViewLayout(s2) = must_parse(r#"{"type":"view.layout","id":3,"scale":1.5}"#) else { assert false; return }
+    let .Some(rs2) = s2.resolve(Box.new(0, 0, 10, 10)) else { assert false; return }
+    assert rs2.scale == 1.0
+
+    // Escaped tag declines fast path, still decodes cleanly through parse().
+    let esc: str = r#"{"type":"view.la\u0079out","id":3,"width":800}"#
+    assert decode_view_layout(esc) == .None
+    assert parse_str(esc) is .Ok(.ViewLayout(_))
+    // Duplicate field rejected.
+    assert decode_view_layout(r#"{"type":"view.layout","id":3,"width":800,"width":900}"#) == .None
+    assert must_parse_err(r#"{"type":"view.layout","id":3,"width":800,"width":900}"#) is .BadBody { .. }
+}
+
+test "wheel_notches_clamping" {
+    assert MAX_WHEEL_NOTCHES == 255
+    assert must_parse(r#"{"type":"input.scroll","dx":256,"dy":-100000}"#) == .InputScroll { dx: 255, dy: -255 }
+    assert must_parse(r#"{"type":"input.scroll","dy":9999999999}"#) == .InputScroll { dx: 0, dy: 255 }
+    assert must_parse(r#"{"type":"input.scroll","dx":-255,"dy":255}"#) == .InputScroll { dx: -255, dy: 255 }
+    assert must_parse(r#"{"type":"tray.scroll","id":"a/b","delta":2147483647}"#) == .TrayScroll { id: "a/b", delta: 255, orientation: "" }
+    assert must_parse(r#"{"type":"tray.scroll","id":"a/b","delta":-2147483648}"#) == .TrayScroll { id: "a/b", delta: -255, orientation: "" }
+}
+
+test "request_explicit_null_and_caps" {
+    let nulls: [str; 4] = [
+        r#"{"type":"config.layout_extensions","extensions":null}"#,
+        r#"{"type":"config.extensions","enable":null}"#,
+        r#"{"type":"config.extensions","disable":null}"#,
+        r#"{"type":"notification.forget","id":null}"#,
+    ]
+    for i in 0..4 {
+        assert must_parse_err(nulls[i]) is .BadBody { .. }
+    }
+    assert must_parse(r#"{"type":"config.extensions"}"#) == .ConfigExtensions { enabled: .None, hot_reload: .None, enable: .None, disable: .None }
+    assert must_parse(r#"{"type":"config.extensions","enable":[],"disable":[]}"#) == .ConfigExtensions { enabled: .None, hot_reload: .None, enable: .Some([]), disable: .Some([]) }
+
+    let deep: str = "${repeat_str("[", MAX_CONFIG_VALUE_DEPTH + 1)}1${repeat_str("]", MAX_CONFIG_VALUE_DEPTH + 1)}"
+    let err_deep: ParseError = must_parse_err("{\"type\":\"config.rules\",\"value\":${deep}}")
+    match err_deep {
+        .BadBody { name, message } => {
+            assert name == "config.rules"
+            assert message.contains("nested deeper")
+        },
+        _ => assert false,
+    }
+    // Depth exactly at the cap passes config_value_error cleanly (VM clone cap is 32).
+    let at_depth_val: std.json.Value = std.json.Value.parse("${repeat_str("[", MAX_CONFIG_VALUE_DEPTH)}1${repeat_str("]", MAX_CONFIG_VALUE_DEPTH)}")?
+    assert config_value_error(at_depth_val) == .None
+}
+
+test "config_value_byte_cap_enforced" {
+    let big: str = repeat_str("x", MAX_CONFIG_VALUE_BYTES + 1)
+    let err_big: Option<str> = config_value_error(.Str { value: big })
+    match err_big {
+        .Some(msg) => assert msg.contains("bytes"),
+        .None => assert false,
+    }
+    let at_cap: str = repeat_str("x", MAX_CONFIG_VALUE_BYTES - 2)
+    assert config_value_error(.Str { value: at_cap }) == .None
+}
+
+test "request_redacts_secrets_and_metadata_flags" {
+    let net: Request = .NetworkConnect { ssid: "kitchen", passphrase: .Some("hunter2") }
+    let np: str = net.redacted_debug()
+    assert !np.contains("hunter2")
+    assert np.contains("<secret>")
+    assert np.contains("kitchen")
+
+    let save: Request = .SessionSave { state: r#"{"views":[{"title":"secret window"}]}"# }
+    let sp: str = save.redacted_debug()
+    assert !sp.contains("secret window")
+    assert sp.contains("<secret>")
+
+    let exec: Request = .ShellExec { command: "curl https://example.invalid/?token=hunter2" }
+    let ep: str = exec.redacted_debug()
+    assert !ep.contains("hunter2")
+    assert ep.contains("<secret>")
+
+    let verb: Request = .ShellCommand { command: "workspace.switch", args: ["2"] }
+    assert verb.redacted_debug().contains("workspace.switch")
+
+    assert Request.ViewQuery { since: .None }.reads_only()
+    assert !Request.ViewClose { id: 1 }.reads_only()
+    assert Request.ViewFocus { id: 1 }.moves_focus()
+    assert !Request.ViewClose { id: 1 }.moves_focus()
+    assert Request.SessionUnlock { generation: 1, password: Secret.new("pw") }.acts_while_locked()
+    assert !Request.ShellExec { command: "ls" }.acts_while_locked()
+    assert verb.cli_group() == "shell"
+    assert verb.cli_verb() == "command"
+    assert Request.Quit.cli_group() == ""
+    assert Request.Quit.cli_verb() == "quit"
+}
+
+test "all_23_c_dispatch_table_entries_parse" {
+    let table: [str; 23] = [
+        r#"{"type":"view.layout","id":1}"#,
+        r#"{"type":"view.visible","id":1}"#,
+        r#"{"type":"view.fullscreen","id":1}"#,
+        r#"{"type":"view.focus","id":1}"#,
+        r#"{"type":"view.close","id":1}"#,
+        r#"{"type":"view.opacity","id":1}"#,
+        r#"{"type":"view.query"}"#,
+        r#"{"type":"shell.focus"}"#,
+        r#"{"type":"shell.overview","active":true}"#,
+        r#"{"type":"session.save","state":"{}"}"#,
+        r#"{"type":"session.query"}"#,
+        r#"{"type":"notification.action","id":1,"action":"open"}"#,
+        r#"{"type":"notification.dismiss","id":1}"#,
+        r#"{"type":"notification.expire","id":1}"#,
+        r#"{"type":"output.configure","name":"DP-1"}"#,
+        r#"{"type":"output.hdr","name":"DP-1","enabled":true}"#,
+        r#"{"type":"output.confirm"}"#,
+        r#"{"type":"output.active","name":"DP-1"}"#,
+        r#"{"type":"output.query"}"#,
+        r#"{"type":"output.test_add"}"#,
+        r#"{"type":"output.test_remove"}"#,
+        r#"{"type":"bind.add","chord":"Mod4+a","action":"focus.parent"}"#,
+        r#"{"type":"quit"}"#,
+    ]
+    for i in 0..23 {
+        let _ = must_parse(table[i])
+    }
+}
+
+test "output_configure_and_gesture_capture_parse" {
+    let .OutputConfigure(cfg) = must_parse(
+        r#"{"type":"output.configure","name":"DP-1","mode":{"width":2560,"height":1440,"refresh":143998},"scale":1.25,"transform":"flipped-90","vrr":"game-or-video","mirror":"HDMI-A-1"}"#,
+    ) else { assert false; return }
+    assert cfg.name == "DP-1"
+    assert cfg.mode == .Some(ModeRequest { width: 2560, height: 1440, refresh: 143998 })
+    assert cfg.transform == .Some(.Flipped90)
+    assert cfg.vrr == .Some(.GameOrVideo)
+    assert cfg.mirror == .Some("HDMI-A-1")
+
+    let .GestureCapture { gestures } = must_parse(
+        r#"{"type":"gesture.capture","gestures":[{"kind":"swipe","fingers":3},{"kind":"pinch","fingers":2}]}"#,
+    ) else { assert false; return }
+    assert gestures.len() == 2
+    assert gestures[0] == GestureCaptureSpec { kind: .Swipe, fingers: 3 }
+    assert gestures[1] == GestureCaptureSpec { kind: .Pinch, fingers: 2 }
+}
+
+// ---------------------------------------------------------------------------
+// event.rs / event/tests.rs tests
+// ---------------------------------------------------------------------------
+
+test "css_gaps_shorthand_and_round_trip" {
+    let v1: std.json.Value = std.json.Value.parse("7")?
+    assert CssGaps.from_json_value(v1) == .Ok(CssGaps { top: 7, right: 7, bottom: 7, left: 7 })
+    let v2: std.json.Value = std.json.Value.parse("[10,20]")?
+    assert CssGaps.from_json_value(v2) == .Ok(CssGaps { top: 10, right: 20, bottom: 10, left: 20 })
+    let v3: std.json.Value = std.json.Value.parse("[1,2,3]")?
+    assert CssGaps.from_json_value(v3) == .Ok(CssGaps { top: 1, right: 2, bottom: 3, left: 2 })
+    let v4: std.json.Value = std.json.Value.parse("[1,2,3,4]")?
+    let .Ok(g4) = CssGaps.from_json_value(v4) else { assert false; return }
+    assert g4 == CssGaps { top: 1, right: 2, bottom: 3, left: 4 }
+    let w: std.json.Writer = std.json.Writer.new()
+    g4.write_json(mut w)
+    let vo: std.json.Value = std.json.Value.parse(w.finish())?
+    assert CssGaps.from_json_value(vo) == .Ok(g4)
+    let v5: std.json.Value = std.json.Value.parse("[1,2,3,4,5]")?
+    assert CssGaps.from_json_value(v5) is .Err(_)
+}
+
+test "event_privacy_and_debug_redaction" {
+    let notif: Notification = Notification {
+        id: 9, app_name: "Chat", icon: "", summary: "Alice",
+        body: "meet me at the pier", urgency: 2, timeout: -1, actions: [], at: 12,
+    }
+    assert !notif.redacted_debug().contains("Alice")
+    assert !notif.redacted_debug().contains("meet me at the pier")
+    assert notif.redacted_debug().contains("<secret>")
+
+    let clip: ClipboardEntry = ClipboardEntry { id: 41, text: "correct horse battery staple" }
+    let clip_s: str = "${clip}"
+    assert !clip_s.contains("correct horse")
+    assert clip_s.contains("<secret>")
+    assert clip_s.contains("41")
+
+    let usage: AiUsage = AiUsage {
+        provider: "openai", primary: .Some(87.5), secondary: .None,
+        remaining: .Some(12.5), primary_seconds: .Some(3600),
+        secondary_seconds: .None, primary_reset: .Some("resets-2031-01-01"),
+        secondary_reset: .None,
+    }
+    let up: str = usage.redacted_debug()
+    assert up.contains("openai")
+    assert !up.contains("87.5")
+    assert !up.contains("resets-2031-01-01")
+    assert up.contains("<secret>")
+
+    let priv_ev: Event = .AiAuth {
+        provider: "openai", state: "pending",
+        url: .Some("https://example.invalid/device"),
+        code: .Some("WXYZ-1234"), message: .None,
+    }
+    assert priv_ev.is_private()
+    let pd: str = priv_ev.redacted_debug()
+    assert pd.contains("pending")
+    assert !pd.contains("WXYZ-1234")
+    assert !pd.contains("example.invalid")
+    assert !Event.ViewFocused { id: 7 }.is_private()
+}
+
+test "event_output_layout_mhz_and_empty_string_round_trip" {
+    let ev: Event = .OutputLayout {
+        outputs: [OutputInfo {
+            name: "DP-1", make: "", model: "", serial: "",
+            physical_width_mm: .Some(597), physical_height_mm: .Some(336),
+            enabled: true, role: .MirrorSource, mirror_source: .None,
+            vrr: .Fullscreen, vrr_effective: true, active: true,
+            x: 0, y: 0, width: 2560, height: 1440,
+            usable_x: 0, usable_y: 32, usable_width: 2560, usable_height: 1408,
+            hdr: false, hdr_capable: true, scale: 1.0, transform: .Normal,
+            modes: [Mode { width: 2560, height: 1440, refresh: 143998, preferred: true, current: true }],
+        }],
+    }
+    let line: str = to_json_line(ev)
+    assert line.contains("\"make\":\"\"")
+    assert line.contains("\"refresh\":143998")
+    assert !line.contains(":null")
+    assert Event.from_json_str(line) == .Ok(ev)
+}
+
+test "event_all_48_variants_round_trip_no_nulls" {
+    let notif: Notification = Notification {
+        id: 5, app_name: "mpv", icon: "mpv", summary: "Now playing",
+        body: "Track", urgency: 1, timeout: -1,
+        actions: [NotificationAction { key: "open", label: "Open" }],
+        at: 1700000000,
+    }
+    let events: Vec<Event> = []
+    events.push(.ViewAdded(ViewAdded {
+        id: 1, title: "term", app_id: "foot", tag: .None, output: "DP-1",
+        min_width: 10, min_height: 20, replay: true, xwayland: true,
+        content: "video", floating: true, minimized: true, parent: .None,
+        ancestors: [9], width: 800, height: 600, rect: .None, pid: .None,
+    }))
+    events.push(.ViewRemoved { id: 42 })
+    events.push(.ViewAnr { id: 7, app_id: "", title: "" })
+    events.push(.ViewAnrResolved { id: 7 })
+    events.push(.ViewProps { id: 3, title: "Editor", app_id: "code", tag: .None, icon: .None, content: "none" })
+    events.push(.ViewParent { id: 8, parent: .None })
+    events.push(.ViewConfigured { id: 2, width: 640, height: 480 })
+    events.push(.ViewFocused { id: 0 })
+    events.push(.SnapshotComplete(SnapshotComplete { seq: 3, focused: 7, full: true }))
+    events.push(.WorkspaceRequest { action: "assign", id: .Some("2"), name: .None, output: .None })
+    events.push(.Config(std.Box.new(move Config.minimal("tiling"))))
+    events.push(.ConfigSaved { path: "/tmp/settings.json" })
+    events.push(.Modifiers { logo: true })
+    events.push(.SessionRestore { state: "{}" })
+    events.push(.SessionLockState { locked: true })
+    events.push(.SessionLock { generation: 9, can_authenticate: false })
+    events.push(.SessionLockError { generation: 9, message: "Account expired" })
+    events.push(.SessionUnlock)
+    events.push(.NotificationAdd(notif.clone()))
+    events.push(.NotificationClose { id: 5 })
+    events.push(.NotificationHistory { entries: [notif] })
+    events.push(.TrayUpdate { items: [TrayItem { id: "i/1", title: "Player", status: "active", icon: "", tooltip: "", is_menu: false, has_menu: false }] })
+    events.push(.TrayMenu { id: "i/1", x: 10, y: 20, items: [TrayMenuItem { id: 3, label: "Play", kind: "standard", enabled: true, toggle: "", checked: false, icon: "", children: [] }] })
+    events.push(.TrayMenuClosed { id: "i/1" })
+    events.push(.ClipboardHistory { entries: [ClipboardEntry { id: 2, text: "copied" }] })
+    events.push(.LauncherList { generation: 4, apps: [LauncherApp { id: 1, name: "Firefox", icon: "", detail: "" }] })
+    events.push(.MprisUpdate { player: .None })
+    events.push(.PowerUpdate(PowerSnapshot.default()))
+    events.push(.OskWanted { wanted: true })
+    events.push(.NetworkUpdate(NetworkSnapshot.default()))
+    events.push(.BluetoothUpdate(BluetoothSnapshot.default()))
+    events.push(.StatusUpdate {
+        cpu: -1.0, memory: -1.0, load: 0.5, net_rx: 0.0, net_tx: 0.0,
+        disk_free: 100.0, disk_total: 200.0, mounts: [], volume: -1.0,
+        muted: false, mic_volume: -1.0, mic_muted: false, brightness: -1.0, osd: .None,
+    })
+    events.push(.AiUsage { usage: [AiUsage { provider: "openai", primary: .None, secondary: .None, remaining: .None, primary_seconds: .None, secondary_seconds: .None, primary_reset: .None, secondary_reset: .None }] })
+    events.push(.AiAuth { provider: "openai", state: "complete", url: .None, code: .None, message: .None })
+    events.push(.OutputLayout { outputs: [] })
+    events.push(.ShellCommand { command: "output.focus", args: ["right"] })
+    events.push(.GestureBegin { kind: .Swipe, fingers: 3 })
+    events.push(.GestureUpdate { kind: .Swipe, dx: 1.5, dy: -2.5, scale: .None, rotation: .None })
+    events.push(.GestureEnd { kind: .Pinch, cancelled: false })
+    events.push(.ScreencastPick { id: 1, sources: [CastSource { kind: "output", label: "DP-1", detail: "" }], selected: 0, devices: [], purpose: "" })
+    events.push(.ScreencastPickDone { id: 1 })
+    events.push(.ScreencastActive { active: true })
+    events.push(.ShortcutsPick { id: 1, app: "", shortcuts: [ShortcutRow { id: "ptt", description: "Push to talk", trigger: "Mod4+Shift+s" }] })
+    events.push(.ShortcutsPickDone { id: 1 })
+    events.push(.ShellReload)
+    events.push(.ExtensionsList { extensions: [ShellExtension { id: "ext1", name: "Ext", slot: .BarLeft, script: "file:///a.js", style: .None, revision: "1", version: .None, description: .None, options: .None }] })
+    events.push(.ExtensionsChanged { extensions: [], changed: [], removed: [] })
+    events.push(.Error { context: "ipc", message: "boom" })
+
+    assert events.len() == 48
+    let seen: Set<str> = Set.new<str>()
+    for i in 0..events.len() {
+        let ev: Event = events[i].clone()
+        let line: str = ev.to_json_line()
+        assert !line.contains(":null")
+        assert !line.contains("\n")
+        let _ = seen.insert(ev.wire_name().clone())
+        assert Event.from_json_str(line) == .Ok(ev)
+    }
+    assert seen.len() == 48
+}

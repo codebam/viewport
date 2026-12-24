@@ -1,0 +1,75 @@
+namespace vein.seat
+
+@derive(Copy, Eq, Show)
+pub enum FocusTarget {
+    None
+    Wayland { surface_id: u64 }
+    X11 { window_id: u32, surface_id: u64 }
+}
+
+pub fn FocusTarget.surface_id(t: FocusTarget) -> u64 {
+    match t {
+        .None => 0u64,
+        .Wayland { surface_id } => surface_id,
+        .X11 { surface_id, .. } => surface_id,
+    }
+}
+
+pub fn FocusTarget.is_some(t: FocusTarget) -> bool {
+    match t {
+        .None => false,
+        _ => true,
+    }
+}
+
+pub const SEAT_CAP_POINTER: u32 = 1u32
+pub const SEAT_CAP_KEYBOARD: u32 = 2u32
+pub const SEAT_CAP_TOUCH: u32 = 4u32
+
+pub struct Seat {
+    pub name: str
+    pub capabilities: u32
+    pub next_serial: u32
+    pub wl_seats: Vec<u64>
+    pub pointer: PointerHandle
+    pub keyboard: KeyboardHandle
+    pub touch: TouchHandle
+    pub tablet: TabletHandle
+    pub cursor: CursorState
+}
+
+pub fn Seat.new(name: str) -> Seat {
+    Seat {
+        name: name.clone(),
+        capabilities: SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD | SEAT_CAP_TOUCH,
+        next_serial: 1u32,
+        wl_seats: [],
+        pointer: PointerHandle.new(),
+        keyboard: KeyboardHandle.new(vein.backend.XkbConfig.default()),
+        touch: TouchHandle.new(),
+        tablet: TabletHandle.new(),
+        cursor: CursorState.new(),
+    }
+}
+
+pub fn Seat.alloc_serial(mut s: Seat) -> u32 {
+    let serial = s.next_serial
+    s.next_serial = if s.next_serial == 0xFFFFFFFFu32 { 1u32 } else { s.next_serial + 1u32 }
+    serial
+}
+
+pub fn Seat.add_wl_seat(mut s: Seat, obj_id: u64) needs { vein.VeinSys } {
+    s.wl_seats.push(obj_id)
+    vein.wl.post_event(obj_id, vein.proto.EV_WL_SEAT_CAPABILITIES, [vein.wl.RawArg.uint(s.capabilities)], [])
+}
+
+pub fn Seat.remove_wl_seat(mut s: Seat, obj_id: u64) {
+    s.wl_seats.retain { id => id != obj_id }
+}
+
+pub fn Seat.set_capabilities(mut s: Seat, caps: u32) needs { vein.VeinSys } {
+    s.capabilities = caps
+    for obj_id in s.wl_seats {
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_SEAT_CAPABILITIES, [vein.wl.RawArg.uint(caps)], [])
+    }
+}

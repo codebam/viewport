@@ -1,5 +1,0 @@
-artifacts/
-# Keep the initial seed corpus, but not unreviewed inputs accumulated by runs.
-corpus/*/*
-!corpus/*/seed-*
-target/

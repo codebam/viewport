@@ -1,0 +1,180 @@
+namespace vein.render
+
+@repr(C)
+@derive(Copy)
+pub struct RawGlesDmabuf {
+    pub width: u32
+    pub height: u32
+    pub fourcc: u32
+    pub num_planes: u32
+    pub flags: u32
+    pub _pad: u32
+    pub fds: [i32; 4]
+    pub offsets: [u32; 4]
+    pub strides: [u32; 4]
+    pub modifiers: [u64; 4]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawVkDmabuf {
+    pub width: u32
+    pub height: u32
+    pub fourcc: u32
+    pub num_planes: u32
+    pub ycbcr_matrix: u32
+    pub ycbcr_range: u32
+    pub ycbcr_siting: u32
+    pub _pad: u32
+    pub fds: [i32; 4]
+    pub offsets: [u32; 4]
+    pub strides: [u32; 4]
+    pub modifiers: [u64; 4]
+}
+
+// Exact 128-byte push constant block matching viewport-vulkan/shaders/common.glsl
+@repr(C)
+@derive(Copy)
+pub struct RawVkPush {
+    pub pos_a: [f32; 4]
+    pub pos_b: [f32; 4]
+    pub tex_a: [f32; 4]
+    pub color: [f32; 4]
+    pub misc: [f32; 4]
+    pub csc0: [f32; 4]
+    pub csc1: [f32; 4]
+    pub csc2: [f32; 4]
+}
+
+pub fn RawVkPush.zero() -> RawVkPush {
+    RawVkPush {
+        pos_a: [0.0f32; 4],
+        pos_b: [0.0f32; 4],
+        tex_a: [0.0f32; 4],
+        color: [0.0f32; 4],
+        misc: [0.0f32; 4],
+        csc0: [0.0f32; 4],
+        csc1: [0.0f32; 4],
+        csc2: [0.0f32; 4],
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawNestedEvent {
+    pub kind: u32
+    pub time_ms: u32
+    pub width: i32
+    pub height: i32
+    pub key: u32
+    pub state: u32
+    pub mods_depressed: u32
+    pub mods_latched: u32
+    pub mods_locked: u32
+    pub mods_group: u32
+    pub x: f64
+    pub y: f64
+    pub button: u32
+    pub axis: u32
+    pub value: f64
+}
+
+pub fn RawNestedEvent.zero() -> RawNestedEvent {
+    RawNestedEvent {
+        kind: 0u32,
+        time_ms: 0u32,
+        width: 0i32,
+        height: 0i32,
+        key: 0u32,
+        state: 0u32,
+        mods_depressed: 0u32,
+        mods_latched: 0u32,
+        mods_locked: 0u32,
+        mods_group: 0u32,
+        x: 0.0f64,
+        y: 0.0f64,
+        button: 0u32,
+        axis: 0u32,
+        value: 0.0f64,
+    }
+}
+
+pub shareable extern service VeinRenderSys {
+    // GLES3 renderer
+    fn gles_create_surfaceless() -> u64 = "vein_gles_create_surfaceless"
+    fn gles_create_gbm(drm_fd: i32) -> u64 = "vein_gles_create_gbm"
+    fn gles_destroy(ctx_id: u64) = "vein_gles_destroy"
+    fn gles_make_current(ctx_id: u64) -> i32 = "vein_gles_make_current"
+    fn gles_is_gles3(ctx_id: u64) -> i32 = "vein_gles_is_gles3"
+    fn gles_background_effects_available(ctx_id: u64) -> i32 = "vein_gles_background_effects_available"
+    fn gles_create_fbo(ctx_id: u64, width: i32, height: i32, fourcc: u32) -> u64 = "vein_gles_create_fbo"
+    fn gles_destroy_fbo(ctx_id: u64, fbo_id: u64) = "vein_gles_destroy_fbo"
+    fn gles_bind_fbo(ctx_id: u64, fbo_id: u64, width: i32, height: i32) -> i32 = "vein_gles_bind_fbo"
+    fn gles_upload_shm(ctx_id: u64, @ptr pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> u64 = "vein_gles_upload_shm"
+    fn gles_import_dmabuf(ctx_id: u64, desc: RawGlesDmabuf) -> u64 = "vein_gles_import_dmabuf"
+    fn gles_destroy_texture(ctx_id: u64, tex_id: u64) = "vein_gles_destroy_texture"
+    fn gles_clear(ctx_id: u64, r: f32, g: f32, b: f32, a: f32) = "vein_gles_clear"
+    fn gles_set_scissor(ctx_id: u64, x: i32, y: i32, w: i32, h: i32, fb_h: i32) = "vein_gles_set_scissor"
+    fn gles_disable_scissor(ctx_id: u64) = "vein_gles_disable_scissor"
+    fn gles_draw_solid(
+        ctx_id: u64,
+        x: f32, y: f32, w: f32, h: f32,
+        r: f32, g: f32, b: f32, a: f32,
+        rad_tl: f32, rad_tr: f32, rad_br: f32, rad_bl: f32,
+        alpha: f32,
+        fb_w: i32, fb_h: i32,
+    ) -> i32 = "vein_gles_draw_solid"
+    fn gles_draw_texture(
+        ctx_id: u64,
+        tex_id: u64,
+        dst_x: f32, dst_y: f32, dst_w: f32, dst_h: f32,
+        src_x: f32, src_y: f32, src_w: f32, src_h: f32,
+        rad_tl: f32, rad_tr: f32, rad_br: f32, rad_bl: f32,
+        alpha: f32,
+        transform: u32,
+        opaque_override: u32,
+        fb_w: i32, fb_h: i32,
+    ) -> i32 = "vein_gles_draw_texture"
+    fn gles_blur_region(
+        ctx_id: u64,
+        src_fbo_id: u64,
+        x: f32, y: f32, w: f32, h: f32,
+        rad_tl: f32, rad_tr: f32, rad_br: f32, rad_bl: f32,
+        alpha: f32,
+        radius: f32,
+        fb_w: i32, fb_h: i32,
+    ) -> i32 = "vein_gles_blur_region"
+    fn gles_read_pixels(ctx_id: u64, fbo_id: u64, x: i32, y: i32, w: i32, h: i32, @ptr mut out_rgba: [u8], out_cap: std.ffi.CSize) -> i32 = "vein_gles_read_pixels"
+    fn gles_export_dmabuf(ctx_id: u64, fbo_id: u64, mut out_fd: i32, mut out_stride: u32, mut out_fourcc: u32, mut out_mod: u64) -> i32 = "vein_gles_export_dmabuf"
+
+    // Vulkan 1.3 renderer
+    fn vk_create(drm_dev_t: u64, prefer_software: i32) -> u64 = "vein_vk_create"
+    fn vk_destroy(ctx_id: u64) = "vein_vk_destroy"
+    fn vk_has_dmabuf_import(ctx_id: u64) -> i32 = "vein_vk_has_dmabuf_import"
+    fn vk_has_ycbcr(ctx_id: u64) -> i32 = "vein_vk_has_ycbcr"
+    fn vk_has_external_semaphore(ctx_id: u64) -> i32 = "vein_vk_has_external_semaphore"
+    fn vk_device_name(ctx_id: u64, @ptr mut out_buf: [u8], cap: std.ffi.CSize) -> i32 = "vein_vk_device_name"
+    fn vk_create_target(ctx_id: u64, width: i32, height: i32, fourcc: u32) -> u64 = "vein_vk_create_target"
+    fn vk_destroy_target(ctx_id: u64, target_id: u64) = "vein_vk_destroy_target"
+    fn vk_upload_shm(ctx_id: u64, @ptr pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> u64 = "vein_vk_upload_shm"
+    fn vk_import_dmabuf(ctx_id: u64, desc: RawVkDmabuf) -> u64 = "vein_vk_import_dmabuf"
+    fn vk_destroy_texture(ctx_id: u64, tex_id: u64) = "vein_vk_destroy_texture"
+    fn vk_upload_lut(ctx_id: u64, size: u32, @ptr rgba_data: [f32], float_count: std.ffi.CSize) -> i32 = "vein_vk_upload_lut"
+    fn vk_clear_lut(ctx_id: u64) = "vein_vk_clear_lut"
+    fn vk_begin_frame(ctx_id: u64, target_id: u64, r: f32, g: f32, b: f32, a: f32) -> i32 = "vein_vk_begin_frame"
+    fn vk_draw_solid(ctx_id: u64, push: RawVkPush) -> i32 = "vein_vk_draw_solid"
+    fn vk_draw_texture(ctx_id: u64, tex_id: u64, push: RawVkPush) -> i32 = "vein_vk_draw_texture"
+    fn vk_capture_and_blur(ctx_id: u64, target_id: u64, x: f32, y: f32, w: f32, h: f32, alpha: f32, fb_w: i32, fb_h: i32) -> i32 = "vein_vk_capture_and_blur"
+    fn vk_end_frame(ctx_id: u64, target_id: u64, wait_sync_fd: i32, mut out_signal_sync_fd: i32) -> i32 = "vein_vk_end_frame"
+    fn vk_read_pixels(ctx_id: u64, target_id: u64, x: i32, y: i32, w: i32, h: i32, @ptr mut out_rgba: [u8], out_cap: std.ffi.CSize) -> i32 = "vein_vk_read_pixels"
+
+    // Nested Wayland host client
+    fn nested_create(title: std.ffi.CStr, width: i32, height: i32, inhibit_shortcuts: i32) -> u64 = "vein_nested_create"
+    fn nested_destroy(handle: u64) = "vein_nested_destroy"
+    fn nested_get_fd(handle: u64) -> i32 = "vein_nested_get_fd"
+    fn nested_dispatch(handle: u64, timeout_ms: i32) -> i32 = "vein_nested_dispatch"
+    fn nested_pop_event(handle: u64, mut out_ev: RawNestedEvent) -> i32 = "vein_nested_pop_event"
+    fn nested_present_shm(handle: u64, @ptr rgba: [u8], width: i32, height: i32, stride: i32) -> i32 = "vein_nested_present_shm"
+    fn nested_set_title(handle: u64, title: std.ffi.CStr) = "vein_nested_set_title"
+    fn nested_shortcuts_inhibited(handle: u64) -> i32 = "vein_nested_shortcuts_inhibited"
+}

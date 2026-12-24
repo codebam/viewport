@@ -1,0 +1,55 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/mcp_atspi.rs`.
+/// Covers AT-SPI element token parsing/staleness checks, degradation codes when the
+/// accessibility bus is unavailable, and honest AxVerdict semantics.
+namespace artery.tests
+
+test "atspi element tokens bind to snapshot tag, window id, and element index" {
+    let parsed = artery.mcp.parse_element_token("s0123abcd:42:e7")
+    assert parsed == .Some((0x0123abcd, 42, 7))
+    assert artery.mcp.parse_element_token("s0123abcd:42:x7") == .None
+
+    let b = artery.mcp.McpBridge.new()
+    b.current_tag = .Some(0x0123abcd)
+    b.history.insert(0x0123abcd, 5)
+    assert b.check_element_token("s0123abcd:42:e7") is .Ok((42, 7))
+    assert b.check_element_token("sdeadbeef:42:e7") is .Err(artery.mcp.ToolError { code: "stale_token", .. })
+}
+
+test "atspi degradation preserves exact error code when a11y bus is absent" {
+    assert artery.mcp.missing_element_code(.Some(artery.mcp.CODE_A11Y_UNAVAILABLE), true) == "a11y_unavailable"
+    assert artery.mcp.missing_element_code(.Some(artery.mcp.CODE_A11Y_NO_APP), true) == "a11y_no_app"
+    assert artery.mcp.missing_element_code(.Some(artery.mcp.CODE_A11Y_NO_PID), true) == "a11y_no_pid"
+    assert artery.mcp.missing_element_code(.Some(artery.mcp.CODE_A11Y_UNAVAILABLE), false) == "no_such_element"
+    assert artery.mcp.missing_element_code(.None, true) == "no_such_element"
+}
+
+test "atspi verdicts distinguish confirmed, unverified, and refused outcomes" {
+    let c = artery.mcp.AxVerdict.confirmed("value matched")
+    assert c.ok && c.path == "ax" && c.verified && c.effect == "confirmed"
+    let u = artery.mcp.AxVerdict.unverified("toolkit lagged")
+    assert u.ok && u.path == "ax" && !u.verified && u.effect == "unverifiable"
+    let r = artery.mcp.AxVerdict.refused(artery.mcp.CODE_A11Y_NOT_EDITABLE, "read only")
+    assert !r.ok && r.code == .Some("a11y_not_editable")
+    assert r.message == "read only"
+}
+
+test "atspi element info interface check gates action/value/editable operations" {
+    let el = artery.mcp.ElementInfo {
+        index: 0,
+        role: "push button",
+        name: "Submit",
+        description: "",
+        path: "/org/a11y/atspi/accessible/1",
+        dest: ":1.42",
+        interfaces: [artery.mcp.ATSPI_ACTION_IFACE, artery.mcp.ATSPI_ACCESSIBLE_IFACE],
+        actions: ["press"],
+        value: .None,
+        value_text: .None,
+        text: .None,
+        editable: false,
+    }
+    assert el.has_interface(artery.mcp.ATSPI_ACTION_IFACE)
+    assert !el.has_interface(artery.mcp.ATSPI_VALUE_IFACE)
+    assert !el.has_interface(artery.mcp.ATSPI_EDITABLE_TEXT_IFACE)
+}

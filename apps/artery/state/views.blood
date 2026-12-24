@@ -1,0 +1,287 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.views
+
+/// The id of no window (`view.focused` sends 0 when focus leaves every client).
+pub const NO_VIEW: u32 = 0
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub fn Rect.is_empty(r#self: Rect) -> bool {
+    r#self.width <= 0 || r#self.height <= 0
+}
+
+pub fn Rect.intersection(r#self: Rect, other: Rect) -> Option<Rect> {
+    let x1 = std.num.max(r#self.x.to_i64(), other.x.to_i64())
+    let y1 = std.num.max(r#self.y.to_i64(), other.y.to_i64())
+    let x2 = std.num.min(
+        r#self.x.to_i64() + std.num.max(r#self.width.to_i64(), 0),
+        other.x.to_i64() + std.num.max(other.width.to_i64(), 0)
+    )
+    let y2 = std.num.min(
+        r#self.y.to_i64() + std.num.max(r#self.height.to_i64(), 0),
+        other.y.to_i64() + std.num.max(other.height.to_i64(), 0)
+    )
+    if x2 <= x1 || y2 <= y1 {
+        .None
+    } else {
+        .Some(Rect {
+            x: clamp_i32(x1),
+            y: clamp_i32(y1),
+            width: clamp_i32(x2 - x1),
+            height: clamp_i32(y2 - y1),
+        })
+    }
+}
+
+pub fn clamp_i32(v: i64) -> i32 {
+    if v < -2_147_483_648 {
+        -2_147_483_648
+    } else if v > 2_147_483_647 {
+        2_147_483_647
+    } else {
+        v.to_i32()
+    }
+}
+
+/// i64-safe check: does `clip` completely cover `rect` without overflowing i32 edges?
+pub fn clip_covers(clip: Rect, rect: Rect) -> bool {
+    if rect.width <= 0 || rect.height <= 0 {
+        return true
+    }
+    if clip.width <= 0 || clip.height <= 0 {
+        return false
+    }
+    let cx1 = clip.x.to_i64()
+    let cy1 = clip.y.to_i64()
+    let cx2 = cx1 + clip.width.to_i64()
+    let cy2 = cy1 + clip.height.to_i64()
+    let rx1 = rect.x.to_i64()
+    let ry1 = rect.y.to_i64()
+    let rx2 = rx1 + rect.width.to_i64()
+    let ry2 = ry1 + rect.height.to_i64()
+    cx1 <= rx1 && cy1 <= ry1 && cx2 >= rx2 && cy2 >= ry2
+}
+
+/// Kernel process identity using `(pid, start_time)` from `/proc/<pid>/stat` so PID reuse
+/// never conflates two distinct process incarnations.
+@derive(Copy, Eq)
+pub struct ProcessIdentity {
+    pub pid: u32
+    pub start_time: u64
+}
+
+pub fn parse_process_stat_start_time(text: str) -> Option<u64> {
+    // comm is parenthesised and may contain spaces or ')'. Split after final ") ".
+    let pos: Option<u64> = .None
+    loop (i: u64 = 0) {
+        if i + 1 >= text.len() { break }
+        if text.byte(i) == ')' && text.byte(i + 1) == ' ' {
+            pos = .Some(i + 2)
+        }
+        continue(i + 1)
+    }
+    let start = match pos {
+        .Some(p) => p
+        .None => return .None,
+    }
+    let rest = text[start..].clone()
+    let parts = rest.split(" ")
+    let non_empty: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        if !p.is_empty() {
+            non_empty.push(p)
+        }
+    }
+    // `rest` starts at field 3 (state); starttime (field 22) is index 19.
+    if non_empty.len() <= 19 {
+        return .None
+    }
+    let val = std.num.parse_u64(non_empty[19]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+pub fn ProcessIdentity.for_pid(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let st = match parse_process_stat_start_time(text) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    .Some(ProcessIdentity { pid, start_time: st })
+}
+
+/// Last rectangle configured for a client: `(w, h, x, y)`.
+@derive(Copy, Eq)
+pub struct Configured {
+    pub w: i32
+    pub h: i32
+    pub x: i32
+    pub y: i32
+}
+
+pub fn Configured.same_size(r#self: Configured, w: i32, h: i32) -> bool {
+    r#self.w == w && r#self.h == h
+}
+
+/// Tracked Wayland (xdg-toplevel) or XWayland window.
+pub struct View {
+    pub id: u32
+    pub surface_id: u64 = 0
+    pub is_x11: bool = false
+    pub app_id: str = ""
+    pub title: str = ""
+    pub tag: Option<str> = .None
+    pub icon: Option<str> = .None
+    pub content: str = ""
+    pub output_name: str = ""
+    pub parent_id: Option<u32> = .None
+    pub process: Option<ProcessIdentity> = .None
+    pub mapped: bool = false
+    pub placed: bool = false
+    pub visible: bool = true
+    pub minimized: bool = false
+    pub fullscreen: bool = false
+    pub acked_fullscreen: bool = false
+    pub maximized: bool = false
+    pub floating: bool = false
+    pub square: bool = false
+    pub capture_allowed: bool = true
+    pub capture_resolved: bool = false
+    pub overview_scaled: bool = false
+    pub box_rect: Rect = Rect {}
+    pub clip: Option<Rect> = .None
+    pub frame: Option<Rect> = .None
+    pub scale: f64 = 1.0
+    pub opacity: f32 = 1.0
+    pub rule_opacity: f32 = 1.0
+    pub rule_tearing: bool = false
+    pub rule_blur: bool = false
+    pub rule_idle_inhibit: bool = false
+    pub rule_confine_pointer: bool = false
+    pub rule_decorate: Option<bool> = .None
+    pub placed_at_ms: Option<u64> = .None
+    pub drawn_at_ms: Option<u64> = .None
+    pub zero_opacity_at_ms: Option<u64> = .None
+    pub redraw_asks: u8 = 0
+    pub clip_mismatch_warned: bool = false
+    pub configured: Option<Configured> = .None
+    pub pending_x11_configure: Option<Rect> = .None
+    pub is_hdr_content: bool = false
+}
+
+pub fn View.new(id: u32, surface_id: u64, is_x11: bool) -> View {
+    View { id, surface_id, is_x11 }
+}
+
+/// Source-of-truth registry of windows (separate from render stacking order).
+pub struct Views {
+    pub items: Vec<View> = []
+    pub next_id: u32 = 1
+    pub by_surface: Map<u64, u32> = Map.new()
+}
+
+pub fn Views.new() -> Views {
+    Views {}
+}
+
+pub fn Views.insert(mut r#self: Views, surface_id: u64, is_x11: bool, proc_id: Option<ProcessIdentity>) -> u32 {
+    let id = r#self.next_id
+    r#self.next_id += 1
+    let v = View.new(id, surface_id, is_x11)
+    v.process = proc_id
+    r#self.by_surface.insert(surface_id, id)
+    r#self.items.push(move v)
+    id
+}
+
+pub fn Views.remove(mut r#self: Views, id: u32) -> Option<View> {
+    let found: Option<u64> = .None
+    for i in 0..r#self.items.len() {
+        if r#self.items[i].id == id {
+            found = .Some(i)
+            break
+        }
+    }
+    let idx = match found {
+        .Some(i) => i
+        .None => return .None,
+    }
+    let last = r#self.items.len() - 1
+    let removed_surface = r#self.items[idx].surface_id
+    let _ = r#self.by_surface.remove(removed_surface)
+    if idx != last {
+        let tmp = r#self.items[idx].clone()
+        r#self.items[idx] = r#self.items[last].clone()
+        r#self.items[last] = move tmp
+    }
+    let popped = r#self.items.pop() catch { NotFound => return .None }
+    .Some(popped)
+}
+
+pub fn Views.find_index(r#self: Views, id: u32) -> Option<u64> {
+    for i in 0..r#self.items.len() {
+        if r#self.items[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Views.get_view(r#self: Views, id: u32) -> Option<view View> {
+    match r#self.find_index(id) {
+        .Some(idx) => r#self.items.get_view(idx)
+        .None => .None,
+    }
+}
+
+pub fn Views.id_for_surface(r#self: Views, surface_id: u64) -> Option<u32> {
+    r#self.by_surface.lookup(surface_id)
+}
+
+pub fn Views.len(r#self: Views) -> u64 {
+    r#self.items.len()
+}
+
+/// Order-independent stamp detecting view add/remove/capture_allowed flips (SplitMix64).
+@derive(Copy, Eq)
+pub struct ViewStamp {
+    pub newest: u32 = 0
+    pub views: u64 = 0
+    pub private_count: u64 = 0
+    pub private_fingerprint: u64 = 0
+}
+
+@overflow(wrap)
+priv fn mix_view_id(id: u32) -> u64 {
+    let z: u64 = id.to_u64() + 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+pub fn Views.stamp(r#self: Views) -> ViewStamp {
+    let s: ViewStamp = ViewStamp {}
+    for i in 0..r#self.items.len() {
+        let v = r#self.items[i]
+        if v.id > s.newest {
+            s.newest = v.id
+        }
+        s.views += 1
+        if !v.capture_allowed {
+            s.private_count += 1
+            s.private_fingerprint += mix_view_id(v.id)
+        }
+    }
+    s
+}

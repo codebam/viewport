@@ -1,0 +1,201 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.ghost
+
+/// Exit style for `windowsOut` kept-frame fade (`crates/viewport/src/ghost.rs`).
+@derive(Copy, Eq)
+pub enum OutStyle {
+    Fade
+    Slide
+    Slidefade
+    Zoom
+}
+
+pub fn OutStyle.from_name(name: str) -> Option<OutStyle> {
+    match name {
+        "fade" => .Some(.Fade)
+        "slide" => .Some(.Slide)
+        "slidefade" => .Some(.Slidefade)
+        "zoom" => .Some(.Zoom)
+        _ => .None
+    }
+}
+
+pub fn OutStyle.fades(r#self: OutStyle) -> bool {
+    r#self is .Fade | .Slidefade | .Zoom
+}
+
+pub fn OutStyle.slides(r#self: OutStyle) -> bool {
+    r#self is .Slide | .Slidefade
+}
+
+pub fn OutStyle.zooms(r#self: OutStyle) -> bool {
+    r#self is .Zoom
+}
+
+/// Animation curve: linear, cubic bezier, or damped harmonic spring.
+@derive(Copy)
+pub enum Curve {
+    Linear
+    Bezier([f64; 4])
+    Spring {
+        mass: f64
+        stiffness: f64
+        damping: f64
+    }
+}
+
+@derive(Copy)
+pub struct GhostMotion {
+    pub duration_ms: u64 = 200
+    pub style: OutStyle = .Fade
+    pub curve: Curve = .Linear
+}
+
+pub fn resolve_ghost_motion(cfg: artery.config.MotionConfig) -> GhostMotion {
+    if cfg.enabled == .Some(false) {
+        return GhostMotion { duration_ms: 0, style: OutStyle.Fade, curve: Curve.Linear }
+    }
+    let style = match cfg.style {
+        .Some(s) => OutStyle.from_name(s) ?? OutStyle.Fade
+        .None => OutStyle.Fade
+    }
+    let dur: u64 = match cfg.duration_ms {
+        .Some(d) if d >= 0.0 && !d.is_nan() => d.to_u64()
+        _ => 200,
+    }
+    let curve: Curve = match (cfg.spring_mass, cfg.spring_stiffness, cfg.spring_damping) {
+        (.Some(m), .Some(k), .Some(c)) if m > 0.0 && k > 0.0 && c >= 0.0 => {
+            .Spring { mass: m, stiffness: k, damping: c }
+        }
+        _ => match cfg.bezier {
+            .Some(b) => .Bezier(b)
+            .None => .Linear
+        }
+    }
+    GhostMotion { duration_ms: dur, style, curve }
+}
+
+/// Evaluate normalized progress [0, 1] at elapsed milliseconds.
+pub fn sample_curve(curve: Curve, elapsed_ms: u64, duration_ms: u64) -> f64 {
+    if duration_ms == 0 {
+        return 1.0
+    }
+    match curve {
+        .Linear => {
+            let t = elapsed_ms.to_f64() / duration_ms.to_f64()
+            if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        }
+        .Bezier(p) => {
+            let t = elapsed_ms.to_f64() / duration_ms.to_f64()
+            let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+            // Cubic bezier Y(t) approximation with clamped endpoints.
+            let u = 1.0 - tc
+            let y = 3.0 * u * u * tc * p[1] + 3.0 * u * tc * tc * p[3] + tc * tc * tc
+            if y < 0.0 { 0.0 } else if y > 1.0 { 1.0 } else { y }
+        }
+        .Spring { mass, stiffness, damping } => {
+            let t = elapsed_ms.to_f64() / 1000.0
+            let omega0 = (stiffness / mass).sqrt()
+            let zeta = damping / (2.0 * (stiffness * mass).sqrt())
+            let env = (0.0 - zeta * omega0 * t).exp()
+            let val = if zeta < 1.0 {
+                let wd = omega0 * (1.0 - zeta * zeta).sqrt()
+                1.0 - env * ((wd * t).cos() + (zeta * omega0 / wd) * (wd * t).sin())
+            } else {
+                1.0 - env * (1.0 + omega0 * t)
+            }
+            if val < 0.0 { 0.0 } else if val > 1.0 { 1.0 } else { val }
+        }
+    }
+}
+
+/// Kept frame of a closing window drawn while fading out.
+pub struct Ghost {
+    pub view_id: u32
+    pub output_name: str
+    pub rect: artery.state.views.Rect
+    pub started_ms: u64
+    pub motion: GhostMotion
+    pub texture_id: u64 = 0
+}
+
+pub fn Ghost.alpha(r#self: Ghost, now_ms: u64) -> f32 {
+    let elapsed = if now_ms > r#self.started_ms { now_ms - r#self.started_ms } else { 0 }
+    let p = sample_curve(r#self.motion.curve, elapsed, r#self.motion.duration_ms)
+    if r#self.motion.style.fades() {
+        (1.0 - p).to_f32()
+    } else {
+        1.0
+    }
+}
+
+pub fn Ghost.scale(r#self: Ghost, now_ms: u64) -> f64 {
+    let elapsed = if now_ms > r#self.started_ms { now_ms - r#self.started_ms } else { 0 }
+    let p = sample_curve(r#self.motion.curve, elapsed, r#self.motion.duration_ms)
+    if r#self.motion.style.zooms() {
+        1.0 - 0.12 * p
+    } else {
+        1.0
+    }
+}
+
+pub fn Ghost.is_done(r#self: Ghost, now_ms: u64) -> bool {
+    let elapsed = if now_ms > r#self.started_ms { now_ms - r#self.started_ms } else { 0 }
+    if r#self.motion.duration_ms == 0 {
+        return true
+    }
+    match r#self.motion.curve {
+        .Spring { .. } => elapsed >= r#self.motion.duration_ms * 3
+        _ => elapsed >= r#self.motion.duration_ms
+    }
+}
+
+/// Popup fade entry keyed by `(surface_id, output_name)` for multi-output safety:
+/// finishing a fade on one monitor must NEVER prune it while another monitor is still drawing.
+pub struct PopupFade {
+    pub surface_id: u64
+    pub output_name: str
+    pub started_ms: u64
+    pub duration_ms: u64
+    pub curve: Curve
+    pub rendered_outputs: Vec<str> = []
+}
+
+/// Active dim/popup fade controller.
+pub struct FadeState {
+    pub ghosts: Vec<Ghost> = []
+    pub popup_fades: Vec<PopupFade> = []
+    pub dim_alpha: f32 = 0.0
+    pub dim_target: f32 = 0.0
+    pub dim_started_ms: u64 = 0
+    pub dim_duration_ms: u64 = 200
+}
+
+pub fn FadeState.new() -> FadeState {
+    FadeState {}
+}
+
+pub fn FadeState.push_ghost(mut r#self: FadeState, g: Ghost) {
+    r#self.ghosts.push(g.clone())
+}
+
+pub fn FadeState.prune(mut r#self: FadeState, now_ms: u64) {
+    let keep_g: Vec<Ghost> = []
+    for i in 0..r#self.ghosts.len() {
+        if !r#self.ghosts[i].is_done(now_ms) {
+            keep_g.push(r#self.ghosts[i].clone())
+        }
+    }
+    r#self.ghosts = keep_g
+
+    // Multi-output safe pruning: only drop a popup fade once its global duration has elapsed
+    // (never merely because a single output finished sampling it first).
+    let keep_p: Vec<PopupFade> = []
+    for i in 0..r#self.popup_fades.len() {
+        let elapsed = if now_ms > r#self.popup_fades[i].started_ms { now_ms - r#self.popup_fades[i].started_ms } else { 0 }
+        if elapsed < r#self.popup_fades[i].duration_ms {
+            keep_p.push(r#self.popup_fades[i].clone())
+        }
+    }
+    r#self.popup_fades = keep_p
+}

@@ -1,0 +1,104 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/anr_dialog.rs`.
+/// Covers ANR ping/pong watchdog deadlines, wait vs kill resolution,
+/// late pong recovery, X11 exclusion, and locked-session suppression.
+namespace artery.tests
+
+test "anr decide_step transitions Ping -> Wait -> Flag -> Flagged -> AutoWait" {
+    let t0: u64 = 10_000
+    assert artery.input.anr.decide_step(.None, .None, t0) == .Ping
+    assert artery.input.anr.decide_step(.Some(t0), .None, t0 + 4_999) == .Wait
+    assert artery.input.anr.decide_step(.Some(t0), .None, t0 + 5_000) == .Flag
+    assert artery.input.anr.decide_step(.Some(t0), .Some(t0 + 5_000), t0 + 14_999) == .Flagged
+    assert artery.input.anr.decide_step(.Some(t0), .Some(t0 + 5_000), t0 + 15_000) == .AutoWait
+}
+
+test "anr silent window is flagged while responsive sibling stays clear" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 640, height: 480 }
+    let silent_id = add_placed_view(mut state, 100, "hang.app", "Frozen", rect, false)
+    let healthy_a = add_placed_view(mut state, 101, "good.app", "Good A", rect, false)
+    let healthy_b = add_placed_view(mut state, 102, "good.app", "Good B", rect, false)
+    let x11_id = add_placed_view(mut state, 103, "x11.app", "X11", rect, true)
+
+    // Round 1 at t=2000: records pending pings for mapped Wayland views only.
+    let f1 = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+    assert f1.is_empty()
+    assert state.input.anr.pending.lookup(silent_id) == .Some(2_000)
+    assert state.input.anr.pending.lookup(healthy_a) == .Some(2_000)
+    assert state.input.anr.pending.lookup(healthy_b) == .Some(2_000)
+    assert state.input.anr.pending.lookup(x11_id) == .None
+
+    // Healthy client pongs; silent client stays silent.
+    state.input.anr.on_pong(healthy_a)
+    state.input.anr.on_pong(healthy_b)
+
+    // Before deadline: no flags.
+    let f2 = state.input.anr.tick(state.views.items.view_of(), false, 6_000)
+    assert f2.is_empty()
+
+    // Past ANR_TIMEOUT_MS (5000ms): only silent_id is flagged.
+    let f3 = state.input.anr.tick(state.views.items.view_of(), false, 7_000)
+    assert f3.len() == 1
+    assert f3[0] == silent_id
+    assert state.input.anr.flagged.lookup(silent_id) == .Some(7_000)
+    assert state.input.anr.flagged.lookup(healthy_a) == .None
+    assert state.input.anr.flagged.lookup(healthy_b) == .None
+}
+
+test "anr wait leaves view open, late pong resolves, and kill closes view" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 10, y: 10, width: 400, height: 300 }
+        let vid = add_placed_view(mut state, 200, "hang.app", "Frozen", rect, false)
+
+        // Flag the window.
+        let _ = state.input.anr.tick(state.views.items.view_of(), false, 2_000)
+        let flagged = state.input.anr.tick(state.views.items.view_of(), false, 8_000)
+        assert flagged.len() == 1 && flagged[0] == vid
+
+        // `wait` clears flag while keeping view alive and pending ping outstanding.
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"wait\"}")
+        assert state.input.anr.flagged.lookup(vid) == .None
+        assert state.input.anr.pending.lookup(vid) == .Some(2_000)
+        assert state.views.find_index(vid).is_some()
+
+        // Re-flagged if still silent on next round.
+        let reflagged = state.input.anr.tick(state.views.items.view_of(), false, 9_500)
+        assert reflagged.len() == 1 && reflagged[0] == vid
+
+        // Late pong clears both pending and flagged state.
+        artery.handlers.on_xdg_client_pong(mut state, vid)
+        assert state.input.anr.pending.lookup(vid) == .None
+        assert state.input.anr.flagged.lookup(vid) == .None
+
+        // Re-arm and `kill` removes the view and leaves a ghost snapshot.
+        let _ = state.input.anr.tick(state.views.items.view_of(), false, 11_000)
+        let _ = state.input.anr.tick(state.views.items.view_of(), false, 17_000)
+        dispatch_json(mut state, shell, "{\"type\":\"view.anr_resolve\",\"id\":$vid,\"action\":\"kill\"}")
+        assert state.views.find_index(vid) == .None
+        assert state.input.anr.pending.lookup(vid) == .None
+        assert state.input.anr.flagged.lookup(vid) == .None
+    }
+}
+
+test "anr respects disable config and locked sessions" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 500, height: 500 }
+    let vid = add_placed_view(mut state, 300, "hang.app", "Frozen", rect, false)
+
+    // Locked session suppresses watchdog rounds.
+    state.lock_session_now()
+    let locked_flags = state.input.anr.tick(state.views.items.view_of(), state.lock_power.locked, 5_000)
+    assert locked_flags.is_empty()
+    assert state.input.anr.pending.lookup(vid) == .None
+
+    // Config `enable_anr_dialog: false` disables watchdog completely.
+    state.lock_power.unlock()
+    let cfg = artery.config.ConfigFile { enable_anr_dialog: .Some(false) }
+    artery.apply.config.apply_config(mut state, cfg)
+    assert !state.input.anr.enabled
+    let off_flags = state.input.anr.tick(state.views.items.view_of(), false, 20_000)
+    assert off_flags.is_empty()
+}

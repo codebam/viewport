@@ -1,0 +1,48 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/xwayland_drag_release.rs`.
+/// Covers X11 `_NET_WM_MOVERESIZE` drag release safety, X11 keyboard focus tagging,
+/// `_NET_WM_STATE` policy diffs, and X11 configure dimension clamping.
+namespace artery.tests
+
+test "xwayland view focus tags X11 keyboard focus and drag release answers output.query" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let r = artery.state.views.Rect { x: 50, y: 50, width: 640, height: 480 }
+        let xvid = add_placed_view(mut state, 1200, "steam", "Steam", r, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$xvid}")
+        assert state.input.keyboard_focus == .X11 { window_id: xvid, view_id: xvid }
+
+        // Simulate interactive X11 move drag and release.
+        state.input.grab_active = true
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$xvid,\"x\":180,\"y\":140,\"width\":640,\"height\":480}")
+        state.input.release_grabs()
+        dispatch_json(mut state, shell, "{\"type\":\"output.query\"}")
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 1
+        assert lines[0].contains("output.layout")
+        assert !state.restack_pending
+        assert !state.input.grab_active
+    }
+}
+
+test "xwayland _NET_WM_STATE diff and configure dimension clamp prevent overflow" {
+    let state = new_test_state()
+    let r = artery.state.views.Rect { x: 0, y: 0, width: 800, height: 600 }
+    let xvid = add_placed_view(mut state, 1201, "x11.game", "Game", r, true)
+
+    let prev = artery.handlers.policy.NetWmStateFlags {}
+    let next = artery.handlers.policy.NetWmStateFlags { fullscreen: true, maximized: true, hidden: false }
+    artery.handlers.policy.on_x11_net_wm_state(mut state, xvid, prev, next)
+    if state.views.find_index(xvid) is .Some(idx) {
+        assert state.views.items[idx].acked_fullscreen
+        assert state.views.items[idx].maximized
+        assert !state.views.items[idx].minimized
+    }
+    assert state.auto_hdr_pending
+
+    assert artery.handlers.policy.clamp_x11_dim(0u32) == 1
+    assert artery.handlers.policy.clamp_x11_dim(1920u32) == 1920
+    assert artery.handlers.policy.clamp_x11_dim(999_999u32) == artery.handlers.policy.MAX_X11_CONFIGURE_DIMENSION.to_i32()
+}

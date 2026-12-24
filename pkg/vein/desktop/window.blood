@@ -1,0 +1,112 @@
+namespace vein.desktop
+
+@derive(Copy, Eq, Show)
+pub enum WindowKind {
+    Wayland
+    X11
+}
+
+pub struct Window {
+    pub id: u64
+    pub kind: WindowKind
+    pub surface_id: u64
+    pub x11_win: u32
+    pub app_id: str
+    pub title: str
+    pub tag: str
+    pub description: str
+    pub geometry: Rect
+    pub bbox: Rect
+    pub min_width: i32
+    pub min_height: i32
+    pub max_width: i32
+    pub max_height: i32
+    pub mapped: bool
+    pub activated: bool
+    pub minimized: bool
+    pub fullscreen: bool
+    pub maximized: bool
+    pub modal: bool
+    pub urgent: bool
+    pub parent_id: u64
+    pub workspace_id: u64
+    pub outputs: Vec<u64>
+}
+
+pub fn Window.new_wayland(id: u64, surface_id: u64) -> Window {
+    Window {
+        id,
+        kind: .Wayland,
+        surface_id,
+        x11_win: 0u32,
+        app_id: "",
+        title: "",
+        tag: "",
+        description: "",
+        geometry: Rect.new(0i32, 0i32, 0i32, 0i32),
+        bbox: Rect.new(0i32, 0i32, 0i32, 0i32),
+        min_width: 0i32,
+        min_height: 0i32,
+        max_width: 0i32,
+        max_height: 0i32,
+        mapped: false,
+        activated: false,
+        minimized: false,
+        fullscreen: false,
+        maximized: false,
+        modal: false,
+        urgent: false,
+        parent_id: 0u64,
+        workspace_id: 0u64,
+        outputs: [],
+    }
+}
+
+pub fn Window.new_x11(id: u64, x11_win: u32, x: i32, y: i32, w: i32, h: i32) -> Window {
+    let r = Rect.new(x, y, w, h)
+    Window {
+        id,
+        kind: .X11,
+        surface_id: 0u64,
+        x11_win,
+        app_id: "",
+        title: "",
+        tag: "",
+        description: "",
+        geometry: r,
+        bbox: r,
+        min_width: 0i32,
+        min_height: 0i32,
+        max_width: 0i32,
+        max_height: 0i32,
+        mapped: false,
+        activated: false,
+        minimized: false,
+        fullscreen: false,
+        maximized: false,
+        modal: false,
+        urgent: false,
+        parent_id: 0u64,
+        workspace_id: 0u64,
+        outputs: [],
+    }
+}
+
+pub fn Window.set_geometry(mut w: Window, x: i32, y: i32, width: i32, height: i32) {
+    w.geometry = Rect.new(x, y, width, height)
+    if w.bbox.width == 0i32 || w.bbox.height == 0i32 {
+        w.bbox = w.geometry
+    }
+}
+
+pub fn Window.set_bbox(mut w: Window, bbox: Rect) {
+    w.bbox = bbox
+}
+
+pub fn Window.contains_point(w: Window, px: i32, py: i32) -> bool {
+    if !w.mapped || w.minimized {
+        return false
+    }
+    let hit = if w.bbox.width > 0i32 && w.bbox.height > 0i32 { w.bbox } else { w.geometry }
+    hit.contains(px, py)
+}

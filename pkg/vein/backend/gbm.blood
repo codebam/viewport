@@ -1,0 +1,80 @@
+namespace vein.backend
+
+pub const GBM_BO_USE_SCANOUT: u32 = 1u32
+pub const GBM_BO_USE_CURSOR: u32 = 2u32
+pub const GBM_BO_USE_RENDERING: u32 = 4u32
+pub const GBM_BO_USE_WRITE: u32 = 8u32
+pub const GBM_BO_USE_LINEAR: u32 = 16u32
+
+@derive(Copy, Eq, Show)
+pub struct GbmDmabuf {
+    pub bo_handle: u64
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub num_planes: u32
+    pub modifier: u64
+    pub fds: [i32; 4]
+    pub strides: [u32; 4]
+    pub offsets: [u32; 4]
+}
+
+pub struct GbmDevice {
+    pub handle: u64
+}
+
+pub fn GbmDevice.create(drm_fd: i32) -> Option<GbmDevice> needs { VeinBackendSys } {
+    let h = VeinBackendSys.gbm_create_device(drm_fd)
+    if h == 0u64 { .None } else { .Some(GbmDevice { handle: h }) }
+}
+
+pub fn GbmDevice.destroy(move g: GbmDevice) needs { VeinBackendSys } {
+    VeinBackendSys.gbm_destroy_device(g.handle)
+}
+
+pub fn GbmDevice.create_bo(
+    g: GbmDevice,
+    width: u32,
+    height: u32,
+    format: u32,
+    modifiers: [u64],
+    flags: u32,
+) -> Option<GbmDmabuf> needs { VeinBackendSys } {
+    let exp = RawGbmExport {
+        bo_handle: 0u64,
+        width: 0u32,
+        height: 0u32,
+        format: 0u32,
+        num_planes: 0u32,
+        modifier: 0u64,
+        fds: [-1i32; 4],
+        strides: [0u32; 4],
+        offsets: [0u32; 4],
+    }
+    let bh = VeinBackendSys.gbm_bo_create(
+        g.handle,
+        width,
+        height,
+        format,
+        modifiers,
+        modifiers.len().to_u32(),
+        flags,
+        mut exp,
+    )
+    if bh == 0u64 { return .None }
+    .Some(GbmDmabuf {
+        bo_handle: exp.bo_handle,
+        width: exp.width,
+        height: exp.height,
+        format: exp.format,
+        num_planes: exp.num_planes,
+        modifier: exp.modifier,
+        fds: exp.fds,
+        strides: exp.strides,
+        offsets: exp.offsets,
+    })
+}
+
+pub fn GbmDevice.destroy_bo(g: GbmDevice, bo_handle: u64) needs { VeinBackendSys } {
+    VeinBackendSys.gbm_bo_destroy(g.handle, bo_handle)
+}

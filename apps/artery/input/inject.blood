@@ -1,0 +1,20 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.inject
+
+/// Synthetic input injection gate (`input.key`, `input.button`, `input.pointer`, `input.scroll`, `osk.key`).
+pub fn allow_synthetic_input(locked: bool, is_osk_key: bool, from_shell: bool, shell_lock_drawing: bool) -> bool {
+    if !locked {
+        return true
+    }
+    // Only the supervised shell's own on-screen keyboard may type into the built-in lock screen.
+    is_osk_key && from_shell && shell_lock_drawing
+}
+pub struct SyntheticEvent {
+    pub kind: str
+    pub code: u32 = 0
+    pub pressed: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+}

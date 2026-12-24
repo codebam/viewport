@@ -1,0 +1,64 @@
+namespace vein.seat
+
+@derive(Copy, Eq, Show)
+pub struct TabletToolState {
+    pub serial: u64
+    pub tool_id: u64
+    pub in_proximity: bool
+    pub tip_down: bool
+    pub focus: FocusTarget
+    pub pressure_milli: u32
+    pub distance_milli: u32
+}
+
+pub struct TabletHandle {
+    pub tools: Vec<TabletToolState>
+    pub wl_tablet_seats: Vec<u64>
+}
+
+pub fn TabletHandle.new() -> TabletHandle {
+    TabletHandle {
+        tools: [],
+        wl_tablet_seats: [],
+    }
+}
+
+pub fn TabletHandle.proximity(mut t: TabletHandle, serial: u64, tool_id: u64, in_prox: bool, target: FocusTarget) {
+    for i in 0..t.tools.len() {
+        if t.tools[i].serial == serial && t.tools[i].tool_id == tool_id {
+            t.tools[i].in_proximity = in_prox
+            t.tools[i].focus = if in_prox { target } else { .None }
+            return
+        }
+    }
+    t.tools.push(TabletToolState {
+        serial,
+        tool_id,
+        in_proximity: in_prox,
+        tip_down: false,
+        focus: if in_prox { target } else { .None },
+        pressure_milli: 0u32,
+        distance_milli: 0u32,
+    })
+}
+
+pub fn TabletHandle.tip(mut t: TabletHandle, serial: u64, tool_id: u64, down: bool) {
+    for i in 0..t.tools.len() {
+        if t.tools[i].serial == serial && t.tools[i].tool_id == tool_id {
+            t.tools[i].tip_down = down
+            return
+        }
+    }
+}
+
+pub fn TabletHandle.axis(mut t: TabletHandle, serial: u64, tool_id: u64, pressure: f64, distance: f64) {
+    let p_clamped = std.num.max(pressure * 1000.0, 0.0).to_u64().to_u32()
+    let d_clamped = std.num.max(distance * 1000.0, 0.0).to_u64().to_u32()
+    for i in 0..t.tools.len() {
+        if t.tools[i].serial == serial && t.tools[i].tool_id == tool_id {
+            t.tools[i].pressure_milli = p_clamped
+            t.tools[i].distance_milli = d_clamped
+            return
+        }
+    }
+}

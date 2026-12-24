@@ -1,0 +1,223 @@
+namespace vein.loop
+
+@derive(Eq, Show)
+pub enum LoopError {
+    SyscallFailed { op: str, errno_neg: i32 }
+    InvalidFd
+}
+
+/// Cross-thread wake handle backed by an eventfd.
+@derive(Copy, Eq, Show)
+pub struct Waker {
+    pub fd: i32
+}
+
+pub fn Waker.wake(w: Waker) needs { VeinLoopSys } fails { LoopError } {
+    if w.fd < 0i32 { fail .InvalidFd }
+    let rc = VeinLoopSys.waker_wake(w.fd)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "eventfd_write", errno_neg: rc }
+    }
+}
+
+pub fn Waker.drain(w: Waker) -> u64 needs { VeinLoopSys } {
+    if w.fd < 0i32 { return 0u64 }
+    VeinLoopSys.waker_drain(w.fd)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopEventKind {
+    Fd
+    Timer
+    Signal
+    Wake
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopEvent {
+    pub kind: LoopEventKind
+    pub token: u64
+    pub fd: i32
+    pub events_mask: u32
+    pub timer_expirations: u64
+    pub signal_no: i32
+}
+
+pub const TOKEN_TIMER: u64 = 0xFFFF_FFFF_FFFF_0001u64
+pub const TOKEN_SIGNAL: u64 = 0xFFFF_FFFF_FFFF_0002u64
+pub const TOKEN_WAKE: u64 = 0xFFFF_FFFF_FFFF_0003u64
+
+pub struct EventLoop {
+    pub epfd: i32
+    pub timer_fd: i32
+    pub signal_fd: i32
+    pub wake_fd: i32
+    pub next_token: u64
+}
+
+pub fn EventLoop.create(enable_signals: bool) -> EventLoop needs { VeinLoopSys } fails { LoopError } {
+    let epfd = VeinLoopSys.epoll_create()
+    if epfd < 0i32 {
+        fail LoopError.SyscallFailed { op: "epoll_create1", errno_neg: epfd }
+    }
+    let timer_fd = VeinLoopSys.timer_create()
+    if timer_fd < 0i32 {
+        VeinLoopSys.epoll_close(epfd)
+        fail LoopError.SyscallFailed { op: "timerfd_create", errno_neg: timer_fd }
+    }
+    let wake_fd = VeinLoopSys.waker_create()
+    if wake_fd < 0i32 {
+        VeinLoopSys.close_fd(timer_fd)
+        VeinLoopSys.epoll_close(epfd)
+        fail LoopError.SyscallFailed { op: "eventfd", errno_neg: wake_fd }
+    }
+
+    let signal_fd: i32 = -1i32
+    if enable_signals {
+        let sfd = VeinLoopSys.signal_create(SIG_DEFAULT)
+        if sfd < 0i32 {
+            VeinLoopSys.close_fd(wake_fd)
+            VeinLoopSys.close_fd(timer_fd)
+            VeinLoopSys.epoll_close(epfd)
+            fail LoopError.SyscallFailed { op: "signalfd", errno_neg: sfd }
+        }
+        signal_fd = sfd
+    }
+
+    let rc_t = VeinLoopSys.epoll_add(epfd, timer_fd, MASK_IN, TOKEN_TIMER)
+    if rc_t < 0i32 {
+        if signal_fd >= 0i32 { VeinLoopSys.close_fd(signal_fd) }
+        VeinLoopSys.close_fd(wake_fd)
+        VeinLoopSys.close_fd(timer_fd)
+        VeinLoopSys.epoll_close(epfd)
+        fail LoopError.SyscallFailed { op: "epoll_add(timer)", errno_neg: rc_t }
+    }
+    let rc_w = VeinLoopSys.epoll_add(epfd, wake_fd, MASK_IN, TOKEN_WAKE)
+    if rc_w < 0i32 {
+        if signal_fd >= 0i32 { VeinLoopSys.close_fd(signal_fd) }
+        VeinLoopSys.close_fd(wake_fd)
+        VeinLoopSys.close_fd(timer_fd)
+        VeinLoopSys.epoll_close(epfd)
+        fail LoopError.SyscallFailed { op: "epoll_add(wake)", errno_neg: rc_w }
+    }
+    if signal_fd >= 0i32 {
+        let rc_s = VeinLoopSys.epoll_add(epfd, signal_fd, MASK_IN, TOKEN_SIGNAL)
+        if rc_s < 0i32 {
+            VeinLoopSys.close_fd(signal_fd)
+            VeinLoopSys.close_fd(wake_fd)
+            VeinLoopSys.close_fd(timer_fd)
+            VeinLoopSys.epoll_close(epfd)
+            fail LoopError.SyscallFailed { op: "epoll_add(signal)", errno_neg: rc_s }
+        }
+    }
+
+    EventLoop {
+        epfd,
+        timer_fd,
+        signal_fd,
+        wake_fd,
+        next_token: 1u64,
+    }
+}
+
+pub fn EventLoop.waker(l: EventLoop) -> Waker {
+    Waker { fd: l.wake_fd }
+}
+
+pub fn EventLoop.add_fd(mut l: EventLoop, fd: i32, mask: u32, token: u64) needs { VeinLoopSys } fails { LoopError } {
+    let rc = VeinLoopSys.epoll_add(l.epfd, fd, mask, token)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "epoll_add", errno_neg: rc }
+    }
+}
+
+pub fn EventLoop.register_fd(mut l: EventLoop, fd: i32, mask: u32) -> u64 needs { VeinLoopSys } fails { LoopError } {
+    let tok = l.next_token
+    l.next_token += 1u64
+    let rc = VeinLoopSys.epoll_add(l.epfd, fd, mask, tok)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "epoll_add", errno_neg: rc }
+    }
+    tok
+}
+
+pub fn EventLoop.mod_fd(l: EventLoop, fd: i32, mask: u32, token: u64) needs { VeinLoopSys } fails { LoopError } {
+    let rc = VeinLoopSys.epoll_mod(l.epfd, fd, mask, token)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "epoll_mod", errno_neg: rc }
+    }
+}
+
+pub fn EventLoop.del_fd(l: EventLoop, fd: i32) needs { VeinLoopSys } fails { LoopError } {
+    let rc = VeinLoopSys.epoll_del(l.epfd, fd)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "epoll_del", errno_neg: rc }
+    }
+}
+
+pub fn EventLoop.arm_timer_once_ns(l: EventLoop, delay_ns: u64) needs { VeinLoopSys } fails { LoopError } {
+    let safe_ns = if delay_ns == 0u64 { 1u64 } else { delay_ns }
+    let rc = VeinLoopSys.timer_set(l.timer_fd, safe_ns, 0u64)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "timerfd_settime(once)", errno_neg: rc }
+    }
+}
+
+pub fn EventLoop.arm_timer_periodic_ns(l: EventLoop, initial_ns: u64, interval_ns: u64) needs { VeinLoopSys } fails { LoopError } {
+    let safe_init = if initial_ns == 0u64 { 1u64 } else { initial_ns }
+    let rc = VeinLoopSys.timer_set(l.timer_fd, safe_init, interval_ns)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "timerfd_settime(periodic)", errno_neg: rc }
+    }
+}
+
+pub fn EventLoop.disarm_timer(l: EventLoop) needs { VeinLoopSys } fails { LoopError } {
+    let rc = VeinLoopSys.timer_disarm(l.timer_fd)
+    if rc < 0i32 {
+        fail LoopError.SyscallFailed { op: "timerfd_settime(disarm)", errno_neg: rc }
+    }
+}
+
+pub fn EventLoop.poll(l: EventLoop, timeout_ms: i32) -> Vec<LoopEvent> needs { VeinLoopSys } fails { LoopError } {
+    let cap: u64 = 64u64
+    let raw_buf: Vec<RawLoopEvent> = std.Vec.filled(cap, RawLoopEvent.zero())
+    let n = VeinLoopSys.poll(
+        l.epfd,
+        timeout_ms,
+        mut raw_buf.slice_mut(0u64, cap),
+        cap.to_u32(),
+        l.timer_fd,
+        l.signal_fd,
+        l.wake_fd,
+    )
+    if n < 0i32 {
+        fail LoopError.SyscallFailed { op: "epoll_wait", errno_neg: n }
+    }
+    let count = std.num.max(n.to_i64(), 0i64).to_u64()
+    let out: Vec<LoopEvent> = []
+    for i in 0..count {
+        let r = raw_buf[i]
+        let kind: LoopEventKind = match r.kind {
+            2u32 => .Timer,
+            3u32 => .Signal,
+            4u32 => .Wake,
+            _ => .Fd,
+        }
+        out.push(LoopEvent {
+            kind,
+            token: r.token,
+            fd: r.fd,
+            events_mask: r.events_mask,
+            timer_expirations: r.timer_expirations,
+            signal_no: r.signal_no,
+        })
+    }
+    out
+}
+
+pub fn EventLoop.destroy(move l: EventLoop) needs { VeinLoopSys } {
+    if l.signal_fd >= 0i32 { VeinLoopSys.close_fd(l.signal_fd) }
+    if l.wake_fd >= 0i32 { VeinLoopSys.close_fd(l.wake_fd) }
+    if l.timer_fd >= 0i32 { VeinLoopSys.close_fd(l.timer_fd) }
+    if l.epfd >= 0i32 { VeinLoopSys.epoll_close(l.epfd) }
+}

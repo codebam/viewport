@@ -1,0 +1,43 @@
+namespace vein.compositor
+
+/// Tracks wl_buffer objects created via wp_single_pixel_buffer_manager_v1.
+pub struct SinglePixelManager {
+    pub buffers: Map<u64, SinglePixelColor>
+}
+
+pub fn SinglePixelManager.new() -> SinglePixelManager {
+    SinglePixelManager {
+        buffers: Map.new(),
+    }
+}
+
+pub fn SinglePixelManager.get_color(m: SinglePixelManager, buf_obj_id: u64) -> Option<SinglePixelColor> {
+    m.buffers.get_cloned(buf_obj_id)
+}
+
+pub fn SinglePixelManager.remove_buffer(mut m: SinglePixelManager, buf_obj_id: u64) {
+    let _ = m.buffers.remove(buf_obj_id)
+}
+
+pub fn SinglePixelManager.handle_request(mut m: SinglePixelManager, ev: vein.wl.WlEvent) -> bool {
+    let r = ev.raw
+    if r.iface_idx != vein.proto.IFACE_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1 {
+        return false
+    }
+    if r.opcode == vein.proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_DESTROY {
+        return true
+    }
+    if r.opcode == vein.proto.REQ_WP_SINGLE_PIXEL_BUFFER_MANAGER_V1_CREATE_U32_RGBA_BUFFER {
+        if r.arg_count >= 5u32 && r.new_obj_id != 0u64 {
+            let color = SinglePixelColor {
+                r: r.args[1].u,
+                g: r.args[2].u,
+                b: r.args[3].u,
+                a: r.args[4].u,
+            }
+            m.buffers.insert(r.new_obj_id, color)
+        }
+        return true
+    }
+    false
+}

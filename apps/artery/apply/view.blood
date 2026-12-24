@@ -1,0 +1,233 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.apply.view
+
+priv fn opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_f64() catch { std.json.Bad { .. } => return .None }
+    if v.is_nan() { .None } else { .Some(v) }
+}
+
+priv fn opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let b = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(b)
+}
+
+priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+/// Apply `view.layout` (coalesced: defers restack until `ipc.settle.settle()`).
+/// Sets `auto_hdr_pending` (transition path: `view.layout`).
+pub fn apply_layout(mut state: artery.state.ArteryState, cur: std.json.Cursor, now_ms: u64) {
+    let id = match opt_u64(cur, "id") {
+        .Some(v) => v.to_u32()
+        .None => return,
+    }
+    let idx = match state.views.find_index(id) {
+        .Some(i) => i
+        .None => return,
+    }
+    if opt_i64(cur, "x") is .Some(x) { state.views.items[idx].box_rect.x = x.to_i32() }
+    if opt_i64(cur, "y") is .Some(y) { state.views.items[idx].box_rect.y = y.to_i32() }
+    if opt_i64(cur, "width") is .Some(w) { if w > 0 { state.views.items[idx].box_rect.width = w.to_i32() } }
+    if opt_i64(cur, "height") is .Some(h) { if h > 0 { state.views.items[idx].box_rect.height = h.to_i32() } }
+    if opt_f64(cur, "scale") is .Some(sc) { if sc > 0.0 { state.views.items[idx].scale = sc } }
+    if opt_bool(cur, "floating") is .Some(fl) { state.views.items[idx].floating = fl }
+    if opt_bool(cur, "square") is .Some(sq) { state.views.items[idx].square = sq }
+    if (try { Option<std.json.Cursor>.Some(cur.field("clip")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(c) {
+        let cx = opt_i64(c, "x") ?? state.views.items[idx].box_rect.x.to_i64()
+        let cy = opt_i64(c, "y") ?? state.views.items[idx].box_rect.y.to_i64()
+        let cw = opt_i64(c, "width") ?? state.views.items[idx].box_rect.width.to_i64()
+        let ch = opt_i64(c, "height") ?? state.views.items[idx].box_rect.height.to_i64()
+        state.views.items[idx].clip = .Some(artery.state.views.Rect {
+            x: cx.to_i32(), y: cy.to_i32(), width: cw.to_i32(), height: ch.to_i32()
+        })
+    }
+    if (try { Option<std.json.Cursor>.Some(cur.field("frame")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(f) {
+        let fx = opt_i64(f, "x") ?? 0
+        let fy = opt_i64(f, "y") ?? 0
+        let fw = opt_i64(f, "width") ?? 0
+        let fh = opt_i64(f, "height") ?? 0
+        state.views.items[idx].frame = .Some(artery.state.views.Rect {
+            x: fx.to_i32(), y: fy.to_i32(), width: fw.to_i32(), height: fh.to_i32()
+        })
+    }
+    state.views.items[idx].placed = true
+    state.views.items[idx].placed_at_ms = .Some(now_ms)
+    if !state.stack_order.contains(id) {
+        state.stack_order.push(id)
+    }
+    state.auto_hdr_pending = true
+    state.restack_pending = true
+    state.needs_render = true
+}
+
+pub fn dispatch(
+    mut state: artery.state.ArteryState,
+    req_type: str,
+    cur: std.json.Cursor,
+    client_id: u64
+) needs { artery.sys.ArterySys } {
+    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    match req_type {
+        "view.query" => {
+            let trusted = state.ipc.is_client_trusted(client_id)
+            for i in 0..state.views.items.len() {
+                let v = state.views.items[i]
+                if !v.mapped { continue }
+                let extra = if trusted {
+                    ",\"rect\":{\"x\":${v.box_rect.x},\"y\":${v.box_rect.y},\"width\":${v.box_rect.width},\"height\":${v.box_rect.height}}"
+                } else {
+                    ""
+                }
+                let vis = if v.visible { "true" } else { "false" }
+                let min = if v.minimized { "true" } else { "false" }
+                let cap = if v.capture_allowed { "true" } else { "false" }
+                state.ipc.send_to(
+                    client_id,
+                    "{\"type\":\"view.added\",\"id\":${v.id},\"app_id\":\"${v.app_id}\",\"title\":\"${v.title}\",\"visible\":$vis,\"minimized\":$min,\"capture\":$cap$extra}"
+                )
+            }
+            state.ipc.send_to(client_id, "{\"type\":\"artery.snapshot.complete\"}")
+        }
+        "view.layout" => apply_layout(mut state, cur, now_ms)
+        "view.visible" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].visible = opt_bool(cur, "visible") ?? true
+                // Transition path: `view.visible`
+                state.auto_hdr_pending = true
+                state.needs_render = true
+            }
+        }
+        "view.fullscreen" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                let fs = opt_bool(cur, "fullscreen") ?? true
+                state.views.items[idx].fullscreen = fs
+                state.views.items[idx].acked_fullscreen = fs
+                // Transition path: `view.fullscreen`
+                state.auto_hdr_pending = true
+                state.needs_render = true
+            }
+        }
+        "view.maximized" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].maximized = opt_bool(cur, "maximized") ?? true
+                state.needs_render = true
+            }
+        }
+        "view.minimized" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].minimized = opt_bool(cur, "minimized") ?? true
+                // Transition path: `view.minimized`
+                state.auto_hdr_pending = true
+                state.needs_render = true
+            }
+        }
+        "view.focus" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.focused_view_id = id
+                if state.views.items[idx].is_x11 {
+                    state.input.keyboard_focus = .X11 { window_id: id, view_id: id }
+                } else {
+                    state.input.keyboard_focus = .Wayland { surface_id: state.views.items[idx].surface_id, view_id: id }
+                }
+                state.raise_view(id)
+                state.needs_render = true
+            }
+        }
+        "view.close" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            artery.handlers.policy.on_view_closed(mut state, id, now_ms)
+        }
+        "view.opacity" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                if opt_f64(cur, "opacity") is .Some(op) {
+                    let clamped = if op < 0.0 { 0.0 } else if op > 1.0 { 1.0 } else { op }
+                    state.views.items[idx].opacity = clamped.to_f32()
+                    state.needs_render = true
+                }
+            }
+        }
+        "view.opacity_rule" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                if opt_f64(cur, "opacity") is .Some(op) {
+                    let clamped = if op < 0.0 { 0.0 } else if op > 1.0 { 1.0 } else { op }
+                    state.views.items[idx].rule_opacity = clamped.to_f32()
+                    state.needs_render = true
+                }
+            }
+        }
+        "view.capture" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].capture_allowed = opt_bool(cur, "capture") ?? true
+                state.views.items[idx].capture_resolved = true
+                state.needs_render = true
+            }
+        }
+        "view.tearing" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].rule_tearing = opt_bool(cur, "tearing") ?? false
+            }
+        }
+        "view.blur" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].rule_blur = opt_bool(cur, "blur") ?? false
+                state.needs_render = true
+            }
+        }
+        "view.idle_inhibit" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                let inh = opt_bool(cur, "inhibit") ?? false
+                state.views.items[idx].rule_idle_inhibit = inh
+                if inh {
+                    state.input.idle.add_inhibitor(id.to_u64())
+                } else {
+                    state.input.idle.remove_inhibitor(id.to_u64())
+                }
+            }
+        }
+        "view.confine_pointer" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            if state.views.find_index(id) is .Some(idx) {
+                state.views.items[idx].rule_confine_pointer = opt_bool(cur, "confine") ?? false
+                state.input.constraints.pointer_refresh_pending = true
+            }
+        }
+        "view.anr_resolve" => {
+            let id = (opt_u64(cur, "id") ?? 0).to_u32()
+            let act = opt_str(cur, "action") ?? "wait"
+            if state.input.anr.resolve(id, act == "kill") {
+                artery.handlers.policy.on_view_closed(mut state, id, now_ms)
+            }
+        }
+        _ => {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"unknown request type\"}")
+        }
+    }
+}

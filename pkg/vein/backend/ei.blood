@@ -1,0 +1,550 @@
+namespace vein.backend
+
+// Pure-Blood EIS (Emulated Input Server / libei wire protocol v1) over UNIX socketpair.
+// Wire header: 16 bytes little-endian: object_id: u64, length: u32, opcode: u32.
+
+pub const EI_OBJ_HANDSHAKE: u64 = 0u64
+pub const EI_CTX_TYPE_RECEIVER: u32 = 1u32
+pub const EI_CTX_TYPE_SENDER: u32 = 2u32
+
+// Capability bits for strict granted_devices gating
+pub const EI_CAP_POINTER: u32 = 1u32
+pub const EI_CAP_POINTER_ABS: u32 = 2u32
+pub const EI_CAP_BUTTON: u32 = 4u32
+pub const EI_CAP_SCROLL: u32 = 8u32
+pub const EI_CAP_KEYBOARD: u32 = 16u32
+pub const EI_CAP_TOUCHSCREEN: u32 = 32u32
+
+// Opcodes: ei_handshake (0)
+pub const EI_HS_EV_HANDSHAKE_VERSION: u32 = 0u32
+pub const EI_HS_EV_INTERFACE_VERSION: u32 = 1u32
+pub const EI_HS_EV_CONNECTION: u32 = 2u32
+pub const EI_HS_REQ_HANDSHAKE_VERSION: u32 = 0u32
+pub const EI_HS_REQ_FINISH: u32 = 1u32
+pub const EI_HS_REQ_CONTEXT_TYPE: u32 = 2u32
+pub const EI_HS_REQ_NAME: u32 = 3u32
+pub const EI_HS_REQ_INTERFACE_VERSION: u32 = 4u32
+
+// Opcodes: ei_connection
+pub const EI_CONN_EV_DISCONNECTED: u32 = 0u32
+pub const EI_CONN_EV_SEAT: u32 = 1u32
+pub const EI_CONN_EV_INVALID_OBJECT: u32 = 2u32
+pub const EI_CONN_EV_PING: u32 = 3u32
+pub const EI_CONN_REQ_SYNC: u32 = 0u32
+pub const EI_CONN_REQ_DISCONNECT: u32 = 1u32
+
+// Opcodes: ei_seat
+pub const EI_SEAT_EV_DESTROYED: u32 = 0u32
+pub const EI_SEAT_EV_NAME: u32 = 1u32
+pub const EI_SEAT_EV_CAPABILITY: u32 = 2u32
+pub const EI_SEAT_EV_DONE: u32 = 3u32
+pub const EI_SEAT_EV_DEVICE: u32 = 4u32
+pub const EI_SEAT_REQ_RELEASE: u32 = 0u32
+pub const EI_SEAT_REQ_BIND: u32 = 1u32
+
+// Opcodes: ei_device
+pub const EI_DEV_EV_DESTROYED: u32 = 0u32
+pub const EI_DEV_EV_NAME: u32 = 1u32
+pub const EI_DEV_EV_DEVICE_TYPE: u32 = 2u32
+pub const EI_DEV_EV_INTERFACE: u32 = 5u32
+pub const EI_DEV_EV_DONE: u32 = 6u32
+pub const EI_DEV_EV_RESUMED: u32 = 7u32
+pub const EI_DEV_EV_PAUSED: u32 = 8u32
+pub const EI_DEV_EV_START_EMULATING: u32 = 9u32
+pub const EI_DEV_EV_STOP_EMULATING: u32 = 10u32
+pub const EI_DEV_REQ_RELEASE: u32 = 0u32
+pub const EI_DEV_REQ_START_EMULATING: u32 = 1u32
+pub const EI_DEV_REQ_STOP_EMULATING: u32 = 2u32
+pub const EI_DEV_REQ_FRAME: u32 = 3u32
+
+// Opcodes: ei_keyboard / ei_pointer / ei_button / ei_scroll / ei_touchscreen
+pub const EI_KBD_EV_MODIFIERS: u32 = 2u32
+pub const EI_KBD_REQ_KEY: u32 = 1u32
+pub const EI_PTR_REQ_MOTION_REL: u32 = 1u32
+pub const EI_PTR_ABS_REQ_MOTION_ABS: u32 = 1u32
+pub const EI_BTN_REQ_BUTTON: u32 = 1u32
+pub const EI_SCR_REQ_SCROLL: u32 = 1u32
+pub const EI_TCH_REQ_DOWN: u32 = 1u32
+pub const EI_TCH_REQ_MOTION: u32 = 2u32
+pub const EI_TCH_REQ_UP: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub struct EiHeader {
+    pub object_id: u64
+    pub length: u32
+    pub opcode: u32
+}
+
+@derive(Copy, Show)
+pub enum EiInputEvent {
+    PointerMotion { dx: f32, dy: f32 }
+    PointerAbs { x: f32, y: f32 }
+    Button { code: u32, pressed: bool }
+    Scroll { dx: f32, dy: f32 }
+    Key { keycode: u32, pressed: bool }
+    TouchDown { touch_id: u32, x: f32, y: f32 }
+    TouchMotion { touch_id: u32, x: f32, y: f32 }
+    TouchUp { touch_id: u32 }
+    StartEmulating { sequence: u32 }
+    StopEmulating
+    Frame { serial: u32, timestamp_usec: u64 }
+    Disconnected
+}
+
+// Little-endian wire encoding helpers
+pub fn ei_push_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn ei_push_u64(mut buf: Vec<u8>, v: u64) {
+    ei_push_u32(mut buf, (v & 0xFFFFFFFFu64).to_u32())
+    ei_push_u32(mut buf, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+pub fn ei_push_f32(mut buf: Vec<u8>, v: f32) {
+    ei_push_u32(mut buf, v.to_bits())
+}
+
+pub fn ei_push_str(mut buf: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    let len_with_nul = (raw.len() + 1u64).to_u32()
+    ei_push_u32(mut buf, len_with_nul)
+    for b in raw { buf.push(b) }
+    buf.push(0u8)
+    let rem = len_with_nul % 4u32
+    if rem != 0u32 {
+        for _ in 0..(4u32 - rem).to_u64() { buf.push(0u8) }
+    }
+}
+
+pub fn ei_read_u32(data: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > data.len() { return .None }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+pub fn ei_read_u64(data: [u8], off: u64) -> Option<u64> {
+    if off + 8u64 > data.len() { return .None }
+    let lo = ei_read_u32(data, off) ?? 0u32
+    let hi = ei_read_u32(data, off + 4u64) ?? 0u32
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+pub fn ei_read_f32(data: [u8], off: u64) -> Option<f32> {
+    if ei_read_u32(data, off) is .Some(bits) {
+        .Some(f32.from_bits(bits))
+    } else {
+        .None
+    }
+}
+
+pub fn ei_read_str(data: [u8], off: u64) -> Option<(str, u64)> {
+    if ei_read_u32(data, off) is .Some(slen) {
+        let len = slen.to_u64()
+        let start = off + 4u64
+        if start + len > data.len() || len == 0u64 { return .None }
+        let pad = (4u64 - (len % 4u64)) % 4u64
+        let text_len = if data[start + len - 1u64] == 0u8 { len - 1u64 } else { len }
+        let text = std.text.from_utf8_slice(data[start..(start + text_len)]) ?? ""
+        .Some((text, start + len + pad))
+    } else {
+        .None
+    }
+}
+
+pub fn ei_build_msg(object_id: u64, opcode: u32, payload: [u8]) -> Vec<u8> {
+    let total_len = (16u64 + payload.len()).to_u32()
+    let out: Vec<u8> = []
+    ei_push_u64(mut out, object_id)
+    ei_push_u32(mut out, total_len)
+    ei_push_u32(mut out, opcode)
+    for b in payload { out.push(b) }
+    out
+}
+
+pub fn ei_parse_header(data: [u8], off: u64) -> Option<EiHeader> {
+    if off + 16u64 > data.len() { return .None }
+    let oid = ei_read_u64(data, off) ?? 0u64
+    let len = ei_read_u32(data, off + 8u64) ?? 0u32
+    let op = ei_read_u32(data, off + 12u64) ?? 0u32
+    if len < 16u32 || off + len.to_u64() > data.len() { return .None }
+    .Some(EiHeader { object_id: oid, length: len, opcode: op })
+}
+
+pub struct EiServer {
+    pub server_fd: i32
+    pub client_fd: i32
+    pub handshake_done: bool
+    pub client_name: str
+    pub context_type: u32
+    pub client_version: u32
+    pub granted_devices: u32
+    pub bound_caps: u32
+    pub connection_id: u64
+    pub seat_id: u64
+    pub device_id: u64
+    pub kbd_id: u64
+    pub ptr_id: u64
+    pub ptr_abs_id: u64
+    pub btn_id: u64
+    pub scroll_id: u64
+    pub touch_id: u64
+    pub emulating: bool
+    pub last_serial: u32
+    pub recv_buf: Vec<u8>
+    pub out_buf: Vec<u8>
+    pub events: Vec<EiInputEvent>
+}
+
+pub fn EiServer.new_in_memory(granted_devices: u32) -> EiServer {
+    EiServer {
+        server_fd: -1i32,
+        client_fd: -1i32,
+        handshake_done: false,
+        client_name: "",
+        context_type: EI_CTX_TYPE_SENDER,
+        client_version: 1u32,
+        granted_devices,
+        bound_caps: 0u32,
+        connection_id: 1u64,
+        seat_id: 2u64,
+        device_id: 3u64,
+        kbd_id: 4u64,
+        ptr_id: 5u64,
+        ptr_abs_id: 6u64,
+        btn_id: 7u64,
+        scroll_id: 8u64,
+        touch_id: 9u64,
+        emulating: false,
+        last_serial: 0u32,
+        recv_buf: [],
+        out_buf: [],
+        events: [],
+    }
+}
+
+pub fn EiServer.open_socketpair(granted_devices: u32) -> Option<EiServer> needs { VeinBackendSys } {
+    let fd0: i32 = -1i32
+    let fd1: i32 = -1i32
+    if VeinBackendSys.seat_socketpair_unix(mut fd0, mut fd1) < 0i32 {
+        return .None
+    }
+    let s = EiServer.new_in_memory(granted_devices)
+    s.server_fd = fd0
+    s.client_fd = fd1
+    s.send_handshake_version(1u32)
+    .Some(move s)
+}
+
+pub fn EiServer.close(move s: EiServer) needs { VeinBackendSys } {
+    if s.server_fd >= 0i32 { VeinBackendSys.seat_fd_close(s.server_fd) }
+    if s.client_fd >= 0i32 { VeinBackendSys.seat_fd_close(s.client_fd) }
+}
+
+priv fn EiServer.queue_msg(mut s: EiServer, object_id: u64, opcode: u32, payload: [u8]) {
+    let m = ei_build_msg(object_id, opcode, payload)
+    for b in m { s.out_buf.push(b) }
+}
+
+pub fn EiServer.send_handshake_version(mut s: EiServer, version: u32) {
+    let p: Vec<u8> = []
+    ei_push_u32(mut p, version)
+    s.queue_msg(EI_OBJ_HANDSHAKE, EI_HS_EV_HANDSHAKE_VERSION, p.view_of())
+}
+
+pub fn EiServer.send_interface_version(mut s: EiServer, iface: str, version: u32) {
+    let p: Vec<u8> = []
+    ei_push_str(mut p, iface)
+    ei_push_u32(mut p, version)
+    s.queue_msg(EI_OBJ_HANDSHAKE, EI_HS_EV_INTERFACE_VERSION, p.view_of())
+}
+
+pub fn EiServer.send_keyboard_modifiers(mut s: EiServer, dep: u32, lat: u32, locked: u32, group: u32) {
+    if (s.granted_devices & EI_CAP_KEYBOARD) == 0u32 { return }
+    let p: Vec<u8> = []
+    ei_push_u32(mut p, s.last_serial)
+    ei_push_u32(mut p, dep)
+    ei_push_u32(mut p, lat)
+    ei_push_u32(mut p, locked)
+    ei_push_u32(mut p, group)
+    s.queue_msg(s.kbd_id, EI_KBD_EV_MODIFIERS, p.view_of())
+}
+
+priv fn EiServer.emit_connection_and_seat(mut s: EiServer) {
+    let conn_p: Vec<u8> = []
+    ei_push_u32(mut conn_p, 1u32) // serial
+    ei_push_u64(mut conn_p, s.connection_id)
+    ei_push_u32(mut conn_p, 1u32) // version
+    s.queue_msg(EI_OBJ_HANDSHAKE, EI_HS_EV_CONNECTION, conn_p.view_of())
+
+    let seat_p: Vec<u8> = []
+    ei_push_u64(mut seat_p, s.seat_id)
+    ei_push_u32(mut seat_p, 1u32)
+    s.queue_msg(s.connection_id, EI_CONN_EV_SEAT, seat_p.view_of())
+
+    let name_p: Vec<u8> = []
+    ei_push_str(mut name_p, "vein-eis-seat")
+    s.queue_msg(s.seat_id, EI_SEAT_EV_NAME, name_p.view_of())
+
+    // Strictly gate advertised capabilities by granted_devices.
+    if (s.granted_devices & EI_CAP_POINTER) != 0u32 {
+        let cp: Vec<u8> = []
+        ei_push_u64(mut cp, EI_CAP_POINTER.to_u64())
+        ei_push_str(mut cp, "ei_pointer")
+        s.queue_msg(s.seat_id, EI_SEAT_EV_CAPABILITY, cp.view_of())
+    }
+    if (s.granted_devices & EI_CAP_POINTER_ABS) != 0u32 {
+        let cp: Vec<u8> = []
+        ei_push_u64(mut cp, EI_CAP_POINTER_ABS.to_u64())
+        ei_push_str(mut cp, "ei_pointer_absolute")
+        s.queue_msg(s.seat_id, EI_SEAT_EV_CAPABILITY, cp.view_of())
+    }
+    if (s.granted_devices & EI_CAP_BUTTON) != 0u32 {
+        let cp: Vec<u8> = []
+        ei_push_u64(mut cp, EI_CAP_BUTTON.to_u64())
+        ei_push_str(mut cp, "ei_button")
+        s.queue_msg(s.seat_id, EI_SEAT_EV_CAPABILITY, cp.view_of())
+    }
+    if (s.granted_devices & EI_CAP_SCROLL) != 0u32 {
+        let cp: Vec<u8> = []
+        ei_push_u64(mut cp, EI_CAP_SCROLL.to_u64())
+        ei_push_str(mut cp, "ei_scroll")
+        s.queue_msg(s.seat_id, EI_SEAT_EV_CAPABILITY, cp.view_of())
+    }
+    if (s.granted_devices & EI_CAP_KEYBOARD) != 0u32 {
+        let cp: Vec<u8> = []
+        ei_push_u64(mut cp, EI_CAP_KEYBOARD.to_u64())
+        ei_push_str(mut cp, "ei_keyboard")
+        s.queue_msg(s.seat_id, EI_SEAT_EV_CAPABILITY, cp.view_of())
+    }
+    if (s.granted_devices & EI_CAP_TOUCHSCREEN) != 0u32 {
+        let cp: Vec<u8> = []
+        ei_push_u64(mut cp, EI_CAP_TOUCHSCREEN.to_u64())
+        ei_push_str(mut cp, "ei_touchscreen")
+        s.queue_msg(s.seat_id, EI_SEAT_EV_CAPABILITY, cp.view_of())
+    }
+
+    s.queue_msg(s.seat_id, EI_SEAT_EV_DONE, [])
+}
+
+priv fn EiServer.emit_device_interfaces(mut s: EiServer, caps: u32) {
+    let dev_p: Vec<u8> = []
+    ei_push_u64(mut dev_p, s.device_id)
+    ei_push_u32(mut dev_p, 1u32)
+    s.queue_msg(s.seat_id, EI_SEAT_EV_DEVICE, dev_p.view_of())
+
+    let name_p: Vec<u8> = []
+    ei_push_str(mut name_p, "vein-virtual-device")
+    s.queue_msg(s.device_id, EI_DEV_EV_NAME, name_p.view_of())
+
+    let dt_p: Vec<u8> = []
+    ei_push_u32(mut dt_p, 1u32) // virtual
+    s.queue_msg(s.device_id, EI_DEV_EV_DEVICE_TYPE, dt_p.view_of())
+
+    if (caps & EI_CAP_POINTER) != 0u32 {
+        let p: Vec<u8> = []
+        ei_push_u64(mut p, s.ptr_id)
+        ei_push_str(mut p, "ei_pointer")
+        ei_push_u32(mut p, 1u32)
+        s.queue_msg(s.device_id, EI_DEV_EV_INTERFACE, p.view_of())
+    }
+    if (caps & EI_CAP_POINTER_ABS) != 0u32 {
+        let p: Vec<u8> = []
+        ei_push_u64(mut p, s.ptr_abs_id)
+        ei_push_str(mut p, "ei_pointer_absolute")
+        ei_push_u32(mut p, 1u32)
+        s.queue_msg(s.device_id, EI_DEV_EV_INTERFACE, p.view_of())
+    }
+    if (caps & EI_CAP_BUTTON) != 0u32 {
+        let p: Vec<u8> = []
+        ei_push_u64(mut p, s.btn_id)
+        ei_push_str(mut p, "ei_button")
+        ei_push_u32(mut p, 1u32)
+        s.queue_msg(s.device_id, EI_DEV_EV_INTERFACE, p.view_of())
+    }
+    if (caps & EI_CAP_SCROLL) != 0u32 {
+        let p: Vec<u8> = []
+        ei_push_u64(mut p, s.scroll_id)
+        ei_push_str(mut p, "ei_scroll")
+        ei_push_u32(mut p, 1u32)
+        s.queue_msg(s.device_id, EI_DEV_EV_INTERFACE, p.view_of())
+    }
+    if (caps & EI_CAP_KEYBOARD) != 0u32 {
+        let p: Vec<u8> = []
+        ei_push_u64(mut p, s.kbd_id)
+        ei_push_str(mut p, "ei_keyboard")
+        ei_push_u32(mut p, 1u32)
+        s.queue_msg(s.device_id, EI_DEV_EV_INTERFACE, p.view_of())
+    }
+    if (caps & EI_CAP_TOUCHSCREEN) != 0u32 {
+        let p: Vec<u8> = []
+        ei_push_u64(mut p, s.touch_id)
+        ei_push_str(mut p, "ei_touchscreen")
+        ei_push_u32(mut p, 1u32)
+        s.queue_msg(s.device_id, EI_DEV_EV_INTERFACE, p.view_of())
+    }
+    s.queue_msg(s.device_id, EI_DEV_EV_DONE, [])
+    let r_p: Vec<u8> = []
+    ei_push_u32(mut r_p, 1u32)
+    s.queue_msg(s.device_id, EI_DEV_EV_RESUMED, r_p.view_of())
+}
+
+pub fn EiServer.handle_message(mut s: EiServer, hdr: EiHeader, payload: [u8]) {
+    if hdr.object_id == EI_OBJ_HANDSHAKE {
+        if hdr.opcode == EI_HS_REQ_HANDSHAKE_VERSION {
+            s.client_version = ei_read_u32(payload, 0u64) ?? 1u32
+            s.send_interface_version("ei_connection", 1u32)
+            s.send_interface_version("ei_seat", 1u32)
+            s.send_interface_version("ei_device", 2u32)
+        } else if hdr.opcode == EI_HS_REQ_CONTEXT_TYPE {
+            s.context_type = ei_read_u32(payload, 0u64) ?? EI_CTX_TYPE_SENDER
+        } else if hdr.opcode == EI_HS_REQ_NAME {
+            if ei_read_str(payload, 0u64) is .Some((n, _)) {
+                s.client_name = n
+            }
+        } else if hdr.opcode == EI_HS_REQ_INTERFACE_VERSION {
+            // Accepted within server version caps.
+        } else if hdr.opcode == EI_HS_REQ_FINISH {
+            s.handshake_done = true
+            s.emit_connection_and_seat()
+        }
+    } else if hdr.object_id == s.connection_id {
+        if hdr.opcode == EI_CONN_REQ_SYNC {
+            // Reply with ping/callback echo on connection object
+            let p: Vec<u8> = []
+            let cb_id = ei_read_u64(payload, 0u64) ?? 0u64
+            ei_push_u64(mut p, cb_id)
+            s.queue_msg(s.connection_id, EI_CONN_EV_PING, p.view_of())
+        } else if hdr.opcode == EI_CONN_REQ_DISCONNECT {
+            s.events.push(.Disconnected)
+        }
+    } else if hdr.object_id == s.seat_id {
+        if hdr.opcode == EI_SEAT_REQ_BIND {
+            let requested = (ei_read_u64(payload, 0u64) ?? 0u64).to_u32()
+            // Strictly intersect with granted_devices.
+            let allowed = requested & s.granted_devices
+            s.bound_caps = allowed
+            if allowed != 0u32 {
+                s.emit_device_interfaces(allowed)
+            }
+        }
+    } else if hdr.object_id == s.device_id {
+        if hdr.opcode == EI_DEV_REQ_START_EMULATING {
+            let seq = ei_read_u32(payload, 4u64) ?? 0u32
+            s.emulating = true
+            s.events.push(EiInputEvent.StartEmulating { sequence: seq })
+        } else if hdr.opcode == EI_DEV_REQ_STOP_EMULATING {
+            s.emulating = false
+            s.events.push(.StopEmulating)
+        } else if hdr.opcode == EI_DEV_REQ_FRAME {
+            let serial = ei_read_u32(payload, 0u64) ?? 0u32
+            let ts = ei_read_u64(payload, 4u64) ?? 0u64
+            s.last_serial = serial
+            s.events.push(EiInputEvent.Frame { serial, timestamp_usec: ts })
+        }
+    } else if hdr.object_id == s.ptr_id && (s.bound_caps & EI_CAP_POINTER) != 0u32 {
+        if hdr.opcode == EI_PTR_REQ_MOTION_REL {
+            let dx = ei_read_f32(payload, 0u64) ?? 0.0f32
+            let dy = ei_read_f32(payload, 4u64) ?? 0.0f32
+            s.events.push(EiInputEvent.PointerMotion { dx, dy })
+        }
+    } else if hdr.object_id == s.ptr_abs_id && (s.bound_caps & EI_CAP_POINTER_ABS) != 0u32 {
+        if hdr.opcode == EI_PTR_ABS_REQ_MOTION_ABS {
+            let x = ei_read_f32(payload, 0u64) ?? 0.0f32
+            let y = ei_read_f32(payload, 4u64) ?? 0.0f32
+            s.events.push(EiInputEvent.PointerAbs { x, y })
+        }
+    } else if hdr.object_id == s.btn_id && (s.bound_caps & EI_CAP_BUTTON) != 0u32 {
+        if hdr.opcode == EI_BTN_REQ_BUTTON {
+            let code = ei_read_u32(payload, 0u64) ?? 0u32
+            let state = ei_read_u32(payload, 4u64) ?? 0u32
+            s.events.push(EiInputEvent.Button { code, pressed: state != 0u32 })
+        }
+    } else if hdr.object_id == s.scroll_id && (s.bound_caps & EI_CAP_SCROLL) != 0u32 {
+        if hdr.opcode == EI_SCR_REQ_SCROLL {
+            let dx = ei_read_f32(payload, 0u64) ?? 0.0f32
+            let dy = ei_read_f32(payload, 4u64) ?? 0.0f32
+            s.events.push(EiInputEvent.Scroll { dx, dy })
+        }
+    } else if hdr.object_id == s.kbd_id && (s.bound_caps & EI_CAP_KEYBOARD) != 0u32 {
+        if hdr.opcode == EI_KBD_REQ_KEY {
+            let keycode = ei_read_u32(payload, 0u64) ?? 0u32
+            let state = ei_read_u32(payload, 4u64) ?? 0u32
+            s.events.push(EiInputEvent.Key { keycode, pressed: state != 0u32 })
+        }
+    } else if hdr.object_id == s.touch_id && (s.bound_caps & EI_CAP_TOUCHSCREEN) != 0u32 {
+        if hdr.opcode == EI_TCH_REQ_DOWN {
+            let tid = ei_read_u32(payload, 0u64) ?? 0u32
+            let x = ei_read_f32(payload, 4u64) ?? 0.0f32
+            let y = ei_read_f32(payload, 8u64) ?? 0.0f32
+            s.events.push(EiInputEvent.TouchDown { touch_id: tid, x, y })
+        } else if hdr.opcode == EI_TCH_REQ_MOTION {
+            let tid = ei_read_u32(payload, 0u64) ?? 0u32
+            let x = ei_read_f32(payload, 4u64) ?? 0.0f32
+            let y = ei_read_f32(payload, 8u64) ?? 0.0f32
+            s.events.push(EiInputEvent.TouchMotion { touch_id: tid, x, y })
+        } else if hdr.opcode == EI_TCH_REQ_UP {
+            let tid = ei_read_u32(payload, 0u64) ?? 0u32
+            s.events.push(EiInputEvent.TouchUp { touch_id: tid })
+        }
+    }
+}
+
+pub fn EiServer.feed_bytes(mut s: EiServer, chunk: [u8]) {
+    for b in chunk { s.recv_buf.push(b) }
+    let consumed: u64 = 0u64
+    loop {
+        let view = s.recv_buf.view_of()[consumed..s.recv_buf.len()]
+        if ei_parse_header(view, 0u64) is .Some(hdr) {
+            let mlen = hdr.length.to_u64()
+            let payload = view[16..mlen]
+            s.handle_message(hdr, payload)
+            consumed += mlen
+        } else {
+            break
+        }
+    }
+    if consumed > 0u64 {
+        let rest = s.recv_buf.view_of()[consumed..s.recv_buf.len()].to_vec()
+        s.recv_buf = move rest
+    }
+}
+
+pub fn EiServer.flush_outbound(mut s: EiServer) -> i32 needs { VeinBackendSys } {
+    if s.server_fd < 0i32 || s.out_buf.len() == 0u64 { return 0i32 }
+    let n = VeinBackendSys.seat_fd_write(s.server_fd, s.out_buf.view_of(), std.ffi.CSize.from_u64(s.out_buf.len()))
+    if n > 0i32 {
+        let sent = std.num.min(n.to_u64(), s.out_buf.len())
+        s.out_buf = s.out_buf.view_of()[sent..s.out_buf.len()].to_vec()
+    }
+    n
+}
+
+pub fn EiServer.poll_inbound(mut s: EiServer) -> i32 needs { VeinBackendSys } {
+    if s.server_fd < 0i32 { return 0i32 }
+    let scratch: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    let n = VeinBackendSys.seat_fd_read(s.server_fd, mut scratch.slice_mut(0u64, 4096u64), std.ffi.CSize.from_u64(4096u64))
+    if n > 0i32 {
+        let got = std.num.min(n.to_u64(), 4096u64)
+        s.feed_bytes(scratch.view_of()[0..got])
+    }
+    n
+}
+
+pub fn EiServer.take_events(mut s: EiServer) -> Vec<EiInputEvent> {
+    let out = move s.events
+    s.events = []
+    out
+}
+
+pub fn EiServer.take_outbound(mut s: EiServer) -> Vec<u8> {
+    let out = move s.out_buf
+    s.out_buf = []
+    out
+}

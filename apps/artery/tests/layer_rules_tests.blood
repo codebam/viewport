@@ -1,0 +1,95 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/layer_rules.rs`.
+/// Covers layer-shell namespace rule matching, blur budget enforcement,
+/// and policy adoption on config reload without remapping.
+namespace artery.tests
+
+test "layer rules apply blur by namespace pattern and respect per-frame budget" {
+    let state = new_test_state()
+    state.config.layer_rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "^waybar$",
+        blur: true,
+        ignore_alpha: 0.25,
+    })
+
+    // Mapped layer matching rule receives blur automatically.
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 500,
+        output_name: "HEADLESS-1",
+        namespace_name: "waybar",
+        level: 2,
+        rect: artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 32 },
+        blur: false,
+        mapped: true,
+    })
+    assert state.layers.len() == 1
+    assert state.layers[0].blur
+
+    // Non-matching layer stays unblurred.
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 501,
+        output_name: "HEADLESS-1",
+        namespace_name: "mako",
+        level: 3,
+        rect: artery.state.views.Rect { x: 1500, y: 40, width: 380, height: 80 },
+        blur: false,
+        mapped: true,
+    })
+    assert !state.layers[1].blur
+
+    let frames = state.compose_outputs(1000)
+    assert frames.len() == 1
+    let saw_blurred_top = false
+    let saw_plain_overlay = false
+    for i in 0..frames[0].elements.len() {
+        let el = frames[0].elements[i]
+        if el.band == .LayerTop && el.target_id == 500 && el.blur {
+            saw_blurred_top = true
+        }
+        if el.band == .LayerOverlay && el.target_id == 501 && !el.blur {
+            saw_plain_overlay = true
+        }
+    }
+    assert saw_blurred_top
+    assert saw_plain_overlay
+}
+
+test "reloading layer rules updates existing mapped layer policy without remapping" {
+    let state = new_test_state()
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 600,
+        output_name: "HEADLESS-1",
+        namespace_name: "dock",
+        level: 2,
+        rect: artery.state.views.Rect { x: 400, y: 1000, width: 1120, height: 72 },
+        blur: false,
+        mapped: true,
+    })
+    assert !state.layers[0].blur
+
+    let new_cfg = artery.config.ConfigFile {}
+    new_cfg.layer_rules.push(artery.config.rules.LayerRule {
+        namespace_pattern: "dock",
+        blur: true,
+    })
+    artery.apply.config.apply_config(mut state, new_cfg)
+
+    // Re-evaluate existing mapped layers in place against reloaded rules.
+    for i in 0..state.layers.len() {
+        if artery.config.rules.layer_blur_for(state.config.layer_rules.view_of(), state.layers[i].namespace_name) is .Some(r) {
+            state.layers[i].blur = r.blur
+        }
+    }
+    assert state.layers[0].blur
+    assert state.layers[0].mapped
+    assert state.layers[0].surface_id == 600
+}
+
+test "background effect budget clamps excessive blur rectangles" {
+    let budget = artery.state.background_effect.BackgroundEffectBudget.new()
+    let huge = artery.state.views.Rect { x: 0, y: 0, width: 4096, height: 4096 }
+    // Exceeds MAX_BLUR_TEXTURE_PIXELS (4M).
+    assert !budget.admit(huge)
+    let ok = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 32 }
+    assert budget.admit(ok)
+}

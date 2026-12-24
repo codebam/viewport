@@ -1,0 +1,208 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit tests for `artery.bridge`.
+namespace artery.bridge;
+
+test "flag_value treats unset and exact 0 as off" {
+    assert !flag_value(.None)
+    assert !flag_value(.Some("0"))
+    assert flag_value(.Some("1"))
+    assert flag_value(.Some("true"))
+    assert flag_value(.Some(""))
+    assert flag_value(.Some("00"))
+}
+
+test "parse_options supports both flag spellings" {
+    provide { std.sys.Env.Empty } {
+        let a1: Vec<str> = ["shell", "--url", "file:///shell/index.html", "--socket", "/tmp/s.sock", "--inspector"]
+        let o1 = try { parse_options(a1.view_of())? } catch { _ => { assert false; return } }
+        assert o1.url == "file:///shell/index.html"
+        assert o1.socket == "/tmp/s.sock"
+        assert o1.inspector
+
+        let a2: Vec<str> = ["shell", "--url=http://127.0.0.1:8080/", "--socket=/tmp/t.sock"]
+        let o2 = try { parse_options(a2.view_of())? } catch { _ => { assert false; return } }
+        assert o2.url == "http://127.0.0.1:8080/"
+        assert o2.socket == "/tmp/t.sock"
+        assert !o2.inspector
+    }
+}
+
+test "parse_checked rejects remote origins" {
+    provide { std.sys.Env.Empty } {
+        let bad: Vec<str> = ["shell", "--url", "https://example.com/", "--socket", "/tmp/s.sock"]
+        let rejected = try {
+            let _ = parse_checked(bad.view_of())?
+            false
+        } catch {
+            BridgeError.DisallowedOrigin { .. } => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "event queue enforces count and byte caps and supports requeue" {
+    let q = EventQueue.new(2)
+    assert !q.push("one")
+    assert !q.push("two")
+    assert q.push("three")
+    assert q.len() == 2
+    assert q.take_dropped() == 1
+    assert q.pop() == .Some("two")
+    q.requeue("two")
+    assert q.pop() == .Some("two")
+    assert q.pop() == .Some("three")
+    assert q.pop() == .None
+
+    let qb = EventQueue.with_limits(8, 100)
+    assert !qb.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !qb.push("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert qb.push("cccccccccccccccccccccccccccccccccccccccc")
+    assert qb.len() == 2
+    assert qb.byte_len() == 80
+    assert qb.take_dropped() == 1
+}
+
+test "event queue admits a single oversized item into empty queue" {
+    let q = EventQueue.with_limits(8, 10)
+    assert !q.push("this-item-is-larger-than-budget")
+    assert q.len() == 1
+    assert q.push("tiny")
+    assert q.len() == 1
+    assert q.take_dropped() == 1
+}
+
+test "outbound batches lines and closes on overflow" {
+    let o = Outbound.new()
+    assert o.send("{\"type\":\"a\"}")
+    assert o.send("{\"type\":\"b\"}")
+    let .Some(batch) = o.take_batch() else { assert false; return }
+    let text = batch.to_str() catch { std.Malformed { .. } => { assert false; return } }
+    assert text == "{\"type\":\"a\"}\n{\"type\":\"b\"}\n"
+    assert o.queued_bytes() == 0
+
+    let big = std.bytes.Bytes.new()
+    for _ in 0..MAX_QUEUED {
+        big.push_byte('x')
+    }
+    let big_str = big.to_str() catch { std.Malformed { .. } => { assert false; return } }
+    assert !o.send(big_str)
+    assert o.is_closed()
+}
+
+test "line reader caps line length and yields closed on terminal states" {
+    let r = LineReader.new(8)
+    let ok_bytes = std.bytes.of_str("hello\r\nlast")
+    assert r.feed(ok_bytes.view_of())
+    assert r.next_line(false) == .Line("hello")
+    assert r.next_line(false) == .Pending
+    assert r.next_line(true) == .Line("last")
+    assert line_from_read(r.next_line(true)) == .Some(.Closed)
+
+    let r2 = LineReader.new(4)
+    let too_long = std.bytes.of_str("123456789")
+    assert !r2.feed(too_long.view_of())
+    assert line_from_read(r2.next_line(false)) == .Some(.Closed)
+}
+
+test "load gate opens only on loadEventFired" {
+    let g = LoadGate.new()
+    g.reload_requested()
+    assert !g.ready()
+    g.frame_navigated(.Some("file:///shell/index.html"))
+    assert !g.ready()
+    g.context_created()
+    assert !g.ready()
+    g.load_event_fired()
+    assert g.ready()
+    g.frame_navigated(.Some("https://example.com/"))
+    g.load_event_fired()
+    assert !g.ready()
+}
+
+test "document guard keeps main context under subframe flood" {
+    let doc = DocumentGuard.new()
+    let ft = "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}"
+    assert doc.note(ft)
+    assert doc.note("{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":1,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert doc.load_event_fired()
+    for i in 0..128 {
+        let sub = "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":${100 + i},\"auxData\":{\"isDefault\":true,\"frameId\":\"sub$i\"}}}}"
+        assert doc.note(sub)
+    }
+    assert doc.note(ft)
+    assert doc.guard.context_allows(.Some(1))
+    assert doc.gate.ready()
+}
+
+test "cdp session attach, queue drain, and bounded retry exhaustion" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.start(mut acts)
+    assert acts.commands.len() == 1
+
+    // Queue event before attach/load.
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":1}")
+    assert !sess.is_ready()
+    assert sess.queued_len() == 1
+
+    // Target created -> attach sent.
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    assert acts.commands.len() == 2
+
+    // Attach succeeds -> installs bridge.
+    sess.handle_cdp(mut acts, "{\"id\":2,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+
+    // Frame tree + default context + load event -> drains queued event.
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    assert !sess.is_ready()
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+    assert sess.queued_len() == 0
+
+    // Main-frame binding allowed, subframe rejected.
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"ok\\\":true}\",\"executionContextId\":7}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"bad\\\":true}\",\"executionContextId\":99}}")
+    assert acts.outbound.len() == 1
+
+    // Loss classification.
+    assert loss_of("{\"method\":\"Page.loadEventFired\"}").contains(LOSS_LOAD_EVENT)
+    assert loss_of("{\"method\":\"Runtime.executionContextCreated\"}").contains(LOSS_CONTEXT)
+    assert loss_of("{\"method\":\"Target.detachedFromTarget\"}").contains(LOSS_DETACH)
+    assert loss_of("{\"method\":\"Runtime.consoleAPICalled\"}").is_nothing()
+}
+
+test "cdp session exhausts attach after ATTACH_ATTEMPTS refusals" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    for i in 1..=ATTACH_ATTEMPTS {
+        sess.handle_cdp(mut acts, "{\"id\":$i,\"error\":{\"code\":-1,\"message\":\"refused\"}}")
+    }
+    assert sess.attach_exhausted()
+}
+
+test "split_args_whitespace handles tabs, spaces, newlines" {
+    let parts = split_args_whitespace("  --one\ttwo  --three=four \n")
+    assert parts.len() == 3
+    assert parts[0] == "--one"
+    assert parts[1] == "two"
+    assert parts[2] == "--three=four"
+}
+
+test "random_hex and private_dir create unique 0700 directory" {
+    provide { BridgeSys, std.sys.Env.Empty } {
+        let h1 = try { random_hex(16)? } catch { _ => { assert false; return } }
+        let h2 = try { random_hex(16)? } catch { _ => { assert false; return } }
+        assert h1.len() == 32
+        assert h2.len() == 32
+        assert h1 != h2
+
+        let d = try { PrivateDir.new("artery-bridge-test")? } catch { _ => { assert false; return } }
+        assert !d.path.is_empty()
+        PrivateDir.cleanup(move d)
+    }
+}

@@ -1,0 +1,50 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/virtual_pointer.rs`.
+/// Covers synthetic pointer movement, button/scroll input gating,
+/// hit-testing against placed windows, and locked-session refusal.
+namespace artery.tests
+
+test "synthetic pointer motion hits placed window and is blocked while locked" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 200, y: 150, width: 640, height: 480 }
+        let vid = add_placed_view(mut state, 700, "test.vp", "PointerTarget", rect, false)
+
+        // Unlocked: synthetic input allowed.
+        assert artery.input.inject.allow_synthetic_input(false, false, false, false)
+        state.input.move_pointer(350.0, 250.0, 100)
+        let hit = artery.state.capture.surface_under(
+            state.input.pointer_x, state.input.pointer_y,
+            state.lock_power.locked, state.lock_power.external_lock_surface_id,
+            state.layers.view_of(), state.overlays.view_of(),
+            state.views.items.view_of(), state.stack_order.view_of(),
+        )
+        assert hit.kind == .View && hit.id == vid.to_u64()
+        assert hit.local_x == 150.0 && hit.local_y == 100.0
+
+        // Locked: input.pointer, input.button, input.scroll, input.key are all refused.
+        state.lock_session_now()
+        assert !artery.input.inject.allow_synthetic_input(true, false, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"input.pointer\",\"x\":10,\"y\":10}")
+        dispatch_json(mut state, shell, "{\"type\":\"input.button\",\"button\":272,\"state\":\"pressed\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"input.scroll\",\"dx\":0,\"dy\":1}")
+        let errs = take_client_lines(mut state, shell)
+        assert errs.len() == 3
+        assert errs[0].contains("input.pointer")
+        assert errs[1].contains("input.button")
+        assert errs[2].contains("input.scroll")
+    }
+}
+
+test "osk.key is allowed only for supervised shell drawing the built-in lock screen" {
+    assert artery.input.inject.allow_synthetic_input(true, true, true, true)
+    assert !artery.input.inject.allow_synthetic_input(true, true, false, true)
+    assert !artery.input.inject.allow_synthetic_input(true, true, true, false)
+    assert !artery.input.inject.allow_synthetic_input(true, false, true, true)
+}
+
+test "input.scroll wheel notches clamp to wire bounds" {
+    let parsed = artery_ipc.parse_str(r#"{"type":"input.scroll","dx":500,"dy":-999}"#)
+    assert parsed is .Ok(.InputScroll { dx: 255, dy: -255 })
+}

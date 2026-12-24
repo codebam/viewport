@@ -1,0 +1,38 @@
+/// SPDX-License-Identifier: MIT
+///
+/// `artery_shell_servoshell`: out-of-process servoshell backend with loopback `127.0.0.1:0`
+/// HTTP/1.1 bridge (`X-Viewport-Token` header only, CORS preflight, `POST /send`, long-poll
+/// `GET /events` `25s` timeout returning `503` on close), request/header/body caps
+/// (`8 KiB` / `100` / `64 KiB` / `1 MiB` / `4` conns), reload epoch,
+/// `SIGTERM` -> `1500ms` -> `SIGKILL`, and `0700` temp userscript dir cleanup.
+Package {
+    name: "artery_shell_servoshell"
+    src: "."
+    entry: "artery.shell.servoshell.main"
+    caps: [.Fs, .Env, .Net, .Clock, .Random, .Stdio, .Process, .Scheduler]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "artery_ipc" }
+        Dep { name: "artery_shell_bridge", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "artery_servoshell_*",
+        ]
+        linux: Link {
+            c_sources: ["c/servoshell_proc.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+        macos: Link {
+            c_sources: ["c/servoshell_proc.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+    }
+    batches: [
+        Batch { name: "artery_shell_servoshell", include: ["apps/artery_shell_servoshell/*.blood"], exclude: ["apps/artery_shell_servoshell/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/artery_shell_servoshell/*_tests.blood"] }
+    ]
+}

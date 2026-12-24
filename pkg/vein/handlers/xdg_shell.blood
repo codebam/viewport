@@ -1,0 +1,742 @@
+namespace vein.handlers
+
+// xdg_wm_base, xdg_positioner, xdg_surface, xdg_toplevel, xdg_popup,
+// xdg_wm_dialog_v1/xdg_dialog_v1, zxdg_decoration_manager_v1,
+// org_kde_kwin_server_decoration_manager, xdg_activation_v1,
+// zxdg_exporter_v2/zxdg_importer_v2, xdg_toplevel_icon_manager_v1/icon_v1,
+// xdg_toplevel_tag_manager_v1, xdg_system_bell_v1
+
+pub struct XdgSurfaceRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub wm_base_id: u64
+    pub window_id: u64
+    pub pending_serial: u32
+    pub acked_serial: u32
+    pub geometry: vein.desktop.Rect
+    pub has_role: bool
+}
+
+pub struct XdgToplevelRecord {
+    pub obj_id: u64
+    pub xdg_surface_id: u64
+    pub window_id: u64
+    pub title: str
+    pub app_id: str
+    pub tag: str
+    pub description: str
+    pub parent_toplevel_id: u64
+    pub min_w: i32
+    pub min_h: i32
+    pub max_w: i32
+    pub max_h: i32
+    pub maximized: bool
+    pub fullscreen: bool
+    pub minimized: bool
+    pub modal: bool
+}
+
+pub struct XdgPositionerRecord {
+    pub obj_id: u64
+    pub state: vein.desktop.PositionerState
+}
+
+pub struct XdgPopupRecord {
+    pub obj_id: u64
+    pub xdg_surface_id: u64
+    pub parent_xdg_surface_id: u64
+    pub popup_id: u64
+    pub grabbed: bool
+    pub grab_serial: u32
+}
+
+pub struct ActivationTokenRecord {
+    pub obj_id: u64
+    pub token: str
+    pub serial: u32
+    pub app_id: str
+    pub surface_id: u64
+    pub committed: bool
+}
+
+pub struct ExportedToplevelRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub handle: str
+}
+
+pub struct ToplevelIconRecord {
+    pub obj_id: u64
+    pub name: str
+    pub buffer_count: u32
+    pub immutable: bool
+}
+
+pub struct XdgShellState {
+    pub next_serial: u32
+    pub next_window_id: u64
+    pub next_token_id: u64
+    pub last_ping_serial: u32
+    pub last_pong_serial: u32
+    pub bell_count: u64
+    pub last_bell_surface: u64
+    pub surfaces: Vec<XdgSurfaceRecord>
+    pub toplevels: Vec<XdgToplevelRecord>
+    pub positioners: Vec<XdgPositionerRecord>
+    pub popups: Vec<XdgPopupRecord>
+    pub tokens: Vec<ActivationTokenRecord>
+    pub exports: Vec<ExportedToplevelRecord>
+    pub icons: Vec<ToplevelIconRecord>
+}
+
+pub fn XdgShellState.new() -> XdgShellState {
+    XdgShellState {
+        next_serial: 1u32,
+        next_window_id: 1u64,
+        next_token_id: 1u64,
+        last_ping_serial: 0u32,
+        last_pong_serial: 0u32,
+        bell_count: 0u64,
+        last_bell_surface: 0u64,
+        surfaces: [],
+        toplevels: [],
+        positioners: [],
+        popups: [],
+        tokens: [],
+        exports: [],
+        icons: [],
+    }
+}
+
+priv fn xdg_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+priv fn xdg_push_u32_array(mut payload: Vec<u8>, vals: [u32]) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    for v in vals {
+        payload.push((v & 0xffu32).to_u8())
+        payload.push(((v >> 8u32) & 0xffu32).to_u8())
+        payload.push(((v >> 16u32) & 0xffu32).to_u8())
+        payload.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_ARRAY
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+pub fn XdgShellState.send_ping(mut s: XdgShellState, wm_base_obj: u64) -> u32 needs { vein.VeinSys } {
+    let serial = s.next_serial
+    s.next_serial += 1u32
+    s.last_ping_serial = serial
+    vein.wl.post_event(wm_base_obj, vein.proto.EV_XDG_WM_BASE_PING, [vein.wl.RawArg.uint(serial)], [])
+    serial
+}
+
+pub fn XdgShellState.configure_toplevel(
+    mut s: XdgShellState,
+    toplevel_obj: u64,
+    xdg_surface_obj: u64,
+    width: i32,
+    height: i32,
+    states: [u32],
+) -> u32 needs { vein.VeinSys } {
+    let payload: Vec<u8> = []
+    let arr = xdg_push_u32_array(mut payload, states)
+    vein.wl.post_event(
+        toplevel_obj,
+        vein.proto.EV_XDG_TOPLEVEL_CONFIGURE,
+        [vein.wl.RawArg.int(width), vein.wl.RawArg.int(height), arr],
+        payload.view_of(),
+    )
+    let serial = s.next_serial
+    s.next_serial += 1u32
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].obj_id == xdg_surface_obj {
+            s.surfaces[i].pending_serial = serial
+        }
+    }
+    vein.wl.post_event(xdg_surface_obj, vein.proto.EV_XDG_SURFACE_CONFIGURE, [vein.wl.RawArg.uint(serial)], [])
+    serial
+}
+
+priv fn XdgShellState.send_wm_capabilities(toplevel_obj: u64) needs { vein.VeinSys } {
+    let ver = vein.VeinSys.wl_obj_version(toplevel_obj)
+    if ver < 5u32 { return }
+    let caps: [u32; 4] = [
+        vein.proto.ENUM_XDG_TOPLEVEL_WM_CAPABILITIES_WINDOW_MENU,
+        vein.proto.ENUM_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE,
+        vein.proto.ENUM_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN,
+        vein.proto.ENUM_XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE,
+    ]
+    let payload: Vec<u8> = []
+    let arr = xdg_push_u32_array(mut payload, caps)
+    vein.wl.post_event(toplevel_obj, vein.proto.EV_XDG_TOPLEVEL_WM_CAPABILITIES, [arr], payload.view_of())
+}
+
+pub fn XdgShellState.handle_event(
+    mut s: XdgShellState,
+    ev: vein.wl.WlEvent,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+
+    if r.kind == vein.wl.EV_GLOBAL_BIND {
+        if r.iface_idx == vein.proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER {
+            vein.wl.post_event(
+                r.obj_id,
+                vein.proto.EV_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_DEFAULT_MODE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_SERVER)],
+                [],
+            )
+            return true
+        } else if r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1 {
+            vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_TOPLEVEL_ICON_MANAGER_V1_ICON_SIZE, [vein.wl.RawArg.int(32i32)], [])
+            vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_TOPLEVEL_ICON_MANAGER_V1_ICON_SIZE, [vein.wl.RawArg.int(64i32)], [])
+            vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_TOPLEVEL_ICON_MANAGER_V1_DONE, [], [])
+            return true
+        }
+        return false
+    }
+
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_WM_BASE {
+        if r.opcode == vein.proto.REQ_XDG_WM_BASE_CREATE_POSITIONER {
+            s.positioners.push(XdgPositionerRecord { obj_id: r.new_obj_id, state: vein.desktop.PositionerState.new() })
+        } else if r.opcode == vein.proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE {
+            s.surfaces.push(XdgSurfaceRecord {
+                obj_id: r.new_obj_id,
+                surface_id: r.args[1].obj_id,
+                wm_base_id: r.obj_id,
+                window_id: 0u64,
+                pending_serial: 0u32,
+                acked_serial: 0u32,
+                geometry: vein.desktop.Rect.new(0i32, 0i32, 0i32, 0i32),
+                has_role: false,
+            })
+        } else if r.opcode == vein.proto.REQ_XDG_WM_BASE_PONG {
+            s.last_pong_serial = r.args[0].u
+        } else if r.opcode == vein.proto.REQ_XDG_WM_BASE_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_POSITIONER {
+        for i in 0..s.positioners.len() {
+            if s.positioners[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_SIZE {
+                    if r.args[0].i <= 0i32 || r.args[1].i <= 0i32 {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid positioner size")
+                        return true
+                    }
+                    s.positioners[i].state.width = r.args[0].i
+                    s.positioners[i].state.height = r.args[1].i
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_ANCHOR_RECT {
+                    if r.args[2].i < 0i32 || r.args[3].i < 0i32 {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid anchor rect")
+                        return true
+                    }
+                    s.positioners[i].state.anchor_rect = vein.desktop.Rect.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i)
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_ANCHOR {
+                    s.positioners[i].state.anchor = r.args[0].u
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_GRAVITY {
+                    s.positioners[i].state.gravity = r.args[0].u
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_CONSTRAINT_ADJUSTMENT {
+                    s.positioners[i].state.constraint_adjustment = r.args[0].u
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_OFFSET {
+                    s.positioners[i].state.offset_x = r.args[0].i
+                    s.positioners[i].state.offset_y = r.args[1].i
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_REACTIVE {
+                    s.positioners[i].state.reactive = true
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_PARENT_SIZE {
+                    s.positioners[i].state.parent_width = r.args[0].i
+                    s.positioners[i].state.parent_height = r.args[1].i
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_SET_PARENT_CONFIGURE {
+                    s.positioners[i].state.parent_configure = r.args[0].u
+                } else if r.opcode == vein.proto.REQ_XDG_POSITIONER_DESTROY {
+                    s.positioners.retain { p => p.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_SURFACE {
+        for i in 0..s.surfaces.len() {
+            if s.surfaces[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_XDG_SURFACE_GET_TOPLEVEL {
+                    if s.surfaces[i].has_role {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "xdg_surface already has role")
+                        return true
+                    }
+                    let wid = s.next_window_id
+                    s.next_window_id += 1u64
+                    s.surfaces[i].has_role = true
+                    s.surfaces[i].window_id = wid
+                    let win = vein.desktop.Window.new_wayland(wid, s.surfaces[i].surface_id)
+                    space.map_window(move win, true)
+                    s.toplevels.push(XdgToplevelRecord {
+                        obj_id: r.new_obj_id,
+                        xdg_surface_id: r.obj_id,
+                        window_id: wid,
+                        title: "",
+                        app_id: "",
+                        tag: "",
+                        description: "",
+                        parent_toplevel_id: 0u64,
+                        min_w: 0i32,
+                        min_h: 0i32,
+                        max_w: 0i32,
+                        max_h: 0i32,
+                        maximized: false,
+                        fullscreen: false,
+                        minimized: false,
+                        modal: false,
+                    })
+                    XdgShellState.send_wm_capabilities(r.new_obj_id)
+                    let _ = s.configure_toplevel(r.new_obj_id, r.obj_id, 0i32, 0i32, [])
+                } else if r.opcode == vein.proto.REQ_XDG_SURFACE_GET_POPUP {
+                    let parent_xdg = r.args[1].obj_id
+                    let pos_id = r.args[2].obj_id
+                    let pos_state = vein.desktop.PositionerState.new()
+                    for p in s.positioners {
+                        if p.obj_id == pos_id {
+                            pos_state = p.state
+                        }
+                    }
+                    let work = if space.outputs.len() > 0u64 {
+                        space.outputs[0].usable_rect
+                    } else {
+                        vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
+                    }
+                    let geom = pos_state.unconstrain(work)
+                    let pid = r.new_obj_id
+                    s.surfaces[i].has_role = true
+                    space.popups.add(vein.desktop.Popup {
+                        id: pid,
+                        surface_id: s.surfaces[i].surface_id,
+                        parent_surface_id: parent_xdg,
+                        positioner: pos_state,
+                        geometry: geom,
+                        grabbed: false,
+                        grab_serial: 0u32,
+                        mapped: true,
+                    })
+                    s.popups.push(XdgPopupRecord {
+                        obj_id: pid,
+                        xdg_surface_id: r.obj_id,
+                        parent_xdg_surface_id: parent_xdg,
+                        popup_id: pid,
+                        grabbed: false,
+                        grab_serial: 0u32,
+                    })
+                    vein.wl.post_event(
+                        pid,
+                        vein.proto.EV_XDG_POPUP_CONFIGURE,
+                        [
+                            vein.wl.RawArg.int(geom.x),
+                            vein.wl.RawArg.int(geom.y),
+                            vein.wl.RawArg.int(geom.width),
+                            vein.wl.RawArg.int(geom.height),
+                        ],
+                        [],
+                    )
+                    let serial = s.next_serial
+                    s.next_serial += 1u32
+                    s.surfaces[i].pending_serial = serial
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_SURFACE_CONFIGURE, [vein.wl.RawArg.uint(serial)], [])
+                } else if r.opcode == vein.proto.REQ_XDG_SURFACE_SET_WINDOW_GEOMETRY {
+                    if r.args[2].i <= 0i32 || r.args[3].i <= 0i32 {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_XDG_SURFACE_ERROR_INVALID_SIZE, "invalid window geometry")
+                        return true
+                    }
+                    let g = vein.desktop.Rect.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i)
+                    s.surfaces[i].geometry = g
+                    let wid = s.surfaces[i].window_id
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid {
+                            space.windows[w].set_geometry(g.x, g.y, g.width, g.height)
+                        }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_SURFACE_ACK_CONFIGURE {
+                    s.surfaces[i].acked_serial = r.args[0].u
+                } else if r.opcode == vein.proto.REQ_XDG_SURFACE_DESTROY {
+                    s.surfaces.retain { x => x.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL {
+        for i in 0..s.toplevels.len() {
+            if s.toplevels[i].obj_id == r.obj_id {
+                let wid = s.toplevels[i].window_id
+                if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_TITLE {
+                    let t = ev.arg_str(0u64)
+                    s.toplevels[i].title = t.clone()
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].title = t.clone() }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_APP_ID {
+                    let a = ev.arg_str(0u64)
+                    s.toplevels[i].app_id = a.clone()
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].app_id = a.clone() }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_PARENT {
+                    s.toplevels[i].parent_toplevel_id = r.args[0].obj_id
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MIN_SIZE {
+                    s.toplevels[i].min_w = r.args[0].i
+                    s.toplevels[i].min_h = r.args[1].i
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MAX_SIZE {
+                    s.toplevels[i].max_w = r.args[0].i
+                    s.toplevels[i].max_h = r.args[1].i
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MAXIMIZED {
+                    s.toplevels[i].maximized = true
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].maximized = true }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_UNSET_MAXIMIZED {
+                    s.toplevels[i].maximized = false
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].maximized = false }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_FULLSCREEN {
+                    s.toplevels[i].fullscreen = true
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].fullscreen = true }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_UNSET_FULLSCREEN {
+                    s.toplevels[i].fullscreen = false
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].fullscreen = false }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_SET_MINIMIZED {
+                    s.toplevels[i].minimized = true
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].minimized = true }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_DESTROY {
+                    space.remove_window(wid)
+                    s.toplevels.retain { t => t.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_POPUP {
+        for i in 0..s.popups.len() {
+            if s.popups[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_XDG_POPUP_GRAB {
+                    s.popups[i].grabbed = true
+                    s.popups[i].grab_serial = r.args[1].u
+                    for p in 0..space.popups.popups.len() {
+                        if space.popups.popups[p].id == r.obj_id {
+                            space.popups.popups[p].grabbed = true
+                            space.popups.popups[p].grab_serial = r.args[1].u
+                        }
+                    }
+                } else if r.opcode == vein.proto.REQ_XDG_POPUP_REPOSITION {
+                    let pos_id = r.args[0].obj_id
+                    let token = r.args[1].u
+                    let pos_state = vein.desktop.PositionerState.new()
+                    for p in s.positioners {
+                        if p.obj_id == pos_id { pos_state = p.state }
+                    }
+                    let work = if space.outputs.len() > 0u64 {
+                        space.outputs[0].usable_rect
+                    } else {
+                        vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
+                    }
+                    let geom = pos_state.unconstrain(work)
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_POPUP_REPOSITIONED, [vein.wl.RawArg.uint(token)], [])
+                    vein.wl.post_event(
+                        r.obj_id,
+                        vein.proto.EV_XDG_POPUP_CONFIGURE,
+                        [
+                            vein.wl.RawArg.int(geom.x),
+                            vein.wl.RawArg.int(geom.y),
+                            vein.wl.RawArg.int(geom.width),
+                            vein.wl.RawArg.int(geom.height),
+                        ],
+                        [],
+                    )
+                } else if r.opcode == vein.proto.REQ_XDG_POPUP_DESTROY {
+                    space.popups.remove(r.obj_id)
+                    s.popups.retain { p => p.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_WM_DIALOG_V1 {
+        if r.opcode == vein.proto.REQ_XDG_WM_DIALOG_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_DIALOG_V1 {
+        if r.opcode == vein.proto.REQ_XDG_DIALOG_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_DECORATION_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_GET_TOPLEVEL_DECORATION {
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)],
+                [],
+            )
+        } else if r.opcode == vein.proto.REQ_ZXDG_DECORATION_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_TOPLEVEL_DECORATION_V1 {
+        if r.opcode == vein.proto.REQ_ZXDG_TOPLEVEL_DECORATION_V1_SET_MODE {
+            let mode = r.args[0].u
+            vein.wl.post_event(r.obj_id, vein.proto.EV_ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE, [vein.wl.RawArg.uint(mode)], [])
+        } else if r.opcode == vein.proto.REQ_ZXDG_TOPLEVEL_DECORATION_V1_UNSET_MODE {
+            vein.wl.post_event(
+                r.obj_id,
+                vein.proto.EV_ZXDG_TOPLEVEL_DECORATION_V1_CONFIGURE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)],
+                [],
+            )
+        } else if r.opcode == vein.proto.REQ_ZXDG_TOPLEVEL_DECORATION_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER {
+        if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_CREATE {
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_ORG_KDE_KWIN_SERVER_DECORATION_MODE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER)],
+                [],
+            )
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ORG_KDE_KWIN_SERVER_DECORATION {
+        if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_REQUEST_MODE {
+            vein.wl.post_event(r.obj_id, vein.proto.EV_ORG_KDE_KWIN_SERVER_DECORATION_MODE, [vein.wl.RawArg.uint(r.args[0].u)], [])
+        } else if r.opcode == vein.proto.REQ_ORG_KDE_KWIN_SERVER_DECORATION_RELEASE {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_ACTIVATION_V1 {
+        if r.opcode == vein.proto.REQ_XDG_ACTIVATION_V1_GET_ACTIVATION_TOKEN {
+            let tid = s.next_token_id
+            s.next_token_id += 1u64
+            s.tokens.push(ActivationTokenRecord {
+                obj_id: r.new_obj_id,
+                token: "vein-act-${tid}",
+                serial: 0u32,
+                app_id: "",
+                surface_id: 0u64,
+                committed: false,
+            })
+        } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_V1_ACTIVATE {
+            let surf_id = r.args[1].obj_id
+            for w in space.windows {
+                if w.surface_id == surf_id {
+                    space.raise_window(w.id)
+                    break
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_ACTIVATION_TOKEN_V1 {
+        for i in 0..s.tokens.len() {
+            if s.tokens[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SERIAL {
+                    s.tokens[i].serial = r.args[0].u
+                } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_APP_ID {
+                    s.tokens[i].app_id = ev.arg_str(0u64)
+                } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_SET_SURFACE {
+                    s.tokens[i].surface_id = r.args[0].obj_id
+                } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_COMMIT {
+                    if s.tokens[i].committed {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED, "token already committed")
+                        return true
+                    }
+                    s.tokens[i].committed = true
+                    let payload: Vec<u8> = []
+                    let ta = xdg_push_str(mut payload, s.tokens[i].token)
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_XDG_ACTIVATION_TOKEN_V1_DONE, [ta], payload.view_of())
+                } else if r.opcode == vein.proto.REQ_XDG_ACTIVATION_TOKEN_V1_DESTROY {
+                    s.tokens.retain { t => t.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_EXPORTER_V2 {
+        if r.opcode == vein.proto.REQ_ZXDG_EXPORTER_V2_EXPORT_TOPLEVEL {
+            let tid = s.next_token_id
+            s.next_token_id += 1u64
+            let handle = "vein-export-${tid}"
+            s.exports.push(ExportedToplevelRecord { obj_id: r.new_obj_id, surface_id: r.args[1].obj_id, handle: handle.clone() })
+            let payload: Vec<u8> = []
+            let ha = xdg_push_str(mut payload, handle)
+            vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZXDG_EXPORTED_V2_HANDLE, [ha], payload.view_of())
+        } else if r.opcode == vein.proto.REQ_ZXDG_EXPORTER_V2_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_EXPORTED_V2 {
+        if r.opcode == vein.proto.REQ_ZXDG_EXPORTED_V2_DESTROY {
+            s.exports.retain { e => e.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_IMPORTER_V2 {
+        if r.opcode == vein.proto.REQ_ZXDG_IMPORTER_V2_IMPORT_TOPLEVEL {
+            let handle = ev.arg_str(1u64)
+            let found = false
+            for e in s.exports {
+                if e.handle == handle { found = true }
+            }
+            if !found {
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZXDG_IMPORTED_V2_DESTROYED, [], [])
+            }
+        } else if r.opcode == vein.proto.REQ_ZXDG_IMPORTER_V2_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_IMPORTED_V2 {
+        if r.opcode == vein.proto.REQ_ZXDG_IMPORTED_V2_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL_ICON_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_CREATE_ICON {
+            s.icons.push(ToplevelIconRecord { obj_id: r.new_obj_id, name: "", buffer_count: 0u32, immutable: false })
+        } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_SET_ICON {
+            let icon_id = r.args[1].obj_id
+            for i in 0..s.icons.len() {
+                if s.icons[i].obj_id == icon_id {
+                    s.icons[i].immutable = true
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL_ICON_V1 {
+        for i in 0..s.icons.len() {
+            if s.icons[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_V1_DESTROY {
+                    s.icons.retain { ic => ic.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                    return true
+                }
+                if s.icons[i].immutable {
+                    vein.wl.post_error(r.obj_id, vein.proto.ENUM_XDG_TOPLEVEL_ICON_V1_ERROR_IMMUTABLE, "toplevel icon is immutable")
+                    return true
+                }
+                if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_V1_SET_NAME {
+                    s.icons[i].name = ev.arg_str(0u64)
+                } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_ICON_V1_ADD_BUFFER {
+                    s.icons[i].buffer_count += 1u32
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_TOPLEVEL_TAG_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_TAG {
+            let tl_id = r.args[0].obj_id
+            let tag = ev.arg_str(1u64)
+            for i in 0..s.toplevels.len() {
+                if s.toplevels[i].obj_id == tl_id {
+                    s.toplevels[i].tag = tag.clone()
+                    let wid = s.toplevels[i].window_id
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].tag = tag.clone() }
+                    }
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_SET_TOPLEVEL_DESCRIPTION {
+            let tl_id = r.args[0].obj_id
+            let desc = ev.arg_str(1u64)
+            for i in 0..s.toplevels.len() {
+                if s.toplevels[i].obj_id == tl_id {
+                    s.toplevels[i].description = desc.clone()
+                    let wid = s.toplevels[i].window_id
+                    for w in 0..space.windows.len() {
+                        if space.windows[w].id == wid { space.windows[w].description = desc.clone() }
+                    }
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_XDG_TOPLEVEL_TAG_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_XDG_SYSTEM_BELL_V1 {
+        if r.opcode == vein.proto.REQ_XDG_SYSTEM_BELL_V1_RING {
+            s.bell_count += 1u64
+            s.last_bell_surface = r.args[0].obj_id
+        } else if r.opcode == vein.proto.REQ_XDG_SYSTEM_BELL_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

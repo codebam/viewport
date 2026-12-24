@@ -1,0 +1,124 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit & protocol tests for MCP selector validation, stale tokens,
+/// screenshot scale range refusal, wait_for bounds, run_steps pre-validation,
+/// and AT-SPI degradation codes.
+namespace artery.mcp
+
+priv fn parse_json_ok(src: str) -> std.json.Value {
+    (try std.json.decode<std.json.Value>(src)).ok() ?? .Null
+}
+
+test "snapshot id and token round-trip and reject malformed strings" {
+    let id = format_snapshot_id(0x0a1b2c3d)
+    assert id == "s0a1b2c3d"
+    assert parse_snapshot_id(id) == .Some(0x0a1b2c3d)
+    assert parse_snapshot_id("s0A1B2C3D") == .None
+    assert parse_snapshot_id("0a1b2c3d") == .None
+    assert parse_window_token("s0a1b2c3d:42") == .Some((0x0a1b2c3d, 42))
+    assert parse_window_token("s0a1b2c3d:abc") == .None
+    assert parse_element_token("s0a1b2c3d:42:e7") == .Some((0x0a1b2c3d, 42, 7))
+    assert parse_element_token("s0a1b2c3d:42:e") == .None
+}
+
+test "stale window token, element token, and snapshot id are refused" {
+    let b = McpBridge.new()
+    b.current_tag = .Some(0x11111111)
+    b.history.insert(0x11111111, 10)
+    assert b.check_window_token("s11111111:5") is .Ok(5)
+    let stale_w = b.check_window_token("s22222222:5")
+    assert stale_w is .Err(ToolError { code: "stale_token", .. })
+    assert b.check_element_token("s11111111:5:e2") is .Ok((5, 2))
+    let stale_e = b.check_element_token("s22222222:5:e2")
+    assert stale_e is .Err(ToolError { code: "stale_token", .. })
+    assert b.resolve_since("s11111111") is .Ok(10)
+    let stale_s = b.resolve_since("s99999999")
+    assert stale_s is .Err(ToolError { code: "stale_snapshot", .. })
+}
+
+test "screenshot scale strictly refuses out-of-range rather than clamping" {
+    assert (match validate_screenshot_scale(1.0) { .Ok(v) => v == 1.0, _ => false })
+    assert (match validate_screenshot_scale(0.5) { .Ok(v) => v == 0.5, _ => false })
+    assert validate_screenshot_scale(0.0) is .Err(ToolError { code: "invalid_argument", .. })
+    assert validate_screenshot_scale(-0.25) is .Err(ToolError { code: "invalid_argument", .. })
+    assert validate_screenshot_scale(1.01) is .Err(ToolError { code: "invalid_argument", .. })
+}
+
+test "wait_for refuses timeout_ms above 60000 and prefers newest backlog match" {
+    assert validate_wait_for_timeout(0) is .Ok(0)
+    assert validate_wait_for_timeout(60000) is .Ok(60000)
+    assert validate_wait_for_timeout(60001) is .Err(ToolError { code: "invalid_argument", .. })
+    let backlog: Vec<(str, str)> = [
+        ("view.focused", "first"),
+        ("view.added", "other"),
+        ("view.focused", "newest"),
+    ]
+    assert match_backlog_newest(backlog.view_of(), "view.focused") == .Some("newest")
+    assert match_backlog_newest(backlog.view_of(), "view.props") == .None
+}
+
+test "selector conflict validation refuses conflicting arguments" {
+    // scroll with token + x/y refused
+    let bad_scroll = parse_json_ok(r#"{"token":"s00000001:1","x":10,"y":20,"dy":1}"#)
+    assert validate_action_arguments("scroll", bad_scroll) is .Err(ToolError { code: "invalid_argument", .. })
+
+    // move with token refused
+    let bad_move = parse_json_ok(r#"{"token":"s00000001:1","x":10,"y":20}"#)
+    assert validate_action_arguments("move", bad_move) is .Err(ToolError { code: "invalid_argument", .. })
+
+    // string element token + redundant token refused
+    let bad_elem = parse_json_ok(r#"{"element":"s00000001:1:e0","token":"s00000001:1"}"#)
+    assert validate_action_arguments("click", bad_elem) is .Err(ToolError { code: "invalid_argument", .. })
+
+    // element + button/x/y refused
+    let bad_elem_xy = parse_json_ok(r#"{"element":"s00000001:1:e0","x":5,"y":5}"#)
+    assert validate_action_arguments("click", bad_elem_xy) is .Err(ToolError { code: "invalid_argument", .. })
+
+    // key with element refused
+    let bad_key = parse_json_ok(r#"{"element":"s00000001:1:e0","key":"Return"}"#)
+    assert validate_action_arguments("key", bad_key) is .Err(ToolError { code: "invalid_argument", .. })
+
+    // valid token click succeeds
+    let ok_click = parse_json_ok(r#"{"token":"s00000001:1"}"#)
+    assert validate_action_arguments("click", ok_click) is .Ok(())
+}
+
+test "capture_after accepts bool and summary|diff|full only" {
+    assert parse_capture_after_val(.Null) is .Ok(.Off)
+    assert parse_capture_after_val(.Bool(false)) is .Ok(.Off)
+    assert parse_capture_after_val(.Bool(true)) is .Ok(.Diff)
+    assert parse_capture_after_val(.Str("summary")) is .Ok(.Summary)
+    assert parse_capture_after_val(.Str("diff")) is .Ok(.Diff)
+    assert parse_capture_after_val(.Str("full")) is .Ok(.Full)
+    assert parse_capture_after_val(.Str("invalid")) is .Err(ToolError { code: "invalid_argument", .. })
+}
+
+test "run_steps pre-validates cap 64 and rejects step-level capture_after" {
+    let step_with_ca = parse_json_ok(r#"{"action":"click","token":"s00000001:1","capture_after":true}"#)
+    let batch1: Vec<std.json.Value> = [step_with_ca]
+    assert prevalidate_run_steps(batch1.view_of()) is .Err(ToolError { code: "invalid_argument", .. })
+
+    let ok_step = parse_json_ok(r#"{"action":"click","token":"s00000001:1"}"#)
+    let too_many: Vec<std.json.Value> = []
+    for _ in 0..65 { too_many.push(ok_step.clone()) }
+    assert prevalidate_run_steps(too_many.view_of()) is .Err(ToolError { code: "invalid_argument", .. })
+
+    let valid_batch: Vec<std.json.Value> = [ok_step]
+    assert prevalidate_run_steps(valid_batch.view_of()) is .Ok(())
+}
+
+test "atspi degradation codes are preserved when element list is empty" {
+    assert missing_element_code(.Some(CODE_A11Y_UNAVAILABLE), true) == "a11y_unavailable"
+    assert missing_element_code(.Some(CODE_A11Y_NO_APP), true) == "a11y_no_app"
+    assert missing_element_code(.Some(CODE_A11Y_NO_PID), true) == "a11y_no_pid"
+    assert missing_element_code(.Some(CODE_A11Y_UNAVAILABLE), false) == "no_such_element"
+    assert missing_element_code(.None, true) == "no_such_element"
+}
+
+test "atspi AxVerdict reports honest confirmed vs refused semantics" {
+    let ok = AxVerdict.confirmed("matched")
+    assert ok.ok && ok.path == "ax" && ok.verified && ok.effect == "confirmed"
+    let unv = AxVerdict.unverified("pending")
+    assert unv.ok && unv.path == "ax" && !unv.verified && unv.effect == "unverifiable"
+    let bad = AxVerdict.refused(CODE_A11Y_NOT_EDITABLE, "nope")
+    assert !bad.ok && bad.code == .Some("a11y_not_editable")
+}

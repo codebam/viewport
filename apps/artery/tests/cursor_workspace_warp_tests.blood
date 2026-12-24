@@ -1,0 +1,61 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/cursor_workspace_warp.rs`.
+/// Covers cursor focus geometry, warp policy defaults, view.focus raising + keyboard focus sync,
+/// and constraint-safe pointer warping on focused window changes.
+namespace artery.tests
+
+test "cursor render_rect computes hotspot-adjusted box and defaults safely" {
+    let cur = artery.input.cursor.CursorState.new()
+    assert cur.size == 24
+    let r = cur.render_rect(250.0, 350.0)
+    assert r == artery.state.views.Rect { x: 250, y: 350, width: 24, height: 24 }
+
+    cur.status = .Surface { surface_id: 55, hotspot_x: 6, hotspot_y: 8 }
+    let rs = cur.render_rect(250.0, 350.0)
+    assert rs == artery.state.views.Rect { x: 244, y: 342, width: 24, height: 24 }
+}
+
+test "view.focus updates keyboard focus, raises window, and honors confinement on pointer warp" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let r1 = artery.state.views.Rect { x: 0, y: 0, width: 800, height: 600 }
+        let r2 = artery.state.views.Rect { x: 900, y: 100, width: 600, height: 500 }
+        let v1 = add_placed_view(mut state, 10, "foot", "WS1", r1, false)
+        let v2 = add_placed_view(mut state, 20, "firefox", "WS2", r2, false)
+
+        // Initially pointer sits on WS1 window.
+        state.input.move_pointer(400.0, 300.0, 100)
+        assert state.input.pointer_x == 400.0 && state.input.pointer_y == 300.0
+
+        // Focusing v2 updates focused_view_id, keyboard focus, and stacking order.
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$v2}")
+        artery.ipc.settle.settle(mut state)
+        assert state.focused_view_id == v2
+        assert state.input.keyboard_focus == .Wayland { surface_id: 20, view_id: v2 }
+        assert state.stack_order[state.stack_order.len() - 1] == v2
+
+        // Warping to center of v2 lands inside r2 unless confined elsewhere.
+        let cx = (r2.x + r2.width / 2).to_f64()
+        let cy = (r2.y + r2.height / 2).to_f64()
+        state.input.move_pointer(cx, cy, 200)
+        assert state.input.pointer_x == 1200.0 && state.input.pointer_y == 350.0
+
+        // Active confinement blocks warp outside its box.
+        state.input.constraints.activate(10, .Confined, r1)
+        state.input.move_pointer(cx, cy, 300)
+        assert state.input.pointer_x == 799.0 && state.input.pointer_y == 350.0
+        let _ = v1
+    }
+}
+
+test "cursor theme and size config apply cleanly onto input state" {
+    let state = new_test_state()
+    let cfg = artery.config.ConfigFile {
+        cursor_theme: .Some("Bibata-Modern-Ice"),
+        cursor_size: .Some(32u32),
+    }
+    artery.apply.config.apply_config(mut state, cfg)
+    assert state.input.cursor.theme == "Bibata-Modern-Ice"
+    assert state.input.cursor.size == 32u32
+}

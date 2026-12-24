@@ -1,0 +1,337 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery
+
+pub const VERSION: str = "0.13.0"
+
+/// Single source of truth for compositor CLI options (feeds --help & unknown-flag validation).
+pub struct CliOpt {
+    pub flag: str
+    pub value: str
+    pub what: str
+}
+
+pub const OPTIONS: [CliOpt; 26] = [
+    CliOpt { flag: "--drm", value: "", what: "take the screens and seat (DRM/KMS session from TTY)" },
+    CliOpt { flag: "--nested", value: "", what: "run nested under the active Wayland/X11 session" },
+    CliOpt { flag: "--winit", value: "", what: "alias for --nested" },
+    CliOpt { flag: "--headless", value: "", what: "no renderer and no window (for tests and CI)" },
+    CliOpt { flag: "--width", value: "N", what: "headless output width (default 1920)" },
+    CliOpt { flag: "--height", value: "N", what: "headless output height (default 1080)" },
+    CliOpt { flag: "--config", value: "PATH", what: "explicit config file path" },
+    CliOpt { flag: "--layout", value: "NAME", what: "built-in or extension layout name" },
+    CliOpt { flag: "--renderer", value: "NAME", what: "vulkan or gles, over $$ARTERY_RENDERER" },
+    CliOpt { flag: "--pixel-format", value: "N", what: "scanout bits per channel: 8, 10 or auto" },
+    CliOpt { flag: "--gpu", value: "PATH", what: "render GPU selector substring" },
+    CliOpt { flag: "--cross-gpu", value: "MODE", what: "cross-GPU dmabuf mode: native or portable" },
+    CliOpt { flag: "--shell-backend", value: "NAME", what: "shell backend (gtk, wpe, cef, chromium, servoshell)" },
+    CliOpt { flag: "--url", value: "URL", what: "shell URL instead of bundled desktop" },
+    CliOpt { flag: "--url-span", value: "", what: "span custom URL across all monitors" },
+    CliOpt { flag: "--watch-shell", value: "", what: "reload shell when its files change" },
+    CliOpt { flag: "--watch-config", value: "", what: "reload config when it changes" },
+    CliOpt { flag: "--background-terminal", value: "[CMD]", what: "terminal wallpaper command" },
+    CliOpt { flag: "--wallpaper", value: "PATH", what: "wallpaper image or video path" },
+    CliOpt { flag: "--wallpaper-mode", value: "NAME", what: "fill, fit, stretch, center or tile" },
+    CliOpt { flag: "--socket", value: "PATH", what: "control socket path" },
+    CliOpt { flag: "--exit-after", value: "SECS", what: "stop compositor after SECS seconds" },
+    CliOpt { flag: "--debug", value: "", what: "enable debug logging" },
+    CliOpt { flag: "--trace", value: "", what: "enable trace logging" },
+    CliOpt { flag: "--mcp", value: "", what: "run persistent stdio MCP server against running socket" },
+    CliOpt { flag: "--version", value: "", what: "print version and exit" },
+]
+
+@derive(Copy, Eq)
+pub enum BackendKind {
+    Nested
+    Drm
+    Headless
+}
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Info
+    Debug
+    Trace
+}
+pub struct LaunchOptions {
+    pub backend: BackendKind = .Nested
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub config_path: Option<str> = .None
+    pub layout: Option<str> = .None
+    pub renderer: Option<str> = .None
+    pub pixel_format: Option<str> = .None
+    pub gpu: Option<str> = .None
+    pub cross_gpu: Option<str> = .None
+    pub shell_backend: Option<str> = .None
+    pub url: Option<str> = .None
+    pub url_span: bool = false
+    pub watch_shell: bool = false
+    pub watch_config: bool = false
+    pub wallpaper: Option<str> = .None
+    pub wallpaper_mode: Option<str> = .None
+    pub socket_path: Option<str> = .None
+    pub exit_after_secs: Option<u64> = .None
+    pub log_level: LogLevel = .Info
+    pub mcp_mode: bool = false
+}
+
+priv fn find_option(flag: str) -> Option<CliOpt> {
+    for i in 0..OPTIONS.len() {
+        if OPTIONS[i].flag == flag {
+            return .Some(OPTIONS[i])
+        }
+    }
+    .None
+}
+
+pub fn print_help() needs { std.sys.Stdio } {
+    let header = """
+    usage: artery [options]
+           artery msg [options] -t TYPE [--field value]...
+           artery mcp [--socket PATH]
+
+    Options:
+    """
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$header\n").view_of())
+    for i in 0..OPTIONS.len() {
+        let opt = OPTIONS[i]
+        let label = if opt.value.is_empty() { opt.flag } else { "${opt.flag} ${opt.value}" }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  $label  --  ${opt.what}\n").view_of())
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  -h, --help  --  print this help\n").view_of())
+}
+
+pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
+    let opts: LaunchOptions = LaunchOptions {}
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            return .Ok(opts)
+        }
+        let arg = args[i]
+        let eq = arg.find("=") catch { NotFound => arg.len() }
+        let flag_name: str = if eq < arg.len() { arg[0..eq].clone() } else { arg.clone() }
+        let joined: Option<str> = if eq < arg.len() { .Some(arg[eq + 1..].clone()) } else { .None }
+
+        let opt_spec = match find_option(flag_name) {
+            .Some(s) => s
+            .None => return .Err("unknown option: $arg"),
+        }
+
+        let needs_val = !opt_spec.value.is_empty() && !opt_spec.value.starts_with("[")
+        let val: Option<str> = .None
+        let next_i = i + 1
+        if joined is .Some(jv) {
+            val = .Some(jv)
+        } else if needs_val {
+            if next_i >= args.len() {
+                return .Err("${opt_spec.flag} needs a value (${opt_spec.value})")
+            }
+            if args[next_i].starts_with("--") {
+                return .Err("${opt_spec.flag} needs a value (${opt_spec.value}); ${args[next_i]} looks like another option")
+            }
+            val = .Some(args[next_i].clone())
+            next_i += 1
+        } else if !opt_spec.value.is_empty() && next_i < args.len() && !args[next_i].starts_with("--") {
+            val = .Some(args[next_i].clone())
+            next_i += 1
+        }
+
+        match flag_name {
+            "--drm" => opts.backend = .Drm
+            "--nested" | "--winit" => opts.backend = .Nested
+            "--headless" => opts.backend = .Headless
+            "--width" => {
+                let s = val ?? "1920"
+                let n = std.num.parse_u64(s) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --width: $s")
+                }
+                if n == 0 || n > 32768 {
+                    return .Err("--width out of range (1..=32768): $s")
+                }
+                opts.width = n.to_u32()
+            }
+            "--height" => {
+                let s = val ?? "1080"
+                let n = std.num.parse_u64(s) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --height: $s")
+                }
+                if n == 0 || n > 32768 {
+                    return .Err("--height out of range (1..=32768): $s")
+                }
+                opts.height = n.to_u32()
+            }
+            "--config" => opts.config_path = val
+            "--layout" => opts.layout = val
+            "--renderer" => opts.renderer = val
+            "--pixel-format" => opts.pixel_format = val
+            "--gpu" => opts.gpu = val
+            "--cross-gpu" => opts.cross_gpu = val
+            "--shell-backend" => opts.shell_backend = val
+            "--url" => opts.url = val
+            "--url-span" => opts.url_span = true
+            "--watch-shell" => opts.watch_shell = true
+            "--watch-config" => opts.watch_config = true
+            "--wallpaper" => opts.wallpaper = val
+            "--wallpaper-mode" => opts.wallpaper_mode = val
+            "--socket" => opts.socket_path = val
+            "--exit-after" => {
+                let s = val ?? "0"
+                let secs = std.num.parse_u64(s) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --exit-after: $s")
+                }
+                opts.exit_after_secs = .Some(secs)
+            }
+            "--debug" => opts.log_level = .Debug
+            "--trace" => opts.log_level = .Trace
+            "--mcp" => opts.mcp_mode = true
+            "--background-terminal" => {}
+            "--version" => {}
+            _ => {}
+        }
+        continue(next_i)
+    }
+}
+
+priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
+    for i in 0..args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            print_help()
+            return 0
+        }
+        if args[i] == "--version" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("artery $VERSION\n").view_of())
+            return 0
+        }
+    }
+
+    let opts = match parse_launch_options(args) {
+        .Ok(o) => o
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("artery: $msg")
+            return 2
+        }
+    }
+
+    if opts.mcp_mode {
+        std.sys.Stdio.eprintln("artery mcp: server bridge not linked in this module build")
+        return 0
+    }
+
+    if opts.cross_gpu is .Some(cg) {
+        if artery.state.multigpu.parse_cross_gpu(cg) is .Err(e) {
+            std.sys.Stdio.eprintln("artery: $e")
+            return 2
+        }
+    }
+
+    let cfg_path = match opts.config_path {
+        .Some(p) => Option<str>.Some(p.clone())
+        .None => artery.config.default_config_path()
+    }
+    let cfg = match cfg_path {
+        .Some(p) => match artery.config.load_config_file(p) {
+            .Ok(.Some(c)) => c
+            .Ok(.None) => {
+                if opts.config_path.is_some() {
+                    std.sys.Stdio.eprintln("artery: $p: no such file")
+                    return 1
+                }
+                artery.config.ConfigFile {}
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("artery: $e")
+                return 1
+            }
+        }
+        .None => artery.config.ConfigFile {}
+    }
+
+    let state = artery.state.ArteryState.new(opts.width, opts.height)
+    artery.apply.config.apply_config(mut state, cfg)
+    if opts.layout is .Some(l) {
+        state.active_layout = l
+    }
+    if opts.shell_backend is .Some(b) {
+        state.shell.set_backend_name(b)
+    }
+    if opts.watch_config {
+        if cfg_path is .Some(p) {
+            let _ = state.config_watch.watch(p)
+        }
+    }
+
+    let sock: Option<str> = match opts.socket_path {
+        .Some(p) => Option<str>.Some(p.clone())
+        .None => artery.ipc.server.default_socket_path()
+    }
+    if sock is .Some(sp) {
+        match state.ipc.listen(sp) {
+            .Ok(_) => {
+                let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"ARTERY_SOCKET", csp) }
+                let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"VIEWPORT_SOCKET", csp) }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("artery: failed to bind control socket $sp: $e")
+                return 1
+            }
+        }
+    }
+
+    let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    loop {
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        let elapsed_ms = now_ms - start_ms
+        if opts.exit_after_secs is .Some(limit_s) {
+            if elapsed_ms >= limit_s * 1000 {
+                break
+            }
+        }
+        if state.quit_requested {
+            break
+        }
+        let pending = state.ipc.accept_and_read(16)
+        for i in 0..pending.len() {
+            let pair = pending[i]
+            artery.ipc.server.dispatch_line(mut state, pair.0, pair.1)
+        }
+        state.ipc.flush_and_reap(now_ms)
+        state.tick_housekeeping(now_ms)
+        if state.auto_hdr_pending {
+            state.sync_auto_hdr()
+        }
+        artery.ipc.settle.settle(mut state)
+        if state.needs_render {
+            let _ = state.compose_outputs(now_ms)
+            state.needs_render = false
+        }
+    }
+
+    state.ipc.shutdown()
+    0
+}
+
+/// Process entrypoint.
+/// - Dispatches `artery msg` and `artery mcp` / `--mcp` BEFORE seat/Wayland init.
+/// - Always exits via `ArterySys.exit_now(code)` to skip glibc atexit handlers
+///   that abort WebKit/WPE when destroyed on the main thread.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { artery.sys.ArterySys } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "msg" {
+            let code = artery.msg.run_main(args[1..])
+            artery.sys.ArterySys.flush_stdio()
+            artery.sys.ArterySys.exit_now(code)
+            return code.to_u8()
+        }
+        if args.len() > 0 && args[0] == "mcp" {
+            std.sys.Stdio.eprintln("artery mcp: server bridge not linked in this module build")
+            artery.sys.ArterySys.flush_stdio()
+            artery.sys.ArterySys.exit_now(0)
+            return 0
+        }
+        let code = run_compositor(args.view_of())
+        artery.sys.ArterySys.flush_stdio()
+        artery.sys.ArterySys.exit_now(code)
+        code.to_u8()
+    }
+}

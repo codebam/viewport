@@ -1,0 +1,37 @@
+namespace vein.seat
+
+@derive(Eq, Show)
+pub enum CursorImageStatus {
+    Hidden
+    Named { name: str }
+    Surface { surface_id: u64, hotspot_x: i32, hotspot_y: i32 }
+}
+
+pub struct CursorState {
+    pub status: CursorImageStatus
+    pub visible: bool
+    pub scale: i32
+}
+
+pub fn CursorState.new() -> CursorState {
+    CursorState {
+        status: CursorImageStatus.Named { name: "default" },
+        visible: true,
+        scale: 1i32,
+    }
+}
+
+pub fn CursorState.set_hidden(mut c: CursorState) {
+    c.status = .Hidden
+    c.visible = false
+}
+
+pub fn CursorState.set_named(mut c: CursorState, name: str) {
+    c.status = CursorImageStatus.Named { name: name.clone() }
+    c.visible = true
+}
+
+pub fn CursorState.set_surface(mut c: CursorState, surface_id: u64, hotspot_x: i32, hotspot_y: i32) {
+    c.status = CursorImageStatus.Surface { surface_id, hotspot_x, hotspot_y }
+    c.visible = true
+}

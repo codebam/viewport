@@ -1,0 +1,54 @@
+namespace vein.seat
+
+@derive(Copy, Eq, Show)
+pub struct TouchPoint {
+    pub slot: i32
+    pub target: FocusTarget
+    pub x_milli: i32
+    pub y_milli: i32
+}
+
+pub struct TouchHandle {
+    pub active_points: Vec<TouchPoint>
+    pub wl_touches: Vec<u64>
+    pub frame_count: u32
+}
+
+pub fn TouchHandle.new() -> TouchHandle {
+    TouchHandle {
+        active_points: [],
+        wl_touches: [],
+        frame_count: 0u32,
+    }
+}
+
+pub fn TouchHandle.down(mut t: TouchHandle, slot: i32, target: FocusTarget, x: f64, y: f64) {
+    t.active_points.retain { pt => pt.slot != slot }
+    t.active_points.push(TouchPoint {
+        slot,
+        target,
+        x_milli: (x * 1000.0).to_i32(),
+        y_milli: (y * 1000.0).to_i32(),
+    })
+}
+
+pub fn TouchHandle.motion(mut t: TouchHandle, slot: i32, x: f64, y: f64) {
+    for i in 0..t.active_points.len() {
+        if t.active_points[i].slot == slot {
+            t.active_points[i].x_milli = (x * 1000.0).to_i32()
+            t.active_points[i].y_milli = (y * 1000.0).to_i32()
+        }
+    }
+}
+
+pub fn TouchHandle.up(mut t: TouchHandle, slot: i32) {
+    t.active_points.retain { pt => pt.slot != slot }
+}
+
+pub fn TouchHandle.frame(mut t: TouchHandle) {
+    t.frame_count += 1u32
+}
+
+pub fn TouchHandle.cancel(mut t: TouchHandle) {
+    t.active_points = []
+}

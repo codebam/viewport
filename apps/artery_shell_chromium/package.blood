@@ -1,0 +1,35 @@
+/// SPDX-License-Identifier: MIT
+///
+/// `artery_shell_chromium`: out-of-process Chromium shell driven over `--remote-debugging-pipe`
+/// (fds 3/4) with `WAYLAND_SOCKET` relocation, `--in-process-gpu` default, generation-tagged
+/// DevTools reader, and `artery.bridge.CdpSession`.
+Package {
+    name: "artery_shell_chromium"
+    src: "."
+    entry: "artery.shell.chromium.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "artery_ipc" }
+        Dep { name: "artery_shell_bridge", caps: [.Fs, .Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "artery_chromium_*",
+        ]
+        linux: Link {
+            c_sources: ["c/fd_setup.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L", "-D_GNU_SOURCE"]
+        }
+        macos: Link {
+            c_sources: ["c/fd_setup.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+    }
+    batches: [
+        Batch { name: "artery_shell_chromium", include: ["apps/artery_shell_chromium/*.blood"], exclude: ["apps/artery_shell_chromium/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/artery_shell_chromium/*_tests.blood"] }
+    ]
+}

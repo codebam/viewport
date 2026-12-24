@@ -1,0 +1,66 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.gestures
+
+@derive(Copy, Eq)
+pub enum SwipeDirection {
+    Left
+    Right
+    Up
+    Down
+}
+pub struct GestureBinding {
+    pub fingers: u32
+    pub direction: SwipeDirection
+    pub action_command: str
+}
+pub struct GestureTracker {
+    pub active_fingers: u32 = 0
+    pub accum_dx: f64 = 0.0
+    pub accum_dy: f64 = 0.0
+    pub threshold: f64 = 80.0
+    pub bindings: Vec<GestureBinding> = []
+}
+
+pub fn GestureTracker.new() -> GestureTracker {
+    GestureTracker {}
+}
+
+pub fn GestureTracker.begin(mut r#self: GestureTracker, fingers: u32) {
+    r#self.active_fingers = fingers
+    r#self.accum_dx = 0.0
+    r#self.accum_dy = 0.0
+}
+
+pub fn GestureTracker.update(mut r#self: GestureTracker, dx: f64, dy: f64) {
+    r#self.accum_dx += dx
+    r#self.accum_dy += dy
+}
+
+pub fn GestureTracker.end(mut r#self: GestureTracker, cancelled: bool) -> Option<str> {
+    let fingers = r#self.active_fingers
+    let dx = r#self.accum_dx
+    let dy = r#self.accum_dy
+    r#self.active_fingers = 0
+    r#self.accum_dx = 0.0
+    r#self.accum_dy = 0.0
+    if cancelled || fingers == 0 {
+        return .None
+    }
+    let ax = if dx < 0.0 { 0.0 - dx } else { dx }
+    let ay = if dy < 0.0 { 0.0 - dy } else { dy }
+    if ax < r#self.threshold && ay < r#self.threshold {
+        return .None
+    }
+    let dir: SwipeDirection = if ax >= ay {
+        if dx > 0.0 { .Right } else { .Left }
+    } else {
+        if dy > 0.0 { .Down } else { .Up }
+    }
+    for i in 0..r#self.bindings.len() {
+        let b = r#self.bindings[i]
+        if b.fingers == fingers && b.direction == dir {
+            return .Some(b.action_command.clone())
+        }
+    }
+    .None
+}

@@ -1,0 +1,117 @@
+namespace vein.util
+
+pub struct SlotEntry<T> {
+    pub gen: u32
+    pub occupied: bool
+    pub value: Option<T>
+}
+
+/// Generation-counted slot table with u64 handle = (gen << 32) | idx.
+/// Generation starts at 1 so handle 0 is permanently invalid.
+pub struct SlotTable<T> {
+    pub entries: Vec<SlotEntry<T>>
+    pub free_list: Vec<u32>
+    pub active_count: u64
+}
+
+pub fn SlotTable.new<T>() -> SlotTable<T> {
+    SlotTable {
+        entries: [],
+        free_list: [],
+        active_count: 0u64,
+    }
+}
+
+pub fn SlotTable.len<T>(t: SlotTable<T>) -> u64 {
+    t.active_count
+}
+
+pub fn SlotTable.is_empty<T>(t: SlotTable<T>) -> bool {
+    t.active_count == 0u64
+}
+
+pub fn handle_pack(gen: u32, idx: u32) -> u64 {
+    (gen.to_u64() << 32u64) | idx.to_u64()
+}
+
+pub fn handle_gen(handle: u64) -> u32 {
+    (handle >> 32u64).to_u32()
+}
+
+pub fn handle_idx(handle: u64) -> u32 {
+    (handle & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn SlotTable.insert<T: std.Storable>(mut t: SlotTable<T>, move value: T) -> u64 {
+    if (try t.free_list.pop()).ok() is .Some(free_idx) {
+        let idx = free_idx.to_u64()
+        let gen = t.entries[idx].gen
+        let safe_gen = if gen == 0u32 { 1u32 } else { gen }
+        t.entries[idx].gen = safe_gen
+        t.entries[idx].occupied = true
+        let _old = std.mem.replace(mut t.entries[idx].value, .Some(move value))
+        t.active_count += 1u64
+        return handle_pack(safe_gen, free_idx)
+    }
+    let idx = t.entries.len().to_u32()
+    let gen: u32 = 1u32
+    t.entries.push(SlotEntry {
+        gen,
+        occupied: true,
+        value: .Some(move value),
+    })
+    t.active_count += 1u64
+    handle_pack(gen, idx)
+}
+
+pub fn SlotTable.contains<T>(t: SlotTable<T>, handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    let idx = handle_idx(handle).to_u64()
+    let gen = handle_gen(handle)
+    if gen == 0u32 || idx >= t.entries.len() { return false }
+    t.entries[idx].occupied && t.entries[idx].gen == gen
+}
+
+pub fn SlotTable.get_view<T>(t: SlotTable<T>, handle: u64) -> Option<view T> {
+    if handle == 0u64 { return .None }
+    let idx = handle_idx(handle).to_u64()
+    let gen = handle_gen(handle)
+    if gen == 0u32 || idx >= t.entries.len() { return .None }
+    if !t.entries[idx].occupied || t.entries[idx].gen != gen { return .None }
+    if t.entries[idx].value is .Some(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+pub fn SlotTable.remove<T: std.Storable>(mut t: SlotTable<T>, handle: u64) -> Option<T> {
+    if handle == 0u64 { return .None }
+    let idx_u32 = handle_idx(handle)
+    let idx = idx_u32.to_u64()
+    let gen = handle_gen(handle)
+    if gen == 0u32 || idx >= t.entries.len() { return .None }
+    if !t.entries[idx].occupied || t.entries[idx].gen != gen { return .None }
+    let taken = std.mem.replace(mut t.entries[idx].value, .None)
+    t.entries[idx].occupied = false
+    let next_gen = if gen == std.u32.MAX { 1u32 } else { gen + 1u32 }
+    t.entries[idx].gen = next_gen
+    t.free_list.push(idx_u32)
+    if t.active_count > 0u64 {
+        t.active_count -= 1u64
+    }
+    taken
+}
+
+pub fn SlotTable.clear<T: std.Storable>(mut t: SlotTable<T>) {
+    for i in 0..t.entries.len() {
+        if t.entries[i].occupied {
+            let _dropped = std.mem.replace(mut t.entries[i].value, .None)
+            t.entries[i].occupied = false
+            let gen = t.entries[i].gen
+            t.entries[i].gen = if gen == std.u32.MAX { 1u32 } else { gen + 1u32 }
+            t.free_list.push(i.to_u32())
+        }
+    }
+    t.active_count = 0u64
+}

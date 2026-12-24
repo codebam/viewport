@@ -1,0 +1,335 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.freedesktop.Notifications` daemon, owner checks, history, and sound dispatch.
+namespace artery.services
+
+pub const NOTIFY_BUS_NAME: str = "org.freedesktop.Notifications"
+pub const NOTIFY_PATH: str = "/org/freedesktop/Notifications"
+pub const NOTIFY_IFACE: str = "org.freedesktop.Notifications"
+
+pub const MAX_OWNERS: u64 = 4096
+pub const MAX_APP_NAME: u64 = 256
+pub const MAX_SUMMARY: u64 = 1024
+pub const MAX_BODY: u64 = 16384
+pub const MAX_ACTION_KEY: u64 = 256
+pub const MAX_ACTION_LABEL: u64 = 256
+pub const MAX_ACTIONS: u64 = 64
+pub const MAX_ART_URL: u64 = 2048
+pub const MAX_PENDING_NOTIFICATIONS: u64 = 256
+pub const MAX_SOUND_FILE: u64 = 4096
+pub const MAX_SOUND_NAME: u64 = 256
+
+@derive(Copy, Eq)
+pub enum CloseReason {
+    Expired
+    Dismissed
+    ByRequest
+}
+
+pub fn CloseReason.code(r: CloseReason) -> u32 {
+    match r {
+        .Expired => 1,
+        .Dismissed => 2,
+        .ByRequest => 3,
+    }
+}
+pub struct NotificationAction {
+    pub key: str
+    pub label: str
+}
+pub struct NotificationRecord {
+    pub id: u32
+    pub app_name: str
+    pub app_icon: str
+    pub summary: str
+    pub body: str
+    pub actions: Vec<NotificationAction>
+    pub expire_timeout: i32
+    pub urgency: u8
+    pub sound_file: str
+    pub sound_name: str
+    pub suppress_sound: bool
+    pub transient: bool
+    pub owner: str
+}
+
+/// Truncate UTF-8 text cleanly on a character boundary to at most `max_bytes`.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    let part: view str = s[..end]
+    part.to_owned()
+}
+pub struct NotificationService {
+    pub next_id: u32
+    pub owners: Map<u32, str>
+    pub history: Vec<NotificationRecord>
+    pub history_limit: u64
+    pub default_sound: Option<SoundSpec>
+}
+
+pub fn NotificationService.new(history_limit: u64) -> NotificationService {
+    NotificationService {
+        next_id: 1,
+        owners: Map.new(),
+        history: [],
+        history_limit,
+        default_sound: .None,
+    }
+}
+
+/// Server capabilities advertised by `GetCapabilities`.
+/// Includes `persistence` only when `history_limit > 0`.
+pub fn NotificationService.capabilities(svc: NotificationService) -> Vec<str> {
+    let caps: Vec<str> = ["actions", "body", "body-markup", "icon-static", "sound"]
+    if svc.history_limit > 0 {
+        caps.push("persistence")
+    }
+    caps
+}
+
+/// Server identity tuple returned by `GetServerInformation`.
+pub fn server_information() -> (str, str, str, str) {
+    ("viewport", "viewport", "0.13.0", "1.2")
+}
+
+/// Resolve the notification id honoring `replaces_id` only when the sender owns it.
+pub fn NotificationService.resolve_id(
+    mut svc: NotificationService,
+    replaces_id: u32,
+    sender: Option<str>,
+) -> u32 {
+    let owned = if replaces_id == 0 {
+        false
+    } else if sender is .Some(s) {
+        if svc.owners.get_view(replaces_id) is .Some(owner) {
+            owner == s
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+    if replaces_id != 0 && owned {
+        if replaces_id >= svc.next_id {
+            svc.next_id = replaces_id.wrapping_add(1)
+            if svc.next_id == 0 { svc.next_id = 1 }
+        }
+        return replaces_id
+    }
+    loop {
+        let id = svc.next_id
+        svc.next_id = svc.next_id.wrapping_add(1)
+        if svc.next_id == 0 { svc.next_id = 1 }
+        if id != 0 && !svc.owners.contains(id) {
+            return id
+        }
+    }
+}
+
+/// Check whether `sender` is allowed to close notification `id`.
+pub fn NotificationService.may_close(
+    svc: NotificationService,
+    id: u32,
+    sender: Option<str>,
+) -> bool {
+    if sender is .Some(s) {
+        if svc.owners.get_view(id) is .Some(owner) {
+            return owner == s
+        }
+    }
+    true
+}
+
+/// Ingest a `Notify` call, enforce byte/count caps, update history, and return
+/// the assigned id plus optional sound to play.
+pub fn NotificationService.notify(
+    mut svc: NotificationService,
+    app_name: str,
+    replaces_id: u32,
+    app_icon: str,
+    summary: str,
+    body: str,
+    raw_actions: [str],
+    expire_timeout: i32,
+    urgency: u8,
+    sound_file: str,
+    sound_name: str,
+    suppress_sound: bool,
+    transient: bool,
+    sender: Option<str>,
+) -> (u32, Option<SoundSpec>) {
+    let id = svc.resolve_id(replaces_id, sender.clone())
+    if sender is .Some(owner) {
+        if svc.owners.len() >= MAX_OWNERS && !svc.owners.contains(id) {
+            svc.owners.clear()
+        }
+        svc.owners.insert(id, owner.clone())
+    }
+
+    let actions: Vec<NotificationAction> = []
+    let i: u64 = 0
+    while i + 1 < raw_actions.len() && actions.len() < MAX_ACTIONS {
+        let key = truncate_utf8(raw_actions[i], MAX_ACTION_KEY)
+        let label = truncate_utf8(raw_actions[i + 1], MAX_ACTION_LABEL)
+        actions.push(NotificationAction { key, label })
+        i += 2
+    }
+
+    let sf = truncate_utf8(sound_file, MAX_SOUND_FILE)
+    let sn = truncate_utf8(sound_name, MAX_SOUND_NAME)
+    let chosen_sound: Option<SoundSpec> = if suppress_sound {
+        .None
+    } else if !sf.is_empty() {
+        .Some(.File(sf.clone()))
+    } else if !sn.is_empty() {
+        .Some(.Name(sn.clone()))
+    } else {
+        svc.default_sound.clone()
+    }
+
+    let rec = NotificationRecord {
+        id,
+        app_name: truncate_utf8(app_name, MAX_APP_NAME),
+        app_icon: truncate_utf8(app_icon, MAX_ART_URL),
+        summary: truncate_utf8(summary, MAX_SUMMARY),
+        body: truncate_utf8(body, MAX_BODY),
+        actions,
+        expire_timeout,
+        urgency: if urgency > 2 { 2 } else { urgency },
+        sound_file: sf.clone(),
+        sound_name: sn.clone(),
+        suppress_sound,
+        transient,
+        owner: match sender { .Some(o) => o.clone(), .None => "" },
+    }
+
+    if !transient && svc.history_limit > 0 {
+        let replaced = false
+        for idx in 0..svc.history.len() {
+            if svc.history[idx].id == id {
+                svc.history[idx] = rec.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            svc.history.push(rec)
+            while svc.history.len() > svc.history_limit {
+                let _ = try { let _r = svc.history.remove(0)? } catch { std.NotFound { .. } => {} }
+            }
+        }
+    }
+    (id, chosen_sound)
+}
+
+/// Close a notification if caller is authorized.
+pub fn NotificationService.close_notification(
+    mut svc: NotificationService,
+    id: u32,
+    sender: Option<str>,
+) -> bool {
+    if !svc.may_close(id, sender) {
+        return false
+    }
+    svc.history.retain { r => r.id != id }
+    true
+}
+
+/// Build a targeted `NotificationClosed` D-Bus signal TLV payload.
+pub fn encode_notification_closed(id: u32, reason: CloseReason) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_u32(id)
+    enc.push_u32(reason.code())
+    enc
+}
+
+/// Build a targeted `ActionInvoked` D-Bus signal TLV payload.
+pub fn encode_action_invoked(id: u32, action_key: str) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_u32(id)
+    enc.push_str(action_key)
+    enc
+}
+
+/// Dispatch an incoming `org.freedesktop.Notifications` method call.
+pub fn NotificationService.handle_call(
+    mut svc: NotificationService,
+    conn: DbusConn,
+    msg: DbusMessage,
+) -> Option<SoundSpec> needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    if msg.member == "GetCapabilities" {
+        let reply = TlvEncoder.new()
+        let caps = svc.capabilities()
+        reply.push_str_array(caps.view_of())
+        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        return .None
+    }
+    if msg.member == "GetServerInformation" {
+        let (name, vendor, version, spec) = server_information()
+        let reply = TlvEncoder.new()
+        reply.push_str(name)
+        reply.push_str(vendor)
+        reply.push_str(version)
+        reply.push_str(spec)
+        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        return .None
+    }
+    if msg.member == "CloseNotification" {
+        let dec = TlvDecoder.new(msg.body.clone())
+        let id = try { dec.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let closed = svc.close_notification(id, .Some(msg.sender.clone()))
+        if closed {
+            if svc.owners.get_view(id) is .Some(owner) {
+                let sig = encode_notification_closed(id, .ByRequest)
+                let _ = try { let _r = conn.emit_signal(owner, NOTIFY_PATH, NOTIFY_IFACE, "NotificationClosed", sig)?; } catch { std.Malformed { .. } => {} }
+            }
+        }
+        let reply = TlvEncoder.new()
+        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        return .None
+    }
+    if msg.member == "Notify" {
+        let dec = TlvDecoder.new(msg.body.clone())
+        let app_name = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        let replaces_id = try { dec.read_u32()? } catch { std.Malformed { .. } => 0 }
+        let app_icon = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        let summary = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        let body = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+        let actions: Vec<str> = []
+        let acount = try { dec.enter_array()?.1 } catch { std.Malformed { .. } => 0 }
+        for _ in 0..acount.to_u64() {
+            let s = try { dec.read_str()? } catch { std.Malformed { .. } => break }
+            actions.push(s)
+        }
+        let (id, sound) = svc.notify(
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions.view_of(),
+            -1,
+            1,
+            "",
+            "",
+            false,
+            false,
+            .Some(msg.sender.clone()),
+        )
+        let reply = TlvEncoder.new()
+        reply.push_u32(id)
+        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+        return sound
+    }
+    let _ = try {
+        let _r = conn.send_error(
+            msg.sender,
+            msg.serial,
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "unknown method",
+        )?;
+    } catch {
+        std.Malformed { .. } => {}
+    }
+    .None
+}

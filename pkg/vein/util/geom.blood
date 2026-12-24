@@ -1,0 +1,365 @@
+namespace vein.util
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PointI32 {
+    pub x: i32
+    pub y: i32
+}
+
+pub fn PointI32.new(x: i32, y: i32) -> PointI32 {
+    PointI32 { x, y }
+}
+
+pub fn PointI32.zero() -> PointI32 {
+    PointI32 { x: 0i32, y: 0i32 }
+}
+
+pub fn PointI32.add(a: PointI32, b: PointI32) -> PointI32 {
+    PointI32 {
+        x: clamp_i64(a.x.to_i64() + b.x.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        y: clamp_i64(a.y.to_i64() + b.y.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+    }
+}
+
+pub fn PointI32.sub(a: PointI32, b: PointI32) -> PointI32 {
+    PointI32 {
+        x: clamp_i64(a.x.to_i64() - b.x.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        y: clamp_i64(a.y.to_i64() - b.y.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SizeI32 {
+    pub w: i32
+    pub h: i32
+}
+
+pub fn SizeI32.new(w: i32, h: i32) -> SizeI32 {
+    SizeI32 { w, h }
+}
+
+pub fn SizeI32.zero() -> SizeI32 {
+    SizeI32 { w: 0i32, h: 0i32 }
+}
+
+pub fn SizeI32.is_empty(s: SizeI32) -> bool {
+    s.w <= 0i32 || s.h <= 0i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct RectI32 {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn RectI32.new(x: i32, y: i32, w: i32, h: i32) -> RectI32 {
+    RectI32 { x, y, w, h }
+}
+
+pub fn RectI32.empty() -> RectI32 {
+    RectI32 { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+pub fn RectI32.from_loc_size(loc: PointI32, size: SizeI32) -> RectI32 {
+    RectI32 { x: loc.x, y: loc.y, w: size.w, h: size.h }
+}
+
+pub fn RectI32.loc(r: RectI32) -> PointI32 {
+    PointI32 { x: r.x, y: r.y }
+}
+
+pub fn RectI32.size(r: RectI32) -> SizeI32 {
+    SizeI32 { w: r.w, h: r.h }
+}
+
+pub fn RectI32.is_empty(r: RectI32) -> bool {
+    r.w <= 0i32 || r.h <= 0i32
+}
+
+pub fn RectI32.right_i64(r: RectI32) -> i64 {
+    r.x.to_i64() + std.num.max(r.w.to_i64(), 0i64)
+}
+
+pub fn RectI32.bottom_i64(r: RectI32) -> i64 {
+    r.y.to_i64() + std.num.max(r.h.to_i64(), 0i64)
+}
+
+pub fn RectI32.contains_point(r: RectI32, p: PointI32) -> bool {
+    if r.is_empty() { return false }
+    let px = p.x.to_i64()
+    let py = p.y.to_i64()
+    let rx = r.x.to_i64()
+    let ry = r.y.to_i64()
+    px >= rx && py >= ry && px < r.right_i64() && py < r.bottom_i64()
+}
+
+pub fn RectI32.contains_rect(outer: RectI32, inner: RectI32) -> bool {
+    if inner.is_empty() { return true }
+    if outer.is_empty() { return false }
+    inner.x.to_i64() >= outer.x.to_i64()
+        && inner.y.to_i64() >= outer.y.to_i64()
+        && inner.right_i64() <= outer.right_i64()
+        && inner.bottom_i64() <= outer.bottom_i64()
+}
+
+pub fn RectI32.intersects(a: RectI32, b: RectI32) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let x0 = std.num.max(a.x.to_i64(), b.x.to_i64())
+    let y0 = std.num.max(a.y.to_i64(), b.y.to_i64())
+    let x1 = std.num.min(a.right_i64(), b.right_i64())
+    let y1 = std.num.min(a.bottom_i64(), b.bottom_i64())
+    x1 > x0 && y1 > y0
+}
+
+pub fn RectI32.intersect(a: RectI32, b: RectI32) -> Option<RectI32> {
+    if a.is_empty() || b.is_empty() { return .None }
+    let x0 = std.num.max(a.x.to_i64(), b.x.to_i64())
+    let y0 = std.num.max(a.y.to_i64(), b.y.to_i64())
+    let x1 = std.num.min(a.right_i64(), b.right_i64())
+    let y1 = std.num.min(a.bottom_i64(), b.bottom_i64())
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let w = clamp_i64(x1 - x0, 0i64, std.i32.MAX.to_i64()).to_i32()
+    let h = clamp_i64(y1 - y0, 0i64, std.i32.MAX.to_i64()).to_i32()
+    let x = clamp_i64(x0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    let y = clamp_i64(y0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    .Some(RectI32 { x, y, w, h })
+}
+
+pub fn RectI32.union(a: RectI32, b: RectI32) -> RectI32 {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = std.num.min(a.x.to_i64(), b.x.to_i64())
+    let y0 = std.num.min(a.y.to_i64(), b.y.to_i64())
+    let x1 = std.num.max(a.right_i64(), b.right_i64())
+    let y1 = std.num.max(a.bottom_i64(), b.bottom_i64())
+    let w = clamp_i64(x1 - x0, 0i64, std.i32.MAX.to_i64()).to_i32()
+    let h = clamp_i64(y1 - y0, 0i64, std.i32.MAX.to_i64()).to_i32()
+    let x = clamp_i64(x0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    let y = clamp_i64(y0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    RectI32 { x, y, w, h }
+}
+
+pub fn RectI32.translate(r: RectI32, dx: i32, dy: i32) -> RectI32 {
+    let nx = clamp_i64(r.x.to_i64() + dx.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    let ny = clamp_i64(r.y.to_i64() + dy.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+    RectI32 { x: nx, y: ny, w: r.w, h: r.h }
+}
+
+@derive(Copy, Show)
+pub struct PointF64 {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn PointF64.new(x: f64, y: f64) -> PointF64 {
+    PointF64 { x, y }
+}
+
+@derive(Copy, Show)
+pub struct SizeF64 {
+    pub w: f64
+    pub h: f64
+}
+
+pub fn SizeF64.new(w: f64, h: f64) -> SizeF64 {
+    SizeF64 { w, h }
+}
+
+@derive(Copy, Show)
+pub struct RectF64 {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub fn RectF64.new(x: f64, y: f64, w: f64, h: f64) -> RectF64 {
+    RectF64 { x, y, w, h }
+}
+
+pub fn RectF64.is_empty(r: RectF64) -> bool {
+    r.w <= 0.0 || r.h <= 0.0
+}
+
+pub fn RectF64.contains_point(r: RectF64, p: PointF64) -> bool {
+    if r.is_empty() { return false }
+    p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
+}
+
+/// Fractional scale encoded in 120ths per wp_fractional_scale_v1 (120 = 1.0x).
+@derive(Copy, Eq, Show)
+pub struct Scale {
+    pub num_120: u32
+}
+
+pub fn Scale.one() -> Scale {
+    Scale { num_120: 120u32 }
+}
+
+pub fn Scale.from_120ths(num_120: u32) -> Scale {
+    let v = if num_120 == 0u32 { 120u32 } else { num_120 }
+    Scale { num_120: v }
+}
+
+pub fn Scale.from_int(factor: i32) -> Scale {
+    let f = std.num.max(factor.to_i64(), 1i64).to_u64()
+    let v = std.num.min(f * 120u64, std.u32.MAX.to_u64()).to_u32()
+    Scale { num_120: v }
+}
+
+pub fn Scale.from_f64(factor: f64) -> Scale {
+    let f = if factor <= 0.0 { 1.0 } else { factor }
+    let rounded = (f * 120.0 + 0.5).to_i64()
+    let clamped = clamp_i64(rounded, 1i64, std.u32.MAX.to_i64()).to_u32()
+    Scale { num_120: clamped }
+}
+
+pub fn Scale.factor(s: Scale) -> f64 {
+    let n = if s.num_120 == 0u32 { 120u32 } else { s.num_120 }
+    n.to_f64() / 120.0
+}
+
+pub fn Scale.ceil_int(s: Scale) -> i32 {
+    let n = if s.num_120 == 0u32 { 120u64 } else { s.num_120.to_u64() }
+    ((n + 119u64) / 120u64).to_i32()
+}
+
+pub fn Scale.apply_i32(s: Scale, v: i32) -> i32 {
+    let n = if s.num_120 == 0u32 { 120i64 } else { s.num_120.to_i64() }
+    let scaled = (v.to_i64() * n + 60i64) / 120i64
+    clamp_i64(scaled, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+/// Output/buffer transform matching wl_output.transform enum values (0..=7).
+@derive(Copy, Eq, Show)
+pub enum Transform {
+    Normal
+    Rot90
+    Rot180
+    Rot270
+    Flipped
+    Flipped90
+    Flipped180
+    Flipped270
+}
+
+pub fn Transform.from_wl(raw: u32) -> Option<Transform> {
+    match raw {
+        0u32 => .Some(.Normal),
+        1u32 => .Some(.Rot90),
+        2u32 => .Some(.Rot180),
+        3u32 => .Some(.Rot270),
+        4u32 => .Some(.Flipped),
+        5u32 => .Some(.Flipped90),
+        6u32 => .Some(.Flipped180),
+        7u32 => .Some(.Flipped270),
+        _ => .None,
+    }
+}
+
+pub fn Transform.to_wl(t: Transform) -> u32 {
+    match t {
+        .Normal => 0u32,
+        .Rot90 => 1u32,
+        .Rot180 => 2u32,
+        .Rot270 => 3u32,
+        .Flipped => 4u32,
+        .Flipped90 => 5u32,
+        .Flipped180 => 6u32,
+        .Flipped270 => 7u32,
+    }
+}
+
+pub fn Transform.swaps_axes(t: Transform) -> bool {
+    match t {
+        .Rot90 | .Rot270 | .Flipped90 | .Flipped270 => true,
+        _ => false,
+    }
+}
+
+pub fn Transform.transform_size(t: Transform, size: SizeI32) -> SizeI32 {
+    if t.swaps_axes() {
+        SizeI32 { w: size.h, h: size.w }
+    } else {
+        size
+    }
+}
+
+pub fn Transform.transform_point_in(t: Transform, p: PointI32, bounds: SizeI32) -> PointI32 {
+    let bw = bounds.w.to_i64()
+    let bh = bounds.h.to_i64()
+    let px = p.x.to_i64()
+    let py = p.y.to_i64()
+    let rx: i64 = 0i64
+    let ry: i64 = 0i64
+    match t {
+        .Normal => { rx = px; ry = py }
+        .Rot90 => { rx = bh - py; ry = px }
+        .Rot180 => { rx = bw - px; ry = bh - py }
+        .Rot270 => { rx = py; ry = bw - px }
+        .Flipped => { rx = bw - px; ry = py }
+        .Flipped90 => { rx = py; ry = px }
+        .Flipped180 => { rx = px; ry = bh - py }
+        .Flipped270 => { rx = bh - py; ry = bw - px }
+    }
+    PointI32 {
+        x: clamp_i64(rx, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        y: clamp_i64(ry, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+    }
+}
+
+pub fn Transform.transform_rect_in(t: Transform, r: RectI32, bounds: SizeI32) -> RectI32 {
+    if r.is_empty() { return RectI32.empty() }
+    let bw = bounds.w.to_i64()
+    let bh = bounds.h.to_i64()
+    let rx = r.x.to_i64()
+    let ry = r.y.to_i64()
+    let rw = r.w.to_i64()
+    let rh = r.h.to_i64()
+    let x: i64 = 0i64
+    let y: i64 = 0i64
+    let w: i64 = rw
+    let h: i64 = rh
+    match t {
+        .Normal => { x = rx; y = ry; w = rw; h = rh }
+        .Rot90 => { x = bh - ry - rh; y = rx; w = rh; h = rw }
+        .Rot180 => { x = bw - rx - rw; y = bh - ry - rh; w = rw; h = rh }
+        .Rot270 => { x = ry; y = bw - rx - rw; w = rh; h = rw }
+        .Flipped => { x = bw - rx - rw; y = ry; w = rw; h = rh }
+        .Flipped90 => { x = ry; y = rx; w = rh; h = rw }
+        .Flipped180 => { x = rx; y = bh - ry - rh; w = rw; h = rh }
+        .Flipped270 => { x = bh - ry - rh; y = bw - rx - rw; w = rh; h = rw }
+    }
+    RectI32 {
+        x: clamp_i64(x, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        y: clamp_i64(y, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        w: clamp_i64(w, 0i64, std.i32.MAX.to_i64()).to_i32(),
+        h: clamp_i64(h, 0i64, std.i32.MAX.to_i64()).to_i32(),
+    }
+}
+
+/// Apply integer buffer scale down-conversion (buffer px -> logical surface coords, ceil).
+pub fn scale_rect_down(r: RectI32, scale: i32) -> RectI32 {
+    if r.is_empty() { return RectI32.empty() }
+    let s = std.num.max(scale.to_i64(), 1i64)
+    let x0 = r.x.to_i64()
+    let y0 = r.y.to_i64()
+    let x1 = x0 + r.w.to_i64()
+    let y1 = y0 + r.h.to_i64()
+    let lx0 = x0 / s
+    let ly0 = y0 / s
+    let lx1 = (x1 + s - 1i64) / s
+    let ly1 = (y1 + s - 1i64) / s
+    RectI32 {
+        x: clamp_i64(lx0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        y: clamp_i64(ly0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+        w: clamp_i64(lx1 - lx0, 0i64, std.i32.MAX.to_i64()).to_i32(),
+        h: clamp_i64(ly1 - ly0, 0i64, std.i32.MAX.to_i64()).to_i32(),
+    }
+}

@@ -1,0 +1,786 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _GNU_SOURCE
+
+#include "artery_sys.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---- PAM ABI definitions (minimal, avoids build-time libpam-dev dep) ---- */
+
+#define ARTERY_PAM_SUCCESS 0
+#define ARTERY_PAM_PROMPT_ECHO_OFF 1
+#define ARTERY_PAM_PROMPT_ECHO_ON 2
+#define ARTERY_PAM_ERROR_MSG 3
+#define ARTERY_PAM_TEXT_INFO 4
+#define ARTERY_PAM_CONV_ERR 19
+
+struct artery_pam_message {
+    int msg_style;
+    const char *msg;
+};
+
+struct artery_pam_response {
+    char *resp;
+    int resp_retcode;
+};
+
+typedef int (*artery_pam_conv_fn)(
+    int num_msg,
+    const struct artery_pam_message **msg,
+    struct artery_pam_response **resp,
+    void *appdata_ptr
+);
+
+struct artery_pam_conv {
+    artery_pam_conv_fn conv;
+    void *appdata_ptr;
+};
+
+typedef void artery_pam_handle_t;
+
+typedef int (*pam_start_fn)(
+    const char *service_name,
+    const char *user,
+    const struct artery_pam_conv *pam_conversation,
+    artery_pam_handle_t **pamh
+);
+typedef int (*pam_authenticate_fn)(artery_pam_handle_t *pamh, int flags);
+typedef int (*pam_acct_mgmt_fn)(artery_pam_handle_t *pamh, int flags);
+typedef int (*pam_end_fn)(artery_pam_handle_t *pamh, int pam_status);
+typedef const char *(*pam_strerror_fn)(artery_pam_handle_t *pamh, int errnum);
+
+struct ArteryPamHandle {
+    void *dl;
+    pam_start_fn start;
+    pam_authenticate_fn authenticate;
+    pam_acct_mgmt_fn acct_mgmt;
+    pam_end_fn end;
+    pam_strerror_fn strerror;
+};
+
+static void write_err(char *buf, size_t cap, const char *msg) {
+    if (!buf || cap == 0) {
+        return;
+    }
+    if (!msg) {
+        buf[0] = '\0';
+        return;
+    }
+    size_t n = strlen(msg);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(buf, msg, n);
+    buf[n] = '\0';
+}
+
+static int artery_pam_conversation(
+    int num_msg,
+    const struct artery_pam_message **msg,
+    struct artery_pam_response **resp,
+    void *appdata_ptr
+) {
+    if (num_msg <= 0 || !msg || !resp) {
+        return ARTERY_PAM_CONV_ERR;
+    }
+    const char *password = (const char *)appdata_ptr;
+    struct artery_pam_response *answers =
+        (struct artery_pam_response *)calloc((size_t)num_msg, sizeof(*answers));
+    if (!answers) {
+        return ARTERY_PAM_CONV_ERR;
+    }
+    for (int i = 0; i < num_msg; i++) {
+        if (!msg[i]) {
+            continue;
+        }
+        int style = msg[i]->msg_style;
+        if (style == ARTERY_PAM_PROMPT_ECHO_OFF || style == ARTERY_PAM_PROMPT_ECHO_ON) {
+            if (!password) {
+                for (int j = 0; j < i; j++) {
+                    if (answers[j].resp) {
+                        artery_sys_zero(answers[j].resp, strlen(answers[j].resp));
+                        free(answers[j].resp);
+                    }
+                }
+                free(answers);
+                return ARTERY_PAM_CONV_ERR;
+            }
+            size_t len = strlen(password);
+            char *copy = (char *)malloc(len + 1);
+            if (!copy) {
+                for (int j = 0; j < i; j++) {
+                    if (answers[j].resp) {
+                        artery_sys_zero(answers[j].resp, strlen(answers[j].resp));
+                        free(answers[j].resp);
+                    }
+                }
+                free(answers);
+                return ARTERY_PAM_CONV_ERR;
+            }
+            memcpy(copy, password, len + 1);
+            answers[i].resp = copy;
+            answers[i].resp_retcode = 0;
+        }
+    }
+    *resp = answers;
+    return ARTERY_PAM_SUCCESS;
+}
+
+/* ---- Process & clocks ---- */
+
+void artery_sys_exit_now(int32_t code) {
+    _exit((int)code);
+}
+
+uint32_t artery_sys_geteuid(void) {
+    return (uint32_t)geteuid();
+}
+
+int32_t artery_sys_getpid(void) {
+    return (int32_t)getpid();
+}
+
+uint64_t artery_sys_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    if (ts.tv_sec < 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+int64_t artery_sys_realtime_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec;
+}
+
+/* ---- PAM dlopen authenticator ---- */
+
+ArteryPamHandle *artery_pam_open(char *err_buf, size_t err_cap) {
+    dlerror();
+    void *dl = dlopen("libpam.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!dl) {
+        const char *e = dlerror();
+        write_err(err_buf, err_cap, e ? e : "dlopen(libpam.so.0) failed");
+        return NULL;
+    }
+
+    ArteryPamHandle *h = (ArteryPamHandle *)calloc(1, sizeof(*h));
+    if (!h) {
+        dlclose(dl);
+        write_err(err_buf, err_cap, "out of memory");
+        return NULL;
+    }
+    h->dl = dl;
+    h->start = (pam_start_fn)dlsym(dl, "pam_start");
+    h->authenticate = (pam_authenticate_fn)dlsym(dl, "pam_authenticate");
+    h->acct_mgmt = (pam_acct_mgmt_fn)dlsym(dl, "pam_acct_mgmt");
+    h->end = (pam_end_fn)dlsym(dl, "pam_end");
+    h->strerror = (pam_strerror_fn)dlsym(dl, "pam_strerror");
+
+    if (!h->start || !h->authenticate || !h->acct_mgmt || !h->end || !h->strerror) {
+        write_err(err_buf, err_cap, "missing required PAM symbol in libpam.so.0");
+        dlclose(dl);
+        free(h);
+        return NULL;
+    }
+    write_err(err_buf, err_cap, "");
+    return h;
+}
+
+void artery_pam_close(ArteryPamHandle *handle) {
+    if (!handle) {
+        return;
+    }
+    if (handle->dl) {
+        dlclose(handle->dl);
+    }
+    free(handle);
+}
+
+int32_t artery_pam_authenticate(
+    ArteryPamHandle *handle,
+    const char *service,
+    const char *user,
+    const char *password,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!handle || !service || !user || !password) {
+        write_err(err_buf, err_cap, "invalid PAM argument");
+        return ARTERY_PAM_CONV_ERR;
+    }
+    struct artery_pam_conv conv;
+    conv.conv = artery_pam_conversation;
+    conv.appdata_ptr = (void *)password;
+
+    artery_pam_handle_t *pamh = NULL;
+    int rc = handle->start(service, user, &conv, &pamh);
+    if (rc != ARTERY_PAM_SUCCESS || !pamh) {
+        write_err(err_buf, err_cap, handle->strerror(pamh, rc));
+        if (pamh) {
+            handle->end(pamh, rc);
+        }
+        return (int32_t)rc;
+    }
+
+    rc = handle->authenticate(pamh, 0);
+    if (rc == ARTERY_PAM_SUCCESS) {
+        rc = handle->acct_mgmt(pamh, 0);
+    }
+    if (rc != ARTERY_PAM_SUCCESS) {
+        write_err(err_buf, err_cap, handle->strerror(pamh, rc));
+    } else {
+        write_err(err_buf, err_cap, "");
+    }
+    handle->end(pamh, rc);
+    return (int32_t)rc;
+}
+
+int32_t artery_sys_current_user(char *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) {
+        return -EINVAL;
+    }
+    long buf_len = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (buf_len <= 0 || buf_len > 65536) {
+        buf_len = 16384;
+    }
+    char *scratch = (char *)malloc((size_t)buf_len);
+    if (!scratch) {
+        return -ENOMEM;
+    }
+    struct passwd pwd;
+    struct passwd *result = NULL;
+    int rc = getpwuid_r(geteuid(), &pwd, scratch, (size_t)buf_len, &result);
+    if (rc != 0 || !result || !result->pw_name) {
+        free(scratch);
+        return rc != 0 ? -rc : -ENOENT;
+    }
+    size_t n = strlen(result->pw_name);
+    if (n >= out_cap) {
+        free(scratch);
+        return -ENAMETOOLONG;
+    }
+    memcpy(out_buf, result->pw_name, n + 1);
+    free(scratch);
+    return (int32_t)n;
+}
+
+int32_t artery_sys_pam_service_exists(const char *service) {
+    if (!service || !service[0]) {
+        return 0;
+    }
+    char path[256];
+    int written = snprintf(path, sizeof(path), "/etc/pam.d/%s", service);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return 0;
+    }
+    return access(path, R_OK) == 0 ? 1 : 0;
+}
+
+/* ---- UNIX domain sockets & peer credentials ---- */
+
+int32_t artery_sys_socketpair(int32_t *out_fds) {
+    if (!out_fds) {
+        return -EINVAL;
+    }
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        return -errno;
+    }
+    out_fds[0] = (int32_t)sv[0];
+    out_fds[1] = (int32_t)sv[1];
+    return 0;
+}
+
+int32_t artery_sys_peercred(
+    int32_t fd,
+    int32_t *out_pid,
+    uint32_t *out_uid,
+    uint32_t *out_gid
+) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    memset(&cred, 0, sizeof(cred));
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return -errno;
+    }
+    if (out_pid) {
+        *out_pid = (int32_t)cred.pid;
+    }
+    if (out_uid) {
+        *out_uid = (uint32_t)cred.uid;
+    }
+    if (out_gid) {
+        *out_gid = (uint32_t)cred.gid;
+    }
+    return 0;
+}
+
+static int fill_sun_addr(struct sockaddr_un *addr, const char *path) {
+    if (!path || !path[0]) {
+        return -EINVAL;
+    }
+    size_t len = strlen(path);
+    if (len >= sizeof(addr->sun_path)) {
+        return -ENAMETOOLONG;
+    }
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, path, len + 1);
+    return 0;
+}
+
+int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink_existing) {
+    struct sockaddr_un addr;
+    int rc = fill_sun_addr(&addr, path);
+    if (rc < 0) {
+        return rc;
+    }
+    if (unlink_existing) {
+        if (unlink(path) != 0 && errno != ENOENT) {
+            return -errno;
+        }
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    mode_t old_umask = umask(0177);
+    int bind_rc = bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    int bind_err = errno;
+    umask(old_umask);
+    if (bind_rc != 0) {
+        close(fd);
+        return -bind_err;
+    }
+    if (chmod(path, 0600) != 0) {
+        int err = errno;
+        close(fd);
+        unlink(path);
+        return -err;
+    }
+    if (listen(fd, backlog > 0 ? backlog : 64) != 0) {
+        int err = errno;
+        close(fd);
+        unlink(path);
+        return -err;
+    }
+    return (int32_t)fd;
+}
+
+int32_t artery_sys_unix_connect(const char *path, int32_t nonblock) {
+    struct sockaddr_un addr;
+    int rc = fill_sun_addr(&addr, path);
+    if (rc < 0) {
+        return rc;
+    }
+    int flags = SOCK_STREAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+    int fd = socket(AF_UNIX, flags, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    while (connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (nonblock && errno == EINPROGRESS) {
+            return (int32_t)fd;
+        }
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    return (int32_t)fd;
+}
+
+int32_t artery_sys_unix_accept(int32_t listen_fd) {
+    for (;;) {
+        int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (fd >= 0) {
+            return (int32_t)fd;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -errno;
+    }
+}
+
+int64_t artery_sys_fd_read(int32_t fd, uint8_t *buf, size_t cap) {
+    if (!buf && cap > 0) {
+        return -EINVAL;
+    }
+    for (;;) {
+        ssize_t n = read(fd, buf, cap);
+        if (n >= 0) {
+            return (int64_t)n;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -(int64_t)errno;
+    }
+}
+
+int64_t artery_sys_fd_write(int32_t fd, const uint8_t *buf, size_t len) {
+    if (!buf && len > 0) {
+        return -EINVAL;
+    }
+    for (;;) {
+        ssize_t n = write(fd, buf, len);
+        if (n >= 0) {
+            return (int64_t)n;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -(int64_t)errno;
+    }
+}
+
+int32_t artery_sys_fd_close(int32_t fd) {
+    if (fd < 0) {
+        return 0;
+    }
+    if (close(fd) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t artery_sys_fd_set_nonblock(int32_t fd, int32_t nonblock) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -errno;
+    }
+    int next = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    if (fcntl(fd, F_SETFL, next) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t artery_sys_fd_poll(int32_t fd, int32_t events, int32_t timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = 0;
+    pfd.revents = 0;
+    if (events & 1) {
+        pfd.events |= POLLIN;
+    }
+    if (events & 2) {
+        pfd.events |= POLLOUT;
+    }
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        return -errno;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    int32_t out = 0;
+    if (pfd.revents & POLLIN) {
+        out |= 1;
+    }
+    if (pfd.revents & POLLOUT) {
+        out |= 2;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        out |= 4;
+    }
+    return out;
+}
+
+int32_t artery_sys_unlink(const char *path) {
+    if (!path) {
+        return -EINVAL;
+    }
+    if (unlink(path) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t artery_sys_validate_unix_socket(const char *path, uint32_t *out_uid, uint32_t *out_mode) {
+    if (!path || !path[0]) {
+        return -EINVAL;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return -errno;
+    }
+    uint32_t mode = (uint32_t)(st.st_mode & 0777);
+    if (out_uid) {
+        *out_uid = (uint32_t)st.st_uid;
+    }
+    if (out_mode) {
+        *out_mode = mode;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return 1;
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        return 2;
+    }
+    if ((uint32_t)st.st_uid != (uint32_t)geteuid()) {
+        return 3;
+    }
+    if (mode != 0600) {
+        return 4;
+    }
+    return 0;
+}
+
+static int32_t read_canonical_link(const char *link_path, char *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) {
+        return -EINVAL;
+    }
+    char raw[PATH_MAX];
+    ssize_t n = readlink(link_path, raw, sizeof(raw) - 1);
+    if (n < 0) {
+        return -errno;
+    }
+    raw[n] = '\0';
+    char resolved[PATH_MAX];
+    const char *src = realpath(raw, resolved);
+    if (!src) {
+        src = raw;
+    }
+    size_t len = strlen(src);
+    if (len >= out_cap) {
+        return -ENAMETOOLONG;
+    }
+    memcpy(out_buf, src, len + 1);
+    return (int32_t)len;
+}
+
+int32_t artery_sys_peer_exe(int32_t pid, char *out_buf, size_t out_cap) {
+    if (pid <= 0) {
+        return -EINVAL;
+    }
+    char link_path[64];
+    snprintf(link_path, sizeof(link_path), "/proc/%d/exe", (int)pid);
+    return read_canonical_link(link_path, out_buf, out_cap);
+}
+
+int32_t artery_sys_self_exe(char *out_buf, size_t out_cap) {
+    return read_canonical_link("/proc/self/exe", out_buf, out_cap);
+}
+
+/* ---- inotify config/shell watcher ---- */
+
+int32_t artery_sys_inotify_init(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    return (int32_t)fd;
+}
+
+int32_t artery_sys_inotify_add_watch(int32_t inotify_fd, const char *path) {
+    if (inotify_fd < 0 || !path || !path[0]) {
+        return -EINVAL;
+    }
+    uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MODIFY;
+    int wd = inotify_add_watch(inotify_fd, path, mask);
+    if (wd < 0) {
+        return -errno;
+    }
+    return (int32_t)wd;
+}
+
+int32_t artery_sys_inotify_drain(int32_t inotify_fd) {
+    if (inotify_fd < 0) {
+        return -EINVAL;
+    }
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    int32_t count = 0;
+    for (;;) {
+        ssize_t n = read(inotify_fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return count;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return count;
+        }
+        size_t offset = 0;
+        while (offset + sizeof(struct inotify_event) <= (size_t)n) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + offset);
+            count += 1;
+            offset += sizeof(struct inotify_event) + (size_t)ev->len;
+        }
+    }
+}
+
+int32_t artery_sys_inotify_rm_watch(int32_t inotify_fd, int32_t wd) {
+    if (inotify_fd < 0 || wd < 0) {
+        return -EINVAL;
+    }
+    if (inotify_rm_watch(inotify_fd, wd) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+/* ---- Child process spawn & lifecycle ---- */
+
+int32_t artery_sys_spawn_child(
+    const char *exec_path,
+    const char *const *argv,
+    const char *const *envp,
+    int32_t inherit_fd_src,
+    const char *inherit_env_key,
+    int32_t *out_pid
+) {
+    if (!exec_path || !argv || !out_pid) {
+        return -EINVAL;
+    }
+    int dup_fd = -1;
+    if (inherit_fd_src >= 0) {
+        /* Clear CLOEXEC on a duplicate only inside child below. */
+        dup_fd = fcntl(inherit_fd_src, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0) {
+            return -errno;
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        if (dup_fd >= 0) {
+            close(dup_fd);
+        }
+        return -err;
+    }
+
+    if (pid == 0) {
+        /* Child process: unblock inherited socket fd and publish its number. */
+        if (dup_fd >= 0) {
+            int fl = fcntl(dup_fd, F_GETFD, 0);
+            if (fl >= 0) {
+                fcntl(dup_fd, F_SETFD, fl & ~FD_CLOEXEC);
+            }
+            if (inherit_env_key && inherit_env_key[0]) {
+                char fd_str[32];
+                snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
+                setenv(inherit_env_key, fd_str, 1);
+            }
+        }
+        if (envp) {
+            execve(exec_path, (char *const *)argv, (char *const *)envp);
+        } else {
+            execvp(exec_path, (char *const *)argv);
+        }
+        _exit(127);
+    }
+
+    if (dup_fd >= 0) {
+        close(dup_fd);
+    }
+    *out_pid = (int32_t)pid;
+    return 0;
+}
+
+int32_t artery_sys_try_wait(int32_t pid, int32_t *out_status) {
+    if (pid <= 0) {
+        return -EINVAL;
+    }
+    int status = 0;
+    pid_t rc = waitpid((pid_t)pid, &status, WNOHANG);
+    if (rc < 0) {
+        return -errno;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    if (WIFEXITED(status)) {
+        if (out_status) {
+            *out_status = (int32_t)WEXITSTATUS(status);
+        }
+        return 1;
+    }
+    if (WIFSIGNALED(status)) {
+        if (out_status) {
+            *out_status = (int32_t)WTERMSIG(status);
+        }
+        return 2;
+    }
+    return 0;
+}
+
+int32_t artery_sys_kill(int32_t pid, int32_t sig) {
+    if (pid <= 0) {
+        return -EINVAL;
+    }
+    if (kill((pid_t)pid, (int)sig) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t artery_sys_setenv(const char *key, const char *val) {
+    if (!key || !key[0] || !val) {
+        return -EINVAL;
+    }
+    if (setenv(key, val, 1) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+void artery_sys_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) {
+        return;
+    }
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+}
+
+void artery_sys_sleep_ms(uint32_t duration_ms) {
+    struct timespec req;
+    req.tv_sec = (time_t)(duration_ms / 1000U);
+    req.tv_nsec = (long)((duration_ms % 1000U) * 1000000UL);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
+}
+
+void artery_sys_flush_stdio(void) {
+    fflush(stdout);
+    fflush(stderr);
+}

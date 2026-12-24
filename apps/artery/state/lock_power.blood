@@ -1,0 +1,246 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.lock_power
+
+/// What locking means on this machine (`crates/viewport/src/lock.rs`).
+pub enum LockMode {
+    /// External locker command (`idle.lock_command`).
+    Command(str)
+    /// Built-in shell lock screen backed by PAM via `dlopen("libpam.so.0")`.
+    BuiltIn
+}
+
+pub fn LockMode.from_command(cmd: Option<str>) -> LockMode {
+    match cmd {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                .BuiltIn
+            } else {
+                .Command(trimmed)
+            }
+        }
+        .None => .BuiltIn,
+    }
+}
+
+pub fn LockMode.is_built_in(r#self: LockMode) -> bool {
+    r#self is .BuiltIn
+}
+
+@derive(Copy, Eq)
+pub enum LidAction {
+    Ignore
+    Lock
+    Blank
+    Suspend
+}
+
+pub fn LidAction.from_str(s: str) -> LidAction {
+    match s {
+        "lock" => .Lock
+        "blank" => .Blank
+        "suspend" => .Suspend
+        _ => .Ignore,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StrayVerdict {
+    Leave
+    Restart
+}
+
+/// Restart desktop shell if it lost its control socket while drawing the built-in lock screen.
+pub fn stray_shell(
+    locked: bool,
+    lock_owned_by_shell: bool,
+    desktop: bool,
+    drawn: bool,
+    connected: bool
+) -> StrayVerdict {
+    if !desktop || !(locked && lock_owned_by_shell) || !drawn || connected {
+        .Leave
+    } else {
+        .Restart
+    }
+}
+
+/// PAM verdict from authentication attempt.
+pub struct PamVerdict {
+    pub generation: u64
+    pub ok: bool
+    pub message: Option<str>
+}
+
+/// Single-threaded serial PAM authenticator (rate-limited by PAM's own failure delay).
+/// Lazy-loads `libpam.so.0` on first attempt so missing libpam fails closed without crashing boot.
+pub struct PamAuthenticator {
+    pub pam_handle: u64 = 0
+    pub service_name: str = "login"
+    pub open_error: Option<str> = .None
+}
+
+pub fn PamAuthenticator.new() -> PamAuthenticator {
+    PamAuthenticator {}
+}
+
+priv fn select_pam_service() -> str needs { artery.sys.ArterySys } {
+    if artery.sys.ArterySys.pam_service_exists(c"artery") != 0 {
+        "artery"
+    } else if artery.sys.ArterySys.pam_service_exists(c"viewport") != 0 {
+        "viewport"
+    } else {
+        "login"
+    }
+}
+
+pub fn PamAuthenticator.verify(mut r#self: PamAuthenticator, generation: u64, password: str) -> PamVerdict needs { artery.sys.ArterySys } {
+    let user = match artery.sys.get_current_user() {
+        .Some(u) => u
+        .None => return PamVerdict { generation, ok: false, message: .Some("no current user to authenticate") },
+    }
+    let err_buf: Vec<u8> = Vec.filled(512, 0)
+    if r#self.pam_handle == 0 {
+        r#self.service_name = select_pam_service()
+        let h = artery.sys.ArterySys.pam_open(mut err_buf, 512)
+        if h == 0 {
+            let msg = artery.sys.cbuf_to_str(err_buf.view_of())
+            r#self.open_error = .Some(msg.clone())
+            return PamVerdict { generation, ok: false, message: .Some(msg) }
+        }
+        r#self.pam_handle = h
+        r#self.open_error = .None
+    }
+    let rc = provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(r#self.service_name) catch { std.Malformed { .. } => c"login" }
+        let cu = std.ffi.CStr.from_str(user) catch { std.Malformed { .. } => c"" }
+        let cp = std.ffi.CStr.from_str(password) catch { std.Malformed { .. } => c"" }
+        artery.sys.ArterySys.pam_authenticate(r#self.pam_handle, cs, cu, cp, mut err_buf, 512)
+    }
+    if rc == 0 {
+        PamVerdict { generation, ok: true, message: .None }
+    } else {
+        let msg = artery.sys.cbuf_to_str(err_buf.view_of())
+        PamVerdict { generation, ok: false, message: .Some(msg) }
+    }
+}
+
+pub fn PamAuthenticator.close(mut r#self: PamAuthenticator) needs { artery.sys.ArterySys } {
+    if r#self.pam_handle != 0 {
+        artery.sys.ArterySys.pam_close(r#self.pam_handle)
+        r#self.pam_handle = 0
+    }
+}
+
+/// Complete lock & power state matching `crates/viewport/src/state/lock_power.rs`.
+pub struct LockPowerState {
+    pub mode: LockMode = .BuiltIn
+    pub lid_action: LidAction = .Lock
+    pub last_lid_closed: Option<bool> = .None
+    pub locked: bool = false
+    pub lock_owned_by_shell: bool = false
+    pub lock_generation: u64 = 0
+    pub lock_drawn_generation: u64 = 0
+    pub lock_drawn_frames: u64 = 0
+    pub external_lock_surface_id: Option<u64> = .None
+    pub lock_delay_ms: u64 = 0
+    pub lock_delay_deadline_ms: Option<u64> = .None
+    pub lock_delay_keep_blanked: bool = false
+    pub lock_next_stays_blanked: bool = false
+    pub outputs_blanked: bool = false
+    pub lock_enabled: bool = true
+    pub auth: PamAuthenticator = PamAuthenticator.new()
+}
+
+pub fn LockPowerState.new() -> LockPowerState {
+    LockPowerState {}
+}
+
+pub fn LockPowerState.is_drawing(r#self: LockPowerState) -> bool {
+    if !r#self.locked {
+        return false
+    }
+    if r#self.lock_owned_by_shell {
+        r#self.lock_drawn_generation == r#self.lock_generation && r#self.lock_drawn_frames >= 1
+    } else {
+        r#self.external_lock_surface_id.is_some()
+    }
+}
+
+pub fn LockPowerState.perform_lock_now(mut r#self: LockPowerState) {
+    r#self.lock_delay_deadline_ms = .None
+    r#self.locked = true
+    r#self.lock_generation += 1
+    r#self.lock_drawn_frames = 0
+    r#self.lock_owned_by_shell = r#self.mode.is_built_in()
+}
+
+/// Request session lock (respects `idle.lock_delay` when configured).
+pub fn LockPowerState.request_lock(mut r#self: LockPowerState, now_ms: u64) {
+    let stay_blanked = r#self.lock_next_stays_blanked
+    r#self.lock_next_stays_blanked = false
+    if r#self.locked && r#self.is_drawing() {
+        return
+    }
+    if r#self.lock_delay_deadline_ms.is_some() {
+        return
+    }
+    if r#self.lock_delay_ms > 0 {
+        r#self.lock_delay_deadline_ms = .Some(now_ms + r#self.lock_delay_ms)
+        r#self.lock_delay_keep_blanked = stay_blanked
+        r#self.outputs_blanked = true
+        return
+    }
+    r#self.perform_lock_now()
+}
+
+/// logind `PrepareForSleep` hook: ALWAYS immediate (bypasses `idle.lock_delay` so
+/// wake keypress cannot cancel an armed delay window).
+pub fn LockPowerState.lock_before_sleep(mut r#self: LockPowerState) {
+    if !r#self.lock_enabled {
+        return
+    }
+    if r#self.locked && r#self.is_drawing() {
+        return
+    }
+    r#self.lock_delay_deadline_ms = .None
+    r#self.lock_next_stays_blanked = false
+    r#self.perform_lock_now()
+}
+
+pub fn LockPowerState.tick_delay(mut r#self: LockPowerState, now_ms: u64) -> bool {
+    let deadline = match r#self.lock_delay_deadline_ms {
+        .Some(d) => d
+        .None => return false,
+    }
+    if now_ms < deadline {
+        return false
+    }
+    r#self.lock_delay_deadline_ms = .None
+    if !r#self.lock_delay_keep_blanked {
+        r#self.outputs_blanked = false
+    }
+    r#self.perform_lock_now()
+    true
+}
+
+pub fn LockPowerState.mark_drawn(mut r#self: LockPowerState, generation: u64) {
+    if r#self.locked && r#self.lock_owned_by_shell && generation == r#self.lock_generation {
+        r#self.lock_drawn_generation = generation
+    }
+}
+
+pub fn LockPowerState.on_frame_presented(mut r#self: LockPowerState) {
+    if r#self.locked && r#self.lock_owned_by_shell && r#self.lock_drawn_generation == r#self.lock_generation {
+        r#self.lock_drawn_frames += 1
+    }
+}
+
+pub fn LockPowerState.unlock(mut r#self: LockPowerState) {
+    r#self.locked = false
+    r#self.lock_owned_by_shell = false
+    r#self.lock_drawn_frames = 0
+    r#self.external_lock_surface_id = .None
+    r#self.lock_delay_deadline_ms = .None
+    r#self.outputs_blanked = false
+}

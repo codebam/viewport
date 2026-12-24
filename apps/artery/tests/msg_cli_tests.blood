@@ -1,0 +1,120 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/msg_cli.rs`.
+/// Covers `artery msg` CLI parsing, reply mode mapping, field validation, JSON/pretty/raw
+/// flags, subscribe streaming filter, socket discovery precedence, and table completeness.
+namespace artery.tests
+
+test "msg reply_for maps queries, snapshots, subscribe, and fire-and-forget messages" {
+    assert artery.msg.reply_for("output.query") is .First("output.layout")
+    assert artery.msg.reply_for("config.query") is .First("config")
+    assert artery.msg.reply_for("config.save") is .First("config.saved")
+    assert artery.msg.reply_for("session.query") is .First("session.restore")
+    assert artery.msg.reply_for("session.lock.query") is .First("session.lock.state")
+    assert artery.msg.reply_for("launcher.query") is .First("launcher.list")
+    assert artery.msg.reply_for("clipboard.query") is .First("clipboard.history")
+    assert artery.msg.reply_for("notification.list") is .First("notification.history")
+    assert artery.msg.reply_for("extensions.query") is .First("extensions.list")
+    assert artery.msg.reply_for("extensions.reload") is .First("extensions.changed")
+    assert artery.msg.reply_for("view.query") is .UntilSnapshot
+    assert artery.msg.reply_for("subscribe") is .Stream
+    assert artery.msg.reply_for("view.focus") is .None
+    assert artery.msg.reply_for("quit") is .None
+}
+
+test "msg parse_args builds typed JSON, nested dotted fields, arrays, and rejects bad flags" {
+    provide { std.sys.Stdio.Null } {
+        let ok = artery.msg.parse_args(["-t", "view.layout", "--id", "7", "--width", "800", "--floating"])
+        assert ok is .Ok(.Some(_))
+        if ok is .Ok(.Some(inv)) {
+            assert inv.sent == "view.layout"
+            assert inv.message is .Some(_)
+            if inv.message is .Some(m) {
+                assert m.contains("\"type\":\"view.layout\"")
+                assert m.contains("\"id\":7")
+                assert m.contains("\"width\":800")
+                assert m.contains("\"floating\":true")
+            }
+        }
+
+        // Dotted nested object (`--mode.width 2560`).
+        let nested = artery.msg.parse_args(["-t", "output.configure", "--name", "DP-1", "--mode.width", "2560", "--mode.height", "1440"])
+        assert nested is .Ok(.Some(_))
+        if nested is .Ok(.Some(inv)) {
+            if inv.message is .Some(m) {
+                assert m.contains("\"mode\":{")
+                assert m.contains("\"width\":2560")
+                assert m.contains("\"height\":1440")
+            }
+        }
+
+        // Array field (`--args right` wraps as `["right"]`).
+        let arr = artery.msg.parse_args(["-t", "shell.command", "--command", "output.focus", "--args", "right"])
+        assert arr is .Ok(.Some(_))
+        if arr is .Ok(.Some(inv)) {
+            if inv.message is .Some(m) {
+                assert m.contains("\"args\":[\"right\"]")
+            }
+        }
+
+        // Unknown field rejected before sending.
+        let bad_field = artery.msg.parse_args(["-t", "view.focus", "--bogus", "1"])
+        assert bad_field is .Err(_)
+
+        // Combining --raw and -t rejected.
+        let combo = artery.msg.parse_args(["-t", "quit", "--raw", "{\"type\":\"quit\"}"])
+        assert combo is .Err(_)
+
+        // Duplicate -t rejected.
+        let dup = artery.msg.parse_args(["-t", "quit", "-t", "output.query"])
+        assert dup is .Err(_)
+
+        // Missing -t / --raw rejected.
+        assert artery.msg.parse_args(["--pretty"]) is .Err(_)
+
+        // Negative timeout rejected.
+        assert artery.msg.parse_args(["-t", "quit", "--timeout", "-1"]) is .Err(_)
+    }
+}
+
+test "msg parse_args handles --help, --json, --pretty, --raw, and subscribe" {
+    provide { std.sys.Stdio.Null } {
+        assert artery.msg.parse_args(["--help"]) is .Ok(.None)
+
+        let sub = artery.msg.parse_args(["--json", "--pretty", "-t", "subscribe", "view.added", "view.removed"])
+        assert sub is .Ok(.Some(_))
+        if sub is .Ok(.Some(inv)) {
+            assert inv.json_out && inv.pretty
+            assert inv.reply is .Stream
+            assert inv.watching.len() == 2
+            assert inv.watching[0] == "view.added"
+        }
+
+        let raw = artery.msg.parse_args(["--raw", "{\"type\":\"output.query\"}"])
+        assert raw is .Ok(.Some(_))
+        if raw is .Ok(.Some(inv)) {
+            assert inv.sent == "output.query"
+            assert inv.reply is .First("output.layout")
+        }
+    }
+}
+
+test "msg table covers every core IPC type and respects string/array field rules" {
+    let required: [str] = [
+        "view.layout", "view.visible", "view.fullscreen", "view.maximized", "view.minimized",
+        "view.focus", "view.close", "view.opacity", "view.opacity_rule", "view.capture",
+        "view.tearing", "view.blur", "view.idle_inhibit", "view.confine_pointer",
+        "view.anr_resolve", "view.query", "output.query", "output.configure", "output.confirm",
+        "output.revert", "output.test_add", "config.query", "config.save", "config.reload",
+        "shell.command", "shell.exec", "shell.focus", "shell.overview", "shell.overlay",
+        "session.lock", "session.lock.query", "session.lock.drawn", "session.unlock",
+        "input.key", "input.button", "input.pointer", "input.scroll", "osk.key",
+        "clipboard.query", "launcher.query", "notification.list", "extensions.query", "quit",
+    ]
+    for i in 0..required.len() {
+        assert artery.msg.table.find_spec(required[i]).is_some()
+    }
+    assert artery.msg.table.field_is_array("args")
+    assert !artery.msg.table.field_is_array("command")
+    assert artery.msg.table.field_is_string(.None, "name")
+    assert !artery.msg.table.field_is_string(.None, "width")
+}

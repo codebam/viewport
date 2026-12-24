@@ -1,0 +1,223 @@
+namespace vein.handlers
+
+// zwlr_layer_shell_v1 & zwlr_layer_surface_v1 state machine
+
+pub struct LayerSurfaceRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub output_id: u64
+    pub last_serial: u32
+    pub acked_serial: u32
+}
+
+pub struct LayerShellState {
+    pub next_serial: u32
+    pub surfaces: Vec<LayerSurfaceRecord>
+}
+
+pub fn LayerShellState.new() -> LayerShellState {
+    LayerShellState { next_serial: 1u32, surfaces: [] }
+}
+
+pub fn LayerShellState.configure_output(
+    mut s: LayerShellState,
+    mut space: vein.desktop.Space,
+    output_id: u64,
+) needs { vein.VeinSys } {
+    space.arrange_layers()
+    for lm in space.layer_maps {
+        if lm.output_id == output_id {
+            for ls in lm.layers {
+                let serial = s.next_serial
+                s.next_serial += 1u32
+                let w = std.num.max(ls.configured_rect.width, 0i32).to_u32()
+                let h = std.num.max(ls.configured_rect.height, 0i32).to_u32()
+                for i in 0..s.surfaces.len() {
+                    if s.surfaces[i].obj_id == ls.id {
+                        s.surfaces[i].last_serial = serial
+                    }
+                }
+                vein.wl.post_event(
+                    ls.id,
+                    vein.proto.EV_ZWLR_LAYER_SURFACE_V1_CONFIGURE,
+                    [vein.wl.RawArg.uint(serial), vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h)],
+                    [],
+                )
+            }
+        }
+    }
+}
+
+pub fn LayerShellState.handle_event(
+    mut s: LayerShellState,
+    ev: vein.wl.WlEvent,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_LAYER_SHELL_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE {
+            let surf_id = r.args[1].obj_id
+            let out_id = r.args[2].obj_id
+            let layer_val = r.args[3].u
+            let ns = ev.arg_str(4u64)
+            let lvl = match vein.desktop.LayerLevel.from_u32(layer_val) {
+                .Some(l) => l,
+                .None => {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER,
+                        "invalid layer level",
+                    )
+                    return true
+                },
+            }
+            let target_out = out_id
+            if target_out == 0u64 && space.outputs.len() > 0u64 {
+                target_out = space.outputs[0].id
+            }
+            let ls = vein.desktop.LayerSurface.new(r.new_obj_id, surf_id, target_out, lvl, ns)
+            ls.mapped = true
+            let inserted = false
+            for i in 0..space.layer_maps.len() {
+                if space.layer_maps[i].output_id == target_out {
+                    space.layer_maps[i].upsert(ls.clone())
+                    inserted = true
+                    break
+                }
+            }
+            if !inserted {
+                let lm = vein.desktop.LayerMap.new(target_out)
+                lm.upsert(move ls)
+                space.layer_maps.push(move lm)
+            }
+            s.surfaces.push(LayerSurfaceRecord {
+                obj_id: r.new_obj_id,
+                surface_id: surf_id,
+                output_id: target_out,
+                last_serial: 0u32,
+                acked_serial: 0u32,
+            })
+            s.configure_output(mut space, target_out)
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SHELL_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_LAYER_SURFACE_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_ANCHOR {
+            let bits = r.args[0].u
+            if !vein.desktop.Anchor.is_valid(bits) {
+                vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR, "invalid anchor bits")
+                return true
+            }
+            for i in 0..space.layer_maps.len() {
+                for j in 0..space.layer_maps[i].layers.len() {
+                    if space.layer_maps[i].layers[j].id == r.obj_id {
+                        space.layer_maps[i].layers[j].anchor = vein.desktop.Anchor.new(bits)
+                    }
+                }
+            }
+            space.arrange_layers()
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_SIZE {
+            let dw = r.args[0].u
+            let dh = r.args[1].u
+            for i in 0..space.layer_maps.len() {
+                for j in 0..space.layer_maps[i].layers.len() {
+                    if space.layer_maps[i].layers[j].id == r.obj_id {
+                        space.layer_maps[i].layers[j].desired_w = dw
+                        space.layer_maps[i].layers[j].desired_h = dh
+                    }
+                }
+            }
+            space.arrange_layers()
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_ZONE {
+            let ez = r.args[0].i
+            for i in 0..space.layer_maps.len() {
+                for j in 0..space.layer_maps[i].layers.len() {
+                    if space.layer_maps[i].layers[j].id == r.obj_id {
+                        space.layer_maps[i].layers[j].exclusive_zone = ez
+                    }
+                }
+            }
+            space.arrange_layers()
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_EXCLUSIVE_EDGE {
+            let edge = r.args[0].u
+            if !vein.desktop.Anchor.is_valid(edge) {
+                vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE, "invalid exclusive edge")
+                return true
+            }
+            for i in 0..space.layer_maps.len() {
+                for j in 0..space.layer_maps[i].layers.len() {
+                    if space.layer_maps[i].layers[j].id == r.obj_id {
+                        space.layer_maps[i].layers[j].exclusive_edge = edge
+                    }
+                }
+            }
+            space.arrange_layers()
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_MARGIN {
+            for i in 0..space.layer_maps.len() {
+                for j in 0..space.layer_maps[i].layers.len() {
+                    if space.layer_maps[i].layers[j].id == r.obj_id {
+                        space.layer_maps[i].layers[j].margin_top = r.args[0].i
+                        space.layer_maps[i].layers[j].margin_right = r.args[1].i
+                        space.layer_maps[i].layers[j].margin_bottom = r.args[2].i
+                        space.layer_maps[i].layers[j].margin_left = r.args[3].i
+                    }
+                }
+            }
+            space.arrange_layers()
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY {
+            let ki = match vein.desktop.KeyboardInteractivity.from_u32(r.args[0].u) {
+                .Some(k) => k,
+                .None => {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY,
+                        "invalid keyboard interactivity",
+                    )
+                    return true
+                },
+            }
+            for i in 0..space.layer_maps.len() {
+                for j in 0..space.layer_maps[i].layers.len() {
+                    if space.layer_maps[i].layers[j].id == r.obj_id {
+                        space.layer_maps[i].layers[j].keyboard_interactivity = ki
+                    }
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_SET_LAYER {
+            if vein.desktop.LayerLevel.from_u32(r.args[0].u) is .Some(lvl) {
+                for i in 0..space.layer_maps.len() {
+                    for j in 0..space.layer_maps[i].layers.len() {
+                        if space.layer_maps[i].layers[j].id == r.obj_id {
+                            space.layer_maps[i].layers[j].level = lvl
+                        }
+                    }
+                }
+                space.arrange_layers()
+            }
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE {
+            let serial = r.args[0].u
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    s.surfaces[i].acked_serial = serial
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_ZWLR_LAYER_SURFACE_V1_DESTROY {
+            for i in 0..space.layer_maps.len() {
+                space.layer_maps[i].remove(r.obj_id)
+            }
+            s.surfaces.retain { rec => rec.obj_id != r.obj_id }
+            space.arrange_layers()
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

@@ -1,0 +1,431 @@
+namespace vein.xwayland
+
+@derive(Copy, Eq, Show)
+pub enum FocusTarget {
+    None
+    Wayland { surface_id: u64 }
+    X11 { window: u32 }
+}
+
+pub struct X11WindowState {
+    pub x11_win: u32
+    pub wl_surface_id: u64
+    pub wl_surface_serial: u64
+    pub title: str
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub override_redirect: bool
+    pub mapped: bool
+    pub state_flags: u32
+}
+
+pub fn X11WindowState.new(x11_win: u32) -> X11WindowState {
+    X11WindowState {
+        x11_win,
+        wl_surface_id: 0u64,
+        wl_surface_serial: 0u64,
+        title: "",
+        x: 0i32,
+        y: 0i32,
+        width: 1i32,
+        height: 1i32,
+        override_redirect: false,
+        mapped: false,
+        state_flags: 0u32,
+    }
+}
+
+pub const XSETTINGS_TYPE_INT: u8 = 0u8
+pub const XSETTINGS_TYPE_STRING: u8 = 1u8
+
+pub struct XSettingsInt {
+    pub name: str
+    pub value: i32
+}
+
+// HiDPI coordinate conversion helpers
+pub fn scale_x11_to_logical(v: i32, client_scale: i32) -> i32 {
+    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
+    if v >= 0i32 {
+        (v + sc / 2i32) / sc
+    } else {
+        (v - sc / 2i32) / sc
+    }
+}
+
+pub fn scale_logical_to_x11(v: i32, client_scale: i32) -> i32 {
+    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
+    v * sc
+}
+
+pub fn scale_x11_size_to_logical(v: u32, client_scale: i32) -> u32 {
+    let sc = if client_scale > 0i32 { client_scale.to_u32() } else { 1u32 }
+    let r = (v + sc - 1u32) / sc
+    if r == 0u32 { 1u32 } else { r }
+}
+
+pub fn unscaled_dpi_constant() -> i32 {
+    // 96 DPI * 1024 = 98304 (standard Gdk/UnscaledDPI)
+    98304i32
+}
+
+pub fn xft_dpi_for_scale(client_scale: i32) -> i32 {
+    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
+    unscaled_dpi_constant() * sc
+}
+
+priv fn push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xffu16).to_u8())
+    buf.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_i32_le(mut buf: Vec<u8>, v: i32) {
+    push_u32_le(mut buf, v.to_u32())
+}
+
+// Encodes an XSETTINGS v0 little-endian blob containing Gdk/WindowScalingFactor,
+// Gdk/UnscaledDPI=98304, and Xft/DPI=98304*client_scale.
+pub fn encode_xsettings_hidpi(serial: u32, client_scale: i32) -> Vec<u8> {
+    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
+    let entries: Vec<XSettingsInt> = [
+        XSettingsInt { name: "Gdk/WindowScalingFactor", value: sc },
+        XSettingsInt { name: "Gdk/UnscaledDPI", value: unscaled_dpi_constant() },
+        XSettingsInt { name: "Xft/DPI", value: xft_dpi_for_scale(sc) },
+    ]
+    let out: Vec<u8> = []
+    // Header: byte-order (0 = LSBFirst), 3 pad bytes, serial (u32), n_settings (u32)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    push_u32_le(mut out, serial)
+    push_u32_le(mut out, entries.len().to_u32())
+
+    for e in entries {
+        out.push(XSETTINGS_TYPE_INT)
+        out.push(0u8)
+        let nbytes = std.bytes.of_str(e.name)
+        let nlen = nbytes.len()
+        push_u16_le(mut out, nlen.to_u16())
+        for i in 0..nlen {
+            out.push(nbytes[i])
+        }
+        // Pad name to 4-byte boundary
+        let pad = (4u64 - (nlen % 4u64)) % 4u64
+        for _ in 0..pad {
+            out.push(0u8)
+        }
+        // last-change-serial
+        push_u32_le(mut out, serial)
+        // int value
+        push_i32_le(mut out, e.value)
+    }
+    out
+}
+
+pub struct SelectionBridgeState {
+    pub x11_owns_clipboard: bool
+    pub x11_owns_primary: bool
+    pub wayland_clipboard_mimes: Vec<str>
+    pub wayland_primary_mimes: Vec<str>
+    pub pending_wl_data_bytes: Vec<u8>
+}
+
+pub fn SelectionBridgeState.new() -> SelectionBridgeState {
+    SelectionBridgeState {
+        x11_owns_clipboard: false,
+        x11_owns_primary: false,
+        wayland_clipboard_mimes: [],
+        wayland_primary_mimes: [],
+        pending_wl_data_bytes: [],
+    }
+}
+
+pub struct X11Wm {
+    pub handle: u64
+    pub root: u32
+    pub client_scale: i32
+    pub xsettings_serial: u32
+    pub focus: FocusTarget
+    pub keyboard_grabbed_win: u32
+    pub windows: Vec<X11WindowState>
+    pub selection: SelectionBridgeState
+}
+
+pub fn X11Wm.connect(wm_fd: i32, client_scale: i32) -> Option<X11Wm> needs { VeinXwaylandSys } {
+    let h = VeinXwaylandSys.wm_connect(wm_fd)
+    if h == 0u64 {
+        return .None
+    }
+    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
+    let wm = X11Wm {
+        handle: h,
+        root: VeinXwaylandSys.wm_root(h),
+        client_scale: sc,
+        xsettings_serial: 1u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        windows: [],
+        selection: SelectionBridgeState.new(),
+    }
+    wm.apply_xsettings()
+    .Some(wm)
+}
+
+pub fn X11Wm.disconnect(mut wm: X11Wm) needs { VeinXwaylandSys } {
+    if wm.handle != 0u64 {
+        VeinXwaylandSys.wm_disconnect(wm.handle)
+        wm.handle = 0u64
+    }
+}
+
+pub fn X11Wm.apply_xsettings(mut wm: X11Wm) needs { VeinXwaylandSys } {
+    let blob = encode_xsettings_hidpi(wm.xsettings_serial, wm.client_scale)
+    wm.xsettings_serial += 1u32
+    let _ = VeinXwaylandSys.wm_set_xsettings(
+        wm.handle,
+        blob.view_of(),
+        std.ffi.CSize.from_u64(blob.len()),
+    )
+}
+
+pub fn X11Wm.set_client_scale(mut wm: X11Wm, scale: i32) needs { VeinXwaylandSys } {
+    if scale > 0i32 {
+        wm.client_scale = scale
+        wm.apply_xsettings()
+    }
+}
+
+priv fn X11Wm.ensure_window(mut wm: X11Wm, x11_win: u32) -> u64 {
+    for i in 0..wm.windows.len() {
+        if wm.windows[i].x11_win == x11_win {
+            return i
+        }
+    }
+    let idx = wm.windows.len()
+    wm.windows.push(X11WindowState.new(x11_win))
+    idx
+}
+
+pub fn X11Wm.set_focus(mut wm: X11Wm, target: FocusTarget, time: u32) needs { VeinXwaylandSys } {
+    // Release any active keyboard grab if focus moves away from X11 window
+    if wm.keyboard_grabbed_win != 0u32 {
+        let keep = match target {
+            .X11 { window } => window == wm.keyboard_grabbed_win,
+            _ => false,
+        }
+        if !keep {
+            let _ = VeinXwaylandSys.wm_ungrab_keyboard(wm.handle, time)
+            wm.keyboard_grabbed_win = 0u32
+        }
+    }
+    wm.focus = target
+    match target {
+        .X11 { window } => {
+            let _ = VeinXwaylandSys.wm_set_focus(wm.handle, window, time)
+        },
+        _ => {
+            let _ = VeinXwaylandSys.wm_set_focus(wm.handle, 0u32, time)
+        },
+    }
+}
+
+// Focus-gated XGrabKeyboard: ONLY succeeds when FocusTarget.X11 matches `win`
+pub fn X11Wm.grab_keyboard_if_focused(mut wm: X11Wm, win: u32, time: u32) -> bool needs { VeinXwaylandSys } {
+    let allowed = match wm.focus {
+        .X11 { window } => window == win,
+        _ => false,
+    }
+    if !allowed {
+        return false
+    }
+    if VeinXwaylandSys.wm_grab_keyboard(wm.handle, win, time) == 0i32 {
+        wm.keyboard_grabbed_win = win
+        return true
+    }
+    false
+}
+
+pub fn X11Wm.ungrab_keyboard(mut wm: X11Wm, time: u32) needs { VeinXwaylandSys } {
+    if wm.keyboard_grabbed_win != 0u32 {
+        let _ = VeinXwaylandSys.wm_ungrab_keyboard(wm.handle, time)
+        wm.keyboard_grabbed_win = 0u32
+    }
+}
+
+pub fn X11Wm.notify_wayland_clipboard(mut wm: X11Wm, mimes: Vec<str>, bytes: Vec<u8>, time: u32) needs { VeinXwaylandSys } {
+    wm.selection.wayland_clipboard_mimes = mimes.clone()
+    wm.selection.pending_wl_data_bytes = bytes.clone()
+    wm.selection.x11_owns_clipboard = false
+    let _ = VeinXwaylandSys.wm_set_selection_owner(wm.handle, ATOM_CLIPBOARD, time)
+}
+
+pub fn X11Wm.notify_wayland_primary(mut wm: X11Wm, mimes: Vec<str>, time: u32) needs { VeinXwaylandSys } {
+    wm.selection.wayland_primary_mimes = mimes.clone()
+    wm.selection.x11_owns_primary = false
+    let _ = VeinXwaylandSys.wm_set_selection_owner(wm.handle, ATOM_PRIMARY, time)
+}
+
+pub fn X11Wm.poll_events(mut wm: X11Wm) -> Vec<RawX11Event> needs { VeinXwaylandSys } {
+    let events: Vec<RawX11Event> = []
+    loop {
+        let ev = RawX11Event.zero()
+        let rc = VeinXwaylandSys.wm_poll_event(wm.handle, mut ev)
+        if rc <= 0i32 { break }
+        wm.handle_event(ev)
+        events.push(ev)
+    }
+    events
+}
+
+pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSys } {
+    if ev.kind == X11_EV_CREATE_NOTIFY {
+        let idx = wm.ensure_window(ev.window)
+        wm.windows[idx].x = scale_x11_to_logical(ev.x, wm.client_scale)
+        wm.windows[idx].y = scale_x11_to_logical(ev.y, wm.client_scale)
+        wm.windows[idx].width = scale_x11_size_to_logical(std.num.max(ev.width, 1i32).to_u32(), wm.client_scale).to_i32()
+        wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(ev.height, 1i32).to_u32(), wm.client_scale).to_i32()
+        wm.windows[idx].override_redirect = ev.override_redirect != 0u32
+    } else if ev.kind == X11_EV_MAP_REQUEST {
+        let idx = wm.ensure_window(ev.window)
+        let x: i32 = 0i32
+        let y: i32 = 0i32
+        let w: i32 = 0i32
+        let h: i32 = 0i32
+        let or_flag: u32 = 0u32
+        if VeinXwaylandSys.wm_get_window_attrs(wm.handle, ev.window, mut x, mut y, mut w, mut h, mut or_flag) == 0i32 {
+            wm.windows[idx].x = scale_x11_to_logical(x, wm.client_scale)
+            wm.windows[idx].y = scale_x11_to_logical(y, wm.client_scale)
+            wm.windows[idx].width = scale_x11_size_to_logical(std.num.max(w, 1i32).to_u32(), wm.client_scale).to_i32()
+            wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(h, 1i32).to_u32(), wm.client_scale).to_i32()
+            wm.windows[idx].override_redirect = or_flag != 0u32
+        }
+        let sid: u32 = 0u32
+        if VeinXwaylandSys.wm_get_property_u32(wm.handle, ev.window, ATOM_WL_SURFACE_ID, mut sid) == 0i32 {
+            wm.windows[idx].wl_surface_id = sid.to_u64()
+        }
+        let sser: u64 = 0u64
+        if VeinXwaylandSys.wm_get_property_u64(wm.handle, ev.window, ATOM_WL_SURFACE_SERIAL, mut sser) == 0i32 {
+            wm.windows[idx].wl_surface_serial = sser
+        }
+        let tbuf: Vec<u8> = std.Vec.filled(512u64, 0u8)
+        let tlen = VeinXwaylandSys.wm_get_property_text(wm.handle, ev.window, ATOM_NET_WM_NAME, mut tbuf.slice_mut(0u64, 512u64), std.ffi.CSize.from_u64(512u64))
+        if tlen > 0i32 {
+            let n = std.num.max(tlen.to_i64(), 0i64).to_u64()
+            wm.windows[idx].title = std.text.from_utf8_slice(tbuf.view_of()[0..n]) ?? ""
+        }
+        wm.windows[idx].mapped = true
+        let _ = VeinXwaylandSys.wm_map_window(wm.handle, ev.window)
+    } else if ev.kind == X11_EV_CONFIGURE_REQUEST {
+        let idx = wm.ensure_window(ev.window)
+        let mask = ev.value_mask
+        let nx = if (mask & XCB_CFG_X) != 0u32 { ev.x } else { scale_logical_to_x11(wm.windows[idx].x, wm.client_scale) }
+        let ny = if (mask & XCB_CFG_Y) != 0u32 { ev.y } else { scale_logical_to_x11(wm.windows[idx].y, wm.client_scale) }
+        let nw = if (mask & XCB_CFG_WIDTH) != 0u32 { std.num.max(ev.width, 1i32) } else { scale_logical_to_x11(wm.windows[idx].width, wm.client_scale) }
+        let nh = if (mask & XCB_CFG_HEIGHT) != 0u32 { std.num.max(ev.height, 1i32) } else { scale_logical_to_x11(wm.windows[idx].height, wm.client_scale) }
+        wm.windows[idx].x = scale_x11_to_logical(nx, wm.client_scale)
+        wm.windows[idx].y = scale_x11_to_logical(ny, wm.client_scale)
+        wm.windows[idx].width = scale_x11_size_to_logical(std.num.max(nw, 1i32).to_u32(), wm.client_scale).to_i32()
+        wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(nh, 1i32).to_u32(), wm.client_scale).to_i32()
+        let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, nx, ny, nw.to_u32(), nh.to_u32(), mask)
+    } else if ev.kind == X11_EV_PROPERTY_NOTIFY {
+        let atom_name = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_NAME)
+        let atom_sid = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WL_SURFACE_ID)
+        let atom_ser = VeinXwaylandSys.wm_atom(wm.handle, ATOM_WL_SURFACE_SERIAL)
+        if ev.atom == atom_name {
+            let idx = wm.ensure_window(ev.window)
+            let tbuf: Vec<u8> = std.Vec.filled(512u64, 0u8)
+            let tlen = VeinXwaylandSys.wm_get_property_text(wm.handle, ev.window, ATOM_NET_WM_NAME, mut tbuf.slice_mut(0u64, 512u64), std.ffi.CSize.from_u64(512u64))
+            if tlen > 0i32 {
+                let n = std.num.max(tlen.to_i64(), 0i64).to_u64()
+                wm.windows[idx].title = std.text.from_utf8_slice(tbuf.view_of()[0..n]) ?? ""
+            }
+        } else if ev.atom == atom_sid {
+            let idx = wm.ensure_window(ev.window)
+            let sid: u32 = 0u32
+            if VeinXwaylandSys.wm_get_property_u32(wm.handle, ev.window, ATOM_WL_SURFACE_ID, mut sid) == 0i32 {
+                wm.windows[idx].wl_surface_id = sid.to_u64()
+            }
+        } else if ev.atom == atom_ser {
+            let idx = wm.ensure_window(ev.window)
+            let sser: u64 = 0u64
+            if VeinXwaylandSys.wm_get_property_u64(wm.handle, ev.window, ATOM_WL_SURFACE_SERIAL, mut sser) == 0i32 {
+                wm.windows[idx].wl_surface_serial = sser
+            }
+        }
+    } else if ev.kind == X11_EV_CLIENT_MESSAGE {
+        let atom_state = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE)
+        if ev.atom == atom_state {
+            let idx = wm.ensure_window(ev.window)
+            let action = ev.data0
+            let max_v = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE_MAXIMIZED_VERT)
+            let max_h = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE_MAXIMIZED_HORZ)
+            let fs = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE_FULLSCREEN)
+            let modal = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE_MODAL)
+            let hidden = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_STATE_HIDDEN)
+            let flag: u32 = 0u32
+            for prop_atom in [ev.data1, ev.data2] {
+                if prop_atom == max_v { flag |= X11_STATE_MAXIMIZED_VERT }
+                else if prop_atom == max_h { flag |= X11_STATE_MAXIMIZED_HORZ }
+                else if prop_atom == fs { flag |= X11_STATE_FULLSCREEN }
+                else if prop_atom == modal { flag |= X11_STATE_MODAL }
+                else if prop_atom == hidden { flag |= X11_STATE_HIDDEN }
+            }
+            if action == 0u32 {
+                wm.windows[idx].state_flags &= (~flag)
+            } else if action == 1u32 {
+                wm.windows[idx].state_flags |= flag
+            } else if action == 2u32 {
+                wm.windows[idx].state_flags ^= flag
+            }
+            let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
+        }
+    } else if ev.kind == X11_EV_UNMAP_NOTIFY {
+        for i in 0..wm.windows.len() {
+            if wm.windows[i].x11_win == ev.window {
+                wm.windows[i].mapped = false
+            }
+        }
+    } else if ev.kind == X11_EV_DESTROY_NOTIFY {
+        if wm.keyboard_grabbed_win == ev.window {
+            wm.keyboard_grabbed_win = 0u32
+        }
+        wm.windows.retain { w => w.x11_win != ev.window }
+    } else if ev.kind == X11_EV_SELECTION_REQUEST {
+        // Respond to X11 clipboard readers with Wayland selection bytes if available
+        let utf8 = VeinXwaylandSys.wm_atom(wm.handle, ATOM_UTF8_STRING)
+        let prop = ev.data0
+        let req_win = ev.parent
+        let time = ev.data1
+        if prop != 0u32 && ev.target == utf8 && wm.selection.pending_wl_data_bytes.len() > 0u64 {
+            let _ = VeinXwaylandSys.wm_change_property_bytes(
+                wm.handle,
+                req_win,
+                prop,
+                utf8,
+                wm.selection.pending_wl_data_bytes.view_of(),
+                std.ffi.CSize.from_u64(wm.selection.pending_wl_data_bytes.len()),
+            )
+            let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, ev.atom, ev.target, prop, time)
+        } else {
+            let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, ev.atom, ev.target, 0u32, time)
+        }
+    } else if ev.kind == X11_EV_SELECTION_CLEAR {
+        let clip = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
+        let prim = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
+        if ev.atom == clip {
+            wm.selection.x11_owns_clipboard = true
+        } else if ev.atom == prim {
+            wm.selection.x11_owns_primary = true
+        }
+    }
+}

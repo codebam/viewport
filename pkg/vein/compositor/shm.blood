@@ -1,0 +1,83 @@
+namespace vein.compositor
+
+@derive(Copy, Eq, Show)
+pub enum ShmFault {
+    InitFailed
+    InvalidHandle
+    NotShmBuffer
+    InvalidDimensions
+    BufferTooSmall
+    NullMapping
+    Sigbus
+    Unknown { code: i32 }
+}
+
+pub struct ShmCopyResult {
+    pub meta: vein.wl.ShmCopyMeta
+    pub pixels: Vec<u8>
+}
+
+/// Manages Wayland wl_shm state backed by VeinSys.wl_shm_init / wl_shm_copy_buffer.
+/// Catches SIGBUS faults cleanly and surfaces them as ShmFault.Sigbus.
+pub struct ShmState {
+    pub initialized: bool
+    pub sigbus_count: u64
+}
+
+pub fn ShmState.new() -> ShmState {
+    ShmState {
+        initialized: false,
+        sigbus_count: 0u64,
+    }
+}
+
+pub fn ShmState.init(mut s: ShmState, disp_id: u64) needs { vein.VeinSys } fails { ShmFault } {
+    if vein.VeinSys.wl_shm_init(disp_id) != 0i32 {
+        fail .InitFailed
+    }
+    s.initialized = true
+}
+
+pub fn ShmState.copy_buffer(
+    mut s: ShmState,
+    buffer_obj_id: u64,
+    max_bytes: u64,
+) -> ShmCopyResult needs { vein.VeinSys } fails { ShmFault } {
+    let cap = if max_bytes == 0u64 { 16u64 * 1024u64 * 1024u64 } else { max_bytes }
+    let dst: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let meta = vein.wl.ShmCopyMeta {
+        width: 0u32,
+        height: 0u32,
+        stride: 0u32,
+        format: 0u32,
+        offset: 0i32,
+        data_len: 0u32,
+    }
+    let rc = vein.VeinSys.wl_shm_copy_buffer(
+        buffer_obj_id,
+        mut dst.slice_mut(0u64, cap),
+        std.ffi.CSize.from_u64(cap),
+        mut meta,
+    )
+    if rc == 0i32 {
+        let len = std.num.min(meta.data_len.to_u64(), cap)
+        dst.truncate(len)
+        return ShmCopyResult { meta, pixels: move dst }
+    }
+    match rc {
+        -1i32 => fail .InvalidHandle,
+        -2i32 => fail .NotShmBuffer,
+        -3i32 => fail .InvalidDimensions,
+        -4i32 => fail .BufferTooSmall,
+        -5i32 => fail .NullMapping,
+        -6i32 => {
+            s.sigbus_count += 1u64
+            fail .Sigbus
+        }
+        other => fail ShmFault.Unknown { code: other },
+    }
+}
+
+pub fn ShmState.record_sigbus_event(mut s: ShmState) {
+    s.sigbus_count += 1u64
+}

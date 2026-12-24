@@ -1,0 +1,359 @@
+namespace vein.handlers
+
+// zxdg_output_manager_v1 / zxdg_output_v1
+// zwlr_output_manager_v1 / head / mode / configuration / configuration_head
+// zwlr_output_power_manager_v1 / zwlr_output_power_v1
+// zwlr_gamma_control_manager_v1 / zwlr_gamma_control_v1
+// wp_drm_lease_device_v1 / connector / request / lease
+
+pub struct OutputConfigRecord {
+    pub obj_id: u64
+    pub serial: u32
+    pub used: bool
+}
+
+pub struct OutputPowerRecord {
+    pub obj_id: u64
+    pub output_id: u64
+    pub mode: u32
+}
+
+pub struct GammaControlRecord {
+    pub obj_id: u64
+    pub output_id: u64
+    pub gamma_size: u32
+}
+
+pub struct DrmLeaseRequestRecord {
+    pub obj_id: u64
+    pub connectors: Vec<u64>
+}
+
+pub struct OutputMgmtState {
+    pub config_serial: u32
+    pub headless: bool
+    pub gamma_size: u32
+    pub configs: Vec<OutputConfigRecord>
+    pub powers: Vec<OutputPowerRecord>
+    pub gammas: Vec<GammaControlRecord>
+    pub lease_requests: Vec<DrmLeaseRequestRecord>
+}
+
+pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
+    OutputMgmtState {
+        config_serial: 1u32,
+        headless,
+        gamma_size: 256u32,
+        configs: [],
+        powers: [],
+        gammas: [],
+        lease_requests: [],
+    }
+}
+
+priv fn om_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+pub fn OutputMgmtState.advertise_heads(
+    s: OutputMgmtState,
+    mgr_obj: u64,
+    client_id: u64,
+    space: vein.desktop.Space,
+) needs { vein.VeinSys } {
+    for o in space.outputs {
+        let head = vein.wl.create_server_resource(client_id, vein.proto.IFACE_ZWLR_OUTPUT_HEAD_V1, 4u32)
+        if head == 0u64 { continue }
+        vein.wl.post_event(mgr_obj, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_HEAD, [vein.wl.RawArg.obj(head)], [])
+
+        let pn: Vec<u8> = []
+        let na = om_push_str(mut pn, o.name)
+        vein.wl.post_event(head, vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_NAME, [na], pn.view_of())
+
+        let pd: Vec<u8> = []
+        let da = om_push_str(mut pd, o.description)
+        vein.wl.post_event(head, vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_DESCRIPTION, [da], pd.view_of())
+
+        vein.wl.post_event(
+            head,
+            vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_PHYSICAL_SIZE,
+            [vein.wl.RawArg.int(o.physical_w_mm), vein.wl.RawArg.int(o.physical_h_mm)],
+            [],
+        )
+        vein.wl.post_event(
+            head,
+            vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_ENABLED,
+            [vein.wl.RawArg.int(if o.enabled { 1i32 } else { 0i32 })],
+            [],
+        )
+        vein.wl.post_event(
+            head,
+            vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_POSITION,
+            [vein.wl.RawArg.int(o.x), vein.wl.RawArg.int(o.y)],
+            [],
+        )
+        vein.wl.post_event(
+            head,
+            vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_TRANSFORM,
+            [vein.wl.RawArg.int(o.transform.to_i32())],
+            [],
+        )
+        vein.wl.post_event(
+            head,
+            vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_SCALE,
+            [vein.wl.RawArg.fixed_raw(o.scale * 256i32)],
+            [],
+        )
+        for i in 0..o.modes.len() {
+            let m = o.modes[i]
+            let mo = vein.wl.create_server_resource(client_id, vein.proto.IFACE_ZWLR_OUTPUT_MODE_V1, 4u32)
+            if mo == 0u64 { continue }
+            vein.wl.post_event(head, vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_MODE, [vein.wl.RawArg.obj(mo)], [])
+            vein.wl.post_event(
+                mo,
+                vein.proto.EV_ZWLR_OUTPUT_MODE_V1_SIZE,
+                [vein.wl.RawArg.int(m.width), vein.wl.RawArg.int(m.height)],
+                [],
+            )
+            vein.wl.post_event(mo, vein.proto.EV_ZWLR_OUTPUT_MODE_V1_REFRESH, [vein.wl.RawArg.int(m.refresh_mhz)], [])
+            if m.preferred {
+                vein.wl.post_event(mo, vein.proto.EV_ZWLR_OUTPUT_MODE_V1_PREFERRED, [], [])
+            }
+            if i == o.current_mode {
+                vein.wl.post_event(head, vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_CURRENT_MODE, [vein.wl.RawArg.obj(mo)], [])
+            }
+        }
+    }
+    vein.wl.post_event(mgr_obj, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_DONE, [vein.wl.RawArg.uint(s.config_serial)], [])
+}
+
+pub fn OutputMgmtState.handle_event(
+    mut s: OutputMgmtState,
+    ev: vein.wl.WlEvent,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+
+    if r.kind == vein.wl.EV_GLOBAL_BIND {
+        if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1 {
+            s.advertise_heads(r.obj_id, r.client_id, space)
+            return true
+        } else if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_DEVICE_V1 {
+            vein.wl.post_event(r.obj_id, vein.proto.EV_WP_DRM_LEASE_DEVICE_V1_DONE, [], [])
+            return true
+        }
+        return false
+    }
+
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT {
+            let out_id = r.args[1].obj_id
+            for i in 0..space.outputs.len() {
+                if space.outputs[i].id == out_id {
+                    space.outputs[i].bind_xdg_output(r.new_obj_id)
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_V1 {
+        if r.opcode == vein.proto.REQ_ZXDG_OUTPUT_V1_DESTROY {
+            for i in 0..space.outputs.len() {
+                space.outputs[i].unbind_xdg_output(r.obj_id)
+            }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION {
+            s.configs.push(OutputConfigRecord { obj_id: r.new_obj_id, serial: r.args[1].u, used: false })
+        } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_STOP {
+            vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_FINISHED, [], [])
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1 {
+        for i in 0..s.configs.len() {
+            if s.configs[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY || r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_TEST {
+                    if s.configs[i].used {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED,
+                            "output configuration already used",
+                        )
+                        return true
+                    }
+                    s.configs[i].used = true
+                    if s.configs[i].serial != s.config_serial {
+                        vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED, [], [])
+                    } else {
+                        if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY {
+                            s.config_serial += 1u32
+                        }
+                        vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
+                    }
+                } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_DESTROY {
+                    s.configs.retain { c => c.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER {
+            let out_id = r.args[1].obj_id
+            if s.headless {
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_OUTPUT_POWER_V1_FAILED, [], [])
+                return true
+            }
+            s.powers.push(OutputPowerRecord {
+                obj_id: r.new_obj_id,
+                output_id: out_id,
+                mode: vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON,
+            })
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_ZWLR_OUTPUT_POWER_V1_MODE,
+                [vein.wl.RawArg.uint(vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON)],
+                [],
+            )
+        } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_OUTPUT_POWER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE {
+            let mode = r.args[0].u
+            if mode != vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF && mode != vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON {
+                vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE, "invalid power mode")
+                return true
+            }
+            for i in 0..s.powers.len() {
+                if s.powers[i].obj_id == r.obj_id {
+                    s.powers[i].mode = mode
+                    let oid = s.powers[i].output_id
+                    for j in 0..space.outputs.len() {
+                        if space.outputs[j].id == oid {
+                            space.outputs[j].power_on = mode == vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+                        }
+                    }
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_POWER_V1_MODE, [vein.wl.RawArg.uint(mode)], [])
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_POWER_V1_DESTROY {
+            s.powers.retain { p => p.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_GAMMA_CONTROL_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_GET_GAMMA_CONTROL {
+            let out_id = r.args[1].obj_id
+            if s.headless {
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_GAMMA_CONTROL_V1_FAILED, [], [])
+                return true
+            }
+            // Refuse duplicate gamma controller on same output
+            for g in s.gammas {
+                if g.output_id == out_id {
+                    vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWLR_GAMMA_CONTROL_V1_FAILED, [], [])
+                    return true
+                }
+            }
+            s.gammas.push(GammaControlRecord { obj_id: r.new_obj_id, output_id: out_id, gamma_size: s.gamma_size })
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_ZWLR_GAMMA_CONTROL_V1_GAMMA_SIZE,
+                [vein.wl.RawArg.uint(s.gamma_size)],
+                [],
+            )
+        } else if r.opcode == vein.proto.REQ_ZWLR_GAMMA_CONTROL_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_GAMMA_CONTROL_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_GAMMA_CONTROL_V1_DESTROY {
+            s.gammas.retain { g => g.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_WP_DRM_LEASE_DEVICE_V1_CREATE_LEASE_REQUEST {
+            s.lease_requests.push(DrmLeaseRequestRecord { obj_id: r.new_obj_id, connectors: [] })
+        } else if r.opcode == vein.proto.REQ_WP_DRM_LEASE_DEVICE_V1_RELEASE {
+            vein.wl.post_event(r.obj_id, vein.proto.EV_WP_DRM_LEASE_DEVICE_V1_RELEASED, [], [])
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_REQUEST_V1 {
+        for i in 0..s.lease_requests.len() {
+            if s.lease_requests[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_WP_DRM_LEASE_REQUEST_V1_REQUEST_CONNECTOR {
+                    let conn = r.args[0].obj_id
+                    for c in s.lease_requests[i].connectors {
+                        if c == conn {
+                            vein.wl.post_error(
+                                r.obj_id,
+                                vein.proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_DUPLICATE_CONNECTOR,
+                                "duplicate connector in lease request",
+                            )
+                            return true
+                        }
+                    }
+                    s.lease_requests[i].connectors.push(conn)
+                } else if r.opcode == vein.proto.REQ_WP_DRM_LEASE_REQUEST_V1_SUBMIT {
+                    if s.lease_requests[i].connectors.len() == 0u64 {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_WP_DRM_LEASE_REQUEST_V1_ERROR_EMPTY_LEASE,
+                            "empty lease request",
+                        )
+                        return true
+                    }
+                    vein.wl.post_event(r.new_obj_id, vein.proto.EV_WP_DRM_LEASE_V1_FINISHED, [], [])
+                    s.lease_requests.retain { lr => lr.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_DRM_LEASE_V1 {
+        if r.opcode == vein.proto.REQ_WP_DRM_LEASE_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

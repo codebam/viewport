@@ -1,0 +1,54 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/input_capture.rs`.
+/// Covers supported capability advertisement, fail-closed start/EIS without live shell,
+/// zone-boundary barrier validation, stale zone_set rejection, and crossing detection.
+namespace artery.tests
+
+test "input capture advertises keyboard and pointer and fails closed without shell" {
+    assert artery.services.INPUT_CAPTURE_IFACE == "org.freedesktop.impl.portal.InputCapture"
+    assert artery.services.IC_SUPPORTED_CAPS == (artery.services.IC_CAP_KEYBOARD | artery.services.IC_CAP_POINTER)
+
+    let dead_shell = artery.services.InputCaptureState.new(false)
+    let g = dead_shell.create_session("/s/1", "org.example.barrier")
+    assert g is .Ok(_)
+    let rc = dead_shell.start_session("/s/1", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS)
+    assert rc == artery.services.PORTAL_RESPONSE_FAILED
+    assert dead_shell.authorize_eis("/s/1") == .None
+}
+
+test "input capture validates barriers on zone edges and rejects stale zone_set" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let z: Vec<artery.services.CaptureZone> = [artery.services.CaptureZone {
+        width: 1920u32, height: 1080u32, x: 0i32, y: 0i32,
+    }]
+    let _ = ic.update_zones(z)
+    let zs = ic.zone_set
+    assert ic.create_session("/s/2", "org.example.synergy") is .Ok(_)
+    assert ic.start_session("/s/2", artery.services.IC_CAP_POINTER, artery.services.IC_SUPPORTED_CAPS) == artery.services.PORTAL_RESPONSE_SUCCESS
+
+    let candidates: Vec<artery.services.CaptureBarrier> = [
+        // Valid right-edge vertical barrier.
+        artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 },
+        // Invalid diagonal barrier.
+        artery.services.CaptureBarrier { id: 2u32, x1: 0i32, y1: 0i32, x2: 100i32, y2: 100i32 },
+        // Invalid interior barrier.
+        artery.services.CaptureBarrier { id: 3u32, x1: 500i32, y1: 0i32, x2: 500i32, y2: 1080i32 },
+    ]
+    let res = ic.set_barriers("/s/2", zs, candidates.view_of())
+    assert res is .Ok(_)
+    if res is .Ok(failed) {
+        assert failed.len() == 2
+        assert failed[0] == 2u32 && failed[1] == 3u32
+    }
+
+    // Stale zone_set is refused.
+    assert ic.set_barriers("/s/2", zs + 99u32, candidates.view_of()) is .Err(_)
+
+    // Crossing detection triggers on straddling motion only.
+    let edge = artery.services.CaptureBarrier { id: 1u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32 }
+    assert artery.services.barrier_crossed(edge, 1910.0, 500.0, 1925.0, 500.0)
+    assert !artery.services.barrier_crossed(edge, 1800.0, 500.0, 1910.0, 500.0)
+
+    // EIS handoff succeeds once started with live shell.
+    assert ic.authorize_eis("/s/2") == .Some(artery.services.IC_CAP_POINTER)
+}

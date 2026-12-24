@@ -1,0 +1,200 @@
+namespace vein.handlers
+
+// ext_workspace_manager_v1, ext_workspace_group_handle_v1, ext_workspace_handle_v1
+
+pub struct WorkspaceItem {
+    pub id: u64
+    pub name: str
+    pub group_id: u64
+    pub active: bool
+    pub urgent: bool
+    pub hidden: bool
+    pub handles: Vec<u64>
+}
+
+pub struct WorkspaceGroupItem {
+    pub id: u64
+    pub output_id: u64
+    pub handles: Vec<u64>
+}
+
+pub struct WorkspaceState {
+    pub next_id: u64
+    pub managers: Vec<u64>
+    pub groups: Vec<WorkspaceGroupItem>
+    pub workspaces: Vec<WorkspaceItem>
+    pub dirty: bool
+}
+
+pub fn WorkspaceState.new() -> WorkspaceState {
+    WorkspaceState {
+        next_id: 1u64,
+        managers: [],
+        groups: [],
+        workspaces: [],
+        dirty: false,
+    }
+}
+
+priv fn ws_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+pub fn WorkspaceState.create_group(mut s: WorkspaceState, output_id: u64) -> u64 {
+    let gid = s.next_id
+    s.next_id += 1u64
+    s.groups.push(WorkspaceGroupItem { id: gid, output_id, handles: [] })
+    gid
+}
+
+pub fn WorkspaceState.create_workspace(mut s: WorkspaceState, group_id: u64, name: str, active: bool) -> u64 {
+    let wid = s.next_id
+    s.next_id += 1u64
+    s.workspaces.push(WorkspaceItem {
+        id: wid,
+        name: name.clone(),
+        group_id,
+        active,
+        urgent: false,
+        hidden: false,
+        handles: [],
+    })
+    s.dirty = true
+    wid
+}
+
+pub fn WorkspaceState.send_snapshot(mut s: WorkspaceState, mgr_obj: u64, client_id: u64) needs { vein.VeinSys } {
+    for gi in 0..s.groups.len() {
+        let gh = vein.wl.create_server_resource(client_id, vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1, 1u32)
+        if gh == 0u64 { continue }
+        s.groups[gi].handles.push(gh)
+        vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE_GROUP, [vein.wl.RawArg.obj(gh)], [])
+        vein.wl.post_event(
+            gh,
+            vein.proto.EV_EXT_WORKSPACE_GROUP_HANDLE_V1_CAPABILITIES,
+            [vein.wl.RawArg.uint(vein.proto.ENUM_EXT_WORKSPACE_GROUP_HANDLE_V1_GROUP_CAPABILITIES_CREATE_WORKSPACE)],
+            [],
+        )
+    }
+
+    for wi in 0..s.workspaces.len() {
+        let wh = vein.wl.create_server_resource(client_id, vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1, 1u32)
+        if wh == 0u64 { continue }
+        s.workspaces[wi].handles.push(wh)
+        vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_WORKSPACE, [vein.wl.RawArg.obj(wh)], [])
+
+        let p_id: Vec<u8> = []
+        let ia = ws_push_str(mut p_id, "ws-${s.workspaces[wi].id}")
+        vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_ID, [ia], p_id.view_of())
+
+        let p_name: Vec<u8> = []
+        let na = ws_push_str(mut p_name, s.workspaces[wi].name)
+        vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_NAME, [na], p_name.view_of())
+
+        let state_bits: u32 = 0u32
+        if s.workspaces[wi].active { state_bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE }
+        if s.workspaces[wi].urgent { state_bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_URGENT }
+        if s.workspaces[wi].hidden { state_bits |= vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN }
+        vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_STATE, [vein.wl.RawArg.uint(state_bits)], [])
+
+        let caps = vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ACTIVATE
+            | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_DEACTIVATE
+            | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_ASSIGN
+            | vein.proto.ENUM_EXT_WORKSPACE_HANDLE_V1_WORKSPACE_CAPABILITIES_REMOVE
+        vein.wl.post_event(wh, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_CAPABILITIES, [vein.wl.RawArg.uint(caps)], [])
+    }
+
+    vein.wl.post_event(mgr_obj, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
+}
+
+pub fn WorkspaceState.handle_event(mut s: WorkspaceState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+
+    if r.kind == vein.wl.EV_GLOBAL_BIND && r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1 {
+        s.managers.push(r.obj_id)
+        s.send_snapshot(r.obj_id, r.client_id)
+        return true
+    }
+
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_COMMIT {
+            if s.dirty {
+                s.dirty = false
+                for m in s.managers {
+                    vein.wl.post_event(m, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_DONE, [], [])
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_MANAGER_V1_STOP {
+            s.managers.retain { m => m != r.obj_id }
+            vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_WORKSPACE_MANAGER_V1_FINISHED, [], [])
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_GROUP_HANDLE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_CREATE_WORKSPACE {
+            let name = ev.arg_str(0u64)
+            let gid: u64 = 0u64
+            for g in s.groups {
+                for h in g.handles {
+                    if h == r.obj_id { gid = g.id }
+                }
+            }
+            let _ = s.create_workspace(gid, name, false)
+        } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_GROUP_HANDLE_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_WORKSPACE_HANDLE_V1 {
+        for wi in 0..s.workspaces.len() {
+            let matched = false
+            for h in s.workspaces[wi].handles {
+                if h == r.obj_id { matched = true }
+            }
+            if !matched { continue }
+            if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ACTIVATE {
+                let gid = s.workspaces[wi].group_id
+                for j in 0..s.workspaces.len() {
+                    if s.workspaces[j].group_id == gid {
+                        s.workspaces[j].active = j == wi
+                    }
+                }
+                s.dirty = true
+            } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DEACTIVATE {
+                s.workspaces[wi].active = false
+                s.dirty = true
+            } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_ASSIGN {
+                let target_gh = r.args[0].obj_id
+                for g in s.groups {
+                    for h in g.handles {
+                        if h == target_gh {
+                            s.workspaces[wi].group_id = g.id
+                            s.dirty = true
+                        }
+                    }
+                }
+            } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_REMOVE {
+                vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_WORKSPACE_HANDLE_V1_REMOVED, [], [])
+                s.dirty = true
+            } else if r.opcode == vein.proto.REQ_EXT_WORKSPACE_HANDLE_V1_DESTROY {
+                vein.wl.destroy_resource(r.obj_id)
+            }
+            return true
+        }
+        return true
+    }
+
+    false
+}

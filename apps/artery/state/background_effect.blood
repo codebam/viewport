@@ -1,0 +1,59 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.background_effect
+
+pub const BLUR_DOWNSAMPLE: i32 = 4
+pub const BLUR_SOURCE_PADDING: i32 = 16
+pub const MAX_REGION_OPERATIONS: u64 = 256
+pub const MAX_RESOLVED_RECTS: u64 = 1024
+pub const MAX_REGION_WORK: u64 = 65536
+pub const MAX_BLUR_TEXTURE_DIMENSION: i32 = 4096
+pub const MAX_BLUR_TEXTURE_PIXELS: i64 = 4 * 1024 * 1024
+pub const INITIAL_BLUR_TEXTURE_BUDGET: i64 = 16 * 1024 * 1024
+pub const MAX_BACKGROUND_EFFECTS_PER_FRAME: u64 = 64
+
+/// Per-output GPU work budget for `ext-background-effect-v1` and shell glass blur.
+pub struct BackgroundEffectBudget {
+    pub remaining_effects: u64 = MAX_BACKGROUND_EFFECTS_PER_FRAME
+    pub remaining_texture_pixels: i64 = INITIAL_BLUR_TEXTURE_BUDGET
+}
+
+pub fn BackgroundEffectBudget.new() -> BackgroundEffectBudget {
+    BackgroundEffectBudget {}
+}
+
+/// Admit a blur rectangle if it stays within per-frame effect count and texture pixel budgets.
+pub fn BackgroundEffectBudget.admit(mut r#self: BackgroundEffectBudget, rect: artery.state.views.Rect) -> bool {
+    if r#self.remaining_effects == 0 || rect.is_empty() {
+        return false
+    }
+    let w = std.num.min(rect.width, MAX_BLUR_TEXTURE_DIMENSION)
+    let h = std.num.min(rect.height, MAX_BLUR_TEXTURE_DIMENSION)
+    let px = w.to_i64() * h.to_i64()
+    if px <= 0 || px > MAX_BLUR_TEXTURE_PIXELS || px > r#self.remaining_texture_pixels {
+        return false
+    }
+    r#self.remaining_effects -= 1
+    r#self.remaining_texture_pixels -= px
+    true
+}
+
+/// Requested blur region attached to a surface or shell overlay.
+pub struct BlurRequest {
+    pub rects: Vec<artery.state.views.Rect> = []
+    pub surface_id: u64 = 0
+    pub from_shell: bool = false
+    pub alpha: f32 = 1.0
+}
+
+pub fn clamp_blur_rects(raw: [artery.state.views.Rect], bounds: artery.state.views.Rect) -> Vec<artery.state.views.Rect> {
+    let out: Vec<artery.state.views.Rect> = []
+    let cap = std.num.min(raw.len(), MAX_RESOLVED_RECTS)
+    for i in 0..cap {
+        if raw[i].intersection(bounds) is .Some(clipped) {
+            if !clipped.is_empty() {
+                out.push(clipped)
+            }
+        }
+    }
+    out
+}

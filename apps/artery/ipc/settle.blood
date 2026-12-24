@@ -1,0 +1,20 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.ipc.settle
+
+/// Flush deferred work accumulated across a batch of coalesced `view.layout` requests:
+/// 1. Single `restack()` pass instead of one per window per animation frame.
+/// 2. Deferred pointer constraint refresh (`pointer_refresh_pending`) avoiding grab deadlocks.
+/// 3. Mark dirty for render when stacking changed.
+pub fn settle(mut state: artery.state.ArteryState) {
+    if state.restack_pending {
+        state.restack()
+    }
+    if state.input.constraints.pointer_refresh_pending || state.pointer_refresh_pending {
+        state.input.constraints.pointer_refresh_pending = false
+        state.pointer_refresh_pending = false
+        let (cx, cy) = state.input.constraints.clamp_pointer(state.input.pointer_x, state.input.pointer_y)
+        state.input.pointer_x = cx
+        state.input.pointer_y = cy
+        state.needs_render = true
+    }
+}

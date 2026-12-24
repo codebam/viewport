@@ -1,0 +1,540 @@
+namespace vein.compositor
+
+/// Coordinates wl_compositor, wl_subcompositor, wl_surface, wl_region,
+/// wp_viewporter, wp_fractional_scale_manager_v1, wp_alpha_modifier_v1,
+/// wp_content_type_manager_v1, wp_tearing_control_manager_v1,
+/// wp_fifo_manager_v1, and wp_commit_timing_manager_v1.
+pub struct CompositorState {
+    pub surfaces: Map<u64, SurfaceState>
+    pub regions: Map<u64, WlRegion>
+    pub subcompositor: SubcompositorState
+    pub blockers: CommitBlockerQueue
+    pub shm: ShmState
+    pub single_pixel: SinglePixelManager
+    pub presentation: PresentationState
+    pub dmabuf: vein.dmabuf.DmabufManager
+    pub syncobj: vein.dmabuf.SyncobjManager
+
+    // Auxiliary protocol object -> surface_id mappings
+    pub viewport_to_surface: Map<u64, u64>
+    pub surface_has_viewport: Map<u64, u64>
+    pub frac_scale_to_surface: Map<u64, u64>
+    pub alpha_to_surface: Map<u64, u64>
+    pub content_type_to_surface: Map<u64, u64>
+    pub tearing_to_surface: Map<u64, u64>
+    pub fifo_to_surface: Map<u64, u64>
+    pub commit_timer_to_surface: Map<u64, u64>
+}
+
+pub fn CompositorState.new(main_device: u64) -> CompositorState {
+    CompositorState {
+        surfaces: Map.new(),
+        regions: Map.new(),
+        subcompositor: SubcompositorState.new(),
+        blockers: CommitBlockerQueue.new(),
+        shm: ShmState.new(),
+        single_pixel: SinglePixelManager.new(),
+        presentation: PresentationState.new(),
+        dmabuf: vein.dmabuf.DmabufManager.new(main_device),
+        syncobj: vein.dmabuf.SyncobjManager.new(),
+        viewport_to_surface: Map.new(),
+        surface_has_viewport: Map.new(),
+        frac_scale_to_surface: Map.new(),
+        alpha_to_surface: Map.new(),
+        content_type_to_surface: Map.new(),
+        tearing_to_surface: Map.new(),
+        fifo_to_surface: Map.new(),
+        commit_timer_to_surface: Map.new(),
+    }
+}
+
+pub fn CompositorState.get_surface_view(c: CompositorState, surface_id: u64) -> Option<view SurfaceState> {
+    c.surfaces.get_view(surface_id)
+}
+
+pub fn CompositorState.promote_cleared_commits(mut c: CompositorState, cleared_surface_ids: [u64]) {
+    for surf_id in cleared_surface_ids {
+        if c.surfaces.remove(surf_id) is .Some(surf) {
+            let _promoted = surf.apply_cached()
+            let sync_kids = c.subcompositor.apply_parent_commit(surf_id)
+            c.surfaces.insert(surf_id, move surf)
+            for kid_id in sync_kids {
+                if c.surfaces.remove(kid_id) is .Some(kid) {
+                    let _k = kid.apply_cached()
+                    c.surfaces.insert(kid_id, move kid)
+                }
+            }
+        }
+    }
+}
+
+pub fn CompositorState.commit_surface(mut c: CompositorState, surface_id: u64, now_ns: u64) -> bool {
+    let .Some(surf) = c.surfaces.remove(surface_id) else {
+        return false
+    }
+
+    let is_sync = c.subcompositor.is_effectively_sync(surface_id)
+
+    // Gather commit blockers from pending wp-fifo-v1, wp-commit-timing-v1, syncobj state
+    let new_blockers: Vec<BlockerKind> = []
+    if surf.pending.fifo_wait_barrier {
+        new_blockers.push(BlockerKind.FifoBarrier { surface_id })
+    }
+    if surf.pending.commit_target_ns is .Some(target_ns) {
+        if now_ns < target_ns {
+            new_blockers.push(BlockerKind.CommitTiming { target_ns })
+        }
+    }
+    if surf.pending.has_acquire_point {
+        let sp = vein.dmabuf.SyncPoint {
+            timeline_id: surf.pending.acquire_timeline_id,
+            point: surf.pending.acquire_point,
+        }
+        if !c.syncobj.is_point_signaled(sp) {
+            new_blockers.push(BlockerKind.SyncobjAcquire {
+                timeline_id: sp.timeline_id,
+                point: sp.point,
+            })
+        }
+    }
+
+    let has_blocker = !new_blockers.is_empty() || c.blockers.is_surface_blocked(surface_id)
+    if is_sync || has_blocker {
+        surf.stage_to_cached()
+        if !new_blockers.is_empty() {
+            let _seq = c.blockers.enqueue_blocked(surface_id, move new_blockers)
+        }
+        c.surfaces.insert(surface_id, move surf)
+        return false
+    }
+
+    surf.commit_direct()
+    let sync_kids = c.subcompositor.apply_parent_commit(surface_id)
+    c.surfaces.insert(surface_id, move surf)
+    for kid_id in sync_kids {
+        if c.surfaces.remove(kid_id) is .Some(kid) {
+            let _k = kid.apply_cached()
+            c.surfaces.insert(kid_id, move kid)
+        }
+    }
+    true
+}
+
+pub fn CompositorState.tick_barriers(mut c: CompositorState, now_ns: u64, is_frame: bool) -> Vec<u64> {
+    let cleared = if is_frame {
+        c.blockers.release_frame_barriers(now_ns)
+    } else {
+        c.blockers.release_time_barriers(now_ns)
+    }
+    c.promote_cleared_commits(cleared.view_of())
+    cleared
+}
+
+pub fn CompositorState.send_preferred_fractional_scale(c: CompositorState, frac_obj_id: u64, scale_120: u32) needs { vein.VeinSys } {
+    let args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.uint(scale_120)]
+    vein.wl.post_event(frac_obj_id, vein.proto.EV_WP_FRACTIONAL_SCALE_V1_PREFERRED_SCALE, args, [])
+}
+
+pub fn CompositorState.handle_request(
+    mut c: CompositorState,
+    ev: vein.wl.WlEvent,
+    now_ns: u64,
+    dmabuf_table_fd: i32,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+
+    // Delegate buffer manager / presentation / dmabuf / syncobj
+    if c.single_pixel.handle_request(ev) { return true }
+    if c.dmabuf.handle_request(ev, dmabuf_table_fd) { return true }
+    if c.syncobj.handle_request(ev) { return true }
+
+    if r.iface_idx == vein.proto.IFACE_WL_COMPOSITOR {
+        if r.opcode == vein.proto.REQ_WL_COMPOSITOR_CREATE_SURFACE {
+            if r.new_obj_id != 0u64 {
+                c.surfaces.insert(r.new_obj_id, SurfaceState.new(r.new_obj_id, r.client_id))
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_COMPOSITOR_CREATE_REGION {
+            if r.new_obj_id != 0u64 {
+                c.regions.insert(r.new_obj_id, WlRegion.new())
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_COMPOSITOR_RELEASE {
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_REGION {
+        if r.opcode == vein.proto.REQ_WL_REGION_DESTROY {
+            let _ = c.regions.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_REGION_ADD {
+            if c.regions.remove(r.obj_id) is .Some(reg) {
+                reg.add(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i)
+                c.regions.insert(r.obj_id, move reg)
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_REGION_SUBTRACT {
+            if c.regions.remove(r.obj_id) is .Some(reg) {
+                reg.subtract(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i)
+                c.regions.insert(r.obj_id, move reg)
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_SURFACE {
+        return handle_surface_request(mut c, r, now_ns)
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_SUBCOMPOSITOR {
+        if r.opcode == vein.proto.REQ_WL_SUBCOMPOSITOR_GET_SUBSURFACE {
+            let sub_obj = r.new_obj_id
+            let surf_id = r.args[1].obj_id
+            let parent_id = r.args[2].obj_id
+            if !c.subcompositor.add_subsurface(sub_obj, surf_id, parent_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                    "invalid subsurface relationship",
+                )
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_SUBCOMPOSITOR_DESTROY {
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_SUBSURFACE {
+        if r.opcode == vein.proto.REQ_WL_SUBSURFACE_DESTROY {
+            c.subcompositor.remove_subsurface_obj(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_SUBSURFACE_SET_POSITION {
+            c.subcompositor.set_position(r.obj_id, r.args[0].i, r.args[1].i)
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_SUBSURFACE_PLACE_ABOVE {
+            let _ = c.subcompositor.place_above(r.obj_id, r.args[0].obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_SUBSURFACE_PLACE_BELOW {
+            let _ = c.subcompositor.place_below(r.obj_id, r.args[0].obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_SUBSURFACE_SET_SYNC {
+            c.subcompositor.set_mode(r.obj_id, .Sync)
+            return true
+        } else if r.opcode == vein.proto.REQ_WL_SUBSURFACE_SET_DESYNC {
+            c.subcompositor.set_mode(r.obj_id, .Desync)
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_VIEWPORTER {
+        if r.opcode == vein.proto.REQ_WP_VIEWPORTER_GET_VIEWPORT {
+            let surf_id = r.args[1].obj_id
+            if c.surface_has_viewport.contains(surf_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS,
+                    "viewport already exists for surface",
+                )
+            } else {
+                c.viewport_to_surface.insert(r.new_obj_id, surf_id)
+                c.surface_has_viewport.insert(surf_id, r.new_obj_id)
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_VIEWPORTER_DESTROY {
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_VIEWPORT {
+        if r.opcode == vein.proto.REQ_WP_VIEWPORT_DESTROY {
+            if c.viewport_to_surface.remove(r.obj_id) is .Some(surf_id) {
+                let _ = c.surface_has_viewport.remove(surf_id)
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_VIEWPORT_SET_SOURCE {
+            if c.viewport_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    let x = fixed_to_f64(r.args[0].fixed_raw)
+                    let y = fixed_to_f64(r.args[1].fixed_raw)
+                    let w = fixed_to_f64(r.args[2].fixed_raw)
+                    let h = fixed_to_f64(r.args[3].fixed_raw)
+                    if x < 0.0 && y < 0.0 && w < 0.0 && h < 0.0 {
+                        surf.pending.viewport_src = .None
+                    } else {
+                        surf.pending.viewport_src = .Some(vein.util.RectF64.new(x, y, w, h))
+                    }
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_VIEWPORT_SET_DESTINATION {
+            if c.viewport_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    let w = r.args[0].i
+                    let h = r.args[1].i
+                    if w == -1i32 && h == -1i32 {
+                        surf.pending.viewport_dst = .None
+                    } else {
+                        surf.pending.viewport_dst = .Some(vein.util.SizeI32.new(w, h))
+                    }
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_FRACTIONAL_SCALE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_FRACTIONAL_SCALE_MANAGER_V1_GET_FRACTIONAL_SCALE {
+            c.frac_scale_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_FRACTIONAL_SCALE_MANAGER_V1_DESTROY
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_FRACTIONAL_SCALE_V1 {
+        if r.opcode == vein.proto.REQ_WP_FRACTIONAL_SCALE_V1_DESTROY {
+            let _ = c.frac_scale_to_surface.remove(r.obj_id)
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_ALPHA_MODIFIER_V1 {
+        if r.opcode == vein.proto.REQ_WP_ALPHA_MODIFIER_V1_GET_SURFACE {
+            c.alpha_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_ALPHA_MODIFIER_V1_DESTROY
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_ALPHA_MODIFIER_SURFACE_V1 {
+        if r.opcode == vein.proto.REQ_WP_ALPHA_MODIFIER_SURFACE_V1_DESTROY {
+            let _ = c.alpha_to_surface.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_ALPHA_MODIFIER_SURFACE_V1_SET_MULTIPLIER {
+            if c.alpha_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    surf.pending.alpha_modifier = r.args[0].u
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_CONTENT_TYPE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_CONTENT_TYPE_MANAGER_V1_GET_SURFACE_CONTENT_TYPE {
+            c.content_type_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_CONTENT_TYPE_MANAGER_V1_DESTROY
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_CONTENT_TYPE_V1 {
+        if r.opcode == vein.proto.REQ_WP_CONTENT_TYPE_V1_DESTROY {
+            let _ = c.content_type_to_surface.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_CONTENT_TYPE_V1_SET_CONTENT_TYPE {
+            if c.content_type_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    surf.pending.content_type = ContentType.from_wl(r.args[0].u)
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_TEARING_CONTROL_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_TEARING_CONTROL_MANAGER_V1_GET_TEARING_CONTROL {
+            c.tearing_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_TEARING_CONTROL_MANAGER_V1_DESTROY
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_TEARING_CONTROL_V1 {
+        if r.opcode == vein.proto.REQ_WP_TEARING_CONTROL_V1_DESTROY {
+            let _ = c.tearing_to_surface.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_TEARING_CONTROL_V1_SET_PRESENTATION_HINT {
+            if c.tearing_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    surf.pending.tearing_control = TearingHint.from_wl(r.args[0].u)
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_FIFO_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_FIFO_MANAGER_V1_GET_FIFO {
+            c.fifo_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_FIFO_MANAGER_V1_DESTROY
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_FIFO_V1 {
+        if r.opcode == vein.proto.REQ_WP_FIFO_V1_DESTROY {
+            let _ = c.fifo_to_surface.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_FIFO_V1_SET_BARRIER {
+            if c.fifo_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    surf.pending.fifo_set_barrier = true
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_FIFO_V1_WAIT_BARRIER {
+            if c.fifo_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    surf.pending.fifo_wait_barrier = true
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_COMMIT_TIMING_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_COMMIT_TIMING_MANAGER_V1_GET_TIMER {
+            c.commit_timer_to_surface.insert(r.new_obj_id, r.args[1].obj_id)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_COMMIT_TIMING_MANAGER_V1_DESTROY
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_COMMIT_TIMER_V1 {
+        if r.opcode == vein.proto.REQ_WP_COMMIT_TIMER_V1_DESTROY {
+            let _ = c.commit_timer_to_surface.remove(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_COMMIT_TIMER_V1_SET_TIMESTAMP {
+            if c.commit_timer_to_surface.get_cloned(r.obj_id) is .Some(surf_id) {
+                if c.surfaces.remove(surf_id) is .Some(surf) {
+                    let target = vein.util.MonotonicTime.from_sec_nsec(r.args[0].u, r.args[1].u, r.args[2].u)
+                    surf.pending.commit_target_ns = .Some(target.as_ns())
+                    c.surfaces.insert(surf_id, move surf)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_PRESENTATION {
+        if r.opcode == vein.proto.REQ_WP_PRESENTATION_FEEDBACK {
+            let surf_id = r.args[0].obj_id
+            let fb_id = r.new_obj_id
+            let seq: u64 = 0u64
+            if c.surfaces.get_view(surf_id) is .Some(surf) {
+                seq = surf.commit_seq
+            }
+            c.presentation.queue_feedback(fb_id, surf_id, r.client_id, seq)
+            return true
+        }
+        return r.opcode == vein.proto.REQ_WP_PRESENTATION_DESTROY
+    }
+
+    false
+}
+
+priv fn handle_surface_request(mut c: CompositorState, r: vein.wl.RawEvent, now_ns: u64) -> bool {
+    if r.opcode == vein.proto.REQ_WL_SURFACE_DESTROY {
+        let _ = c.surfaces.remove(r.obj_id)
+        return true
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_COMMIT {
+        // Pull any pending syncobj acquire/release points into surface pending attrs
+        let (acq, rel) = c.syncobj.take_surface_points(r.obj_id)
+        if c.surfaces.remove(r.obj_id) is .Some(surf) {
+            if acq is .Some(sp) {
+                surf.pending.acquire_timeline_id = sp.timeline_id
+                surf.pending.acquire_point = sp.point
+                surf.pending.has_acquire_point = true
+            }
+            if rel is .Some(sp) {
+                surf.pending.release_timeline_id = sp.timeline_id
+                surf.pending.release_point = sp.point
+                surf.pending.has_release_point = true
+            }
+            c.surfaces.insert(r.obj_id, move surf)
+        }
+        let _committed = c.commit_surface(r.obj_id, now_ns)
+        return true
+    }
+
+    let .Some(surf) = c.surfaces.remove(r.obj_id) else {
+        return true
+    }
+
+    if r.opcode == vein.proto.REQ_WL_SURFACE_ATTACH {
+        let buf_id = r.args[0].obj_id
+        surf.pending.has_buffer_update = true
+        surf.pending.attach_dx = r.args[1].i
+        surf.pending.attach_dy = r.args[2].i
+        if buf_id == 0u64 {
+            surf.pending.buffer = .None
+            surf.pending.buffer_size = vein.util.SizeI32.zero()
+        } else if c.single_pixel.get_color(buf_id) is .Some(color) {
+            surf.pending.buffer = AttachedBuffer.SinglePixel { buffer_obj_id: buf_id, color }
+            surf.pending.buffer_size = vein.util.SizeI32.new(1i32, 1i32)
+        } else if c.dmabuf.get_buffer_view(buf_id) is .Some(db) {
+            surf.pending.buffer = AttachedBuffer.Dmabuf { buffer_obj_id: buf_id }
+            surf.pending.buffer_size = vein.util.SizeI32.new(db.width, db.height)
+        } else {
+            surf.pending.buffer = AttachedBuffer.Shm { buffer_obj_id: buf_id }
+        }
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_DAMAGE {
+        surf.pending.surface_damage.push(vein.util.RectI32.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i))
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_DAMAGE_BUFFER {
+        surf.pending.buffer_damage.push(vein.util.RectI32.new(r.args[0].i, r.args[1].i, r.args[2].i, r.args[3].i))
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_FRAME {
+        if r.new_obj_id != 0u64 {
+            surf.pending.frame_callbacks.push(r.new_obj_id)
+        }
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_SET_OPAQUE_REGION {
+        let reg_id = r.args[0].obj_id
+        if reg_id == 0u64 {
+            surf.pending.opaque_region = .None
+        } else if c.regions.get_view(reg_id) is .Some(reg) {
+            surf.pending.opaque_region = .Some(reg.clone_region())
+        }
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_SET_INPUT_REGION {
+        let reg_id = r.args[0].obj_id
+        if reg_id == 0u64 {
+            surf.pending.input_region = .None
+        } else if c.regions.get_view(reg_id) is .Some(reg) {
+            surf.pending.input_region = .Some(reg.clone_region())
+        }
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_SET_BUFFER_TRANSFORM {
+        if vein.util.Transform.from_wl(r.args[0].u) is .Some(t) {
+            surf.pending.buffer_transform = t
+        }
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_SET_BUFFER_SCALE {
+        surf.pending.buffer_scale = std.num.max(r.args[0].i, 1i32)
+    } else if r.opcode == vein.proto.REQ_WL_SURFACE_OFFSET {
+        surf.pending.attach_dx = r.args[0].i
+        surf.pending.attach_dy = r.args[1].i
+    }
+
+    c.surfaces.insert(r.obj_id, move surf)
+    true
+}
+
+priv fn fixed_to_f64(raw: i32) -> f64 {
+    raw.to_f64() / 256.0
+}

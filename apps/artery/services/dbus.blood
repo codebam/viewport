@@ -1,0 +1,601 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Safe typed D-Bus wrapper, TLV value codec, and session-bus ownership policy.
+namespace artery.services
+
+pub const BUS_SESSION: i32 = 0
+pub const BUS_SYSTEM: i32 = 1
+pub const BUS_PRIVATE: i32 = 2
+
+pub const NAME_FLAG_ALLOW_REPLACEMENT: u32 = 1
+pub const NAME_FLAG_REPLACE_EXISTING: u32 = 2
+pub const NAME_FLAG_DO_NOT_QUEUE: u32 = 4
+
+pub const NAME_REPLY_PRIMARY_OWNER: i32 = 1
+pub const NAME_REPLY_IN_QUEUE: i32 = 2
+pub const NAME_REPLY_EXISTS: i32 = 3
+pub const NAME_REPLY_ALREADY_OWNER: i32 = 4
+
+pub const EVENT_NONE: u32 = 0
+pub const EVENT_METHOD_CALL: u32 = 1
+pub const EVENT_SIGNAL: u32 = 2
+pub const EVENT_REPLY: u32 = 3
+pub const EVENT_ERROR: u32 = 4
+pub const EVENT_DISCONNECT: u32 = 5
+
+pub const TAG_INVALID: u8 = 0
+pub const TAG_BYTE: u8 = 1
+pub const TAG_BOOL: u8 = 2
+pub const TAG_I16: u8 = 3
+pub const TAG_U16: u8 = 4
+pub const TAG_I32: u8 = 5
+pub const TAG_U32: u8 = 6
+pub const TAG_I64: u8 = 7
+pub const TAG_U64: u8 = 8
+pub const TAG_F64: u8 = 9
+pub const TAG_STR: u8 = 10
+pub const TAG_PATH: u8 = 11
+pub const TAG_SIG: u8 = 12
+pub const TAG_UNIX_FD: u8 = 13
+pub const TAG_VARIANT: u8 = 14
+pub const TAG_ARRAY: u8 = 15
+pub const TAG_STRUCT: u8 = 16
+pub const TAG_DICT: u8 = 17
+
+pub const MAX_BODY_BYTES: u64 = 65536
+pub const DEFAULT_CALL_TIMEOUT_MS: i32 = 15000
+pub const SHORT_CALL_TIMEOUT_MS: i32 = 4000
+pub const A11Y_CALL_TIMEOUT_MS: i32 = 2000
+
+/// Flags used for every well-known name claim: queue when occupied and allow
+/// replacement, never steal an active owner with REPLACE_EXISTING or drop out
+/// with DO_NOT_QUEUE.
+pub fn name_flags() -> u32 {
+    NAME_FLAG_ALLOW_REPLACEMENT
+}
+
+/// Whether this instance is allowed to claim session-wide D-Bus names.
+/// Non-session compositors (headless/nested) may claim only on private buses.
+pub fn may_claim(session_compositor: bool, bus_address: str) -> bool {
+    session_compositor || !is_session_bus(bus_address)
+}
+
+/// True when `bus_address` points at logind's login session socket `/run/user/<uid>/bus`.
+pub fn is_session_bus(bus_address: str) -> bool {
+    let idx = try { bus_address.find("path=")? } catch { NotFound { .. } => return false }
+    let after: view str = bus_address[idx + 5..]
+    let end = try { after.find(",")? } catch { NotFound { .. } => after.len() }
+    let path: view str = after[..end]
+    path.starts_with("/run/user/") && path.ends_with("/bus")
+}
+
+/// Resolve the effective session bus address from env vars and euid fallback.
+pub fn session_bus_address_from(
+    dbus_session_bus_address: Option<str>,
+    xdg_runtime_dir: Option<str>,
+    euid: u32,
+) -> str {
+    if dbus_session_bus_address is .Some(addr) && !addr.is_empty() {
+        return addr.clone()
+    }
+    let runtime = if xdg_runtime_dir is .Some(dir) && !dir.is_empty() {
+        dir.clone()
+    } else {
+        "/run/user/$euid"
+    }
+    "unix:path=$runtime/bus"
+}
+
+/// Extract a NUL-terminated UTF-8 string from a fixed `[u8; 256]` C buffer.
+pub fn cbuf_to_str(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    std.text.from_utf8_lossy(buf[..n])
+}
+
+/// Decoded D-Bus message header + TLV body returned from `poll_event` or `call`.
+pub struct DbusMessage {
+    pub kind: u32
+    pub serial: u32
+    pub reply_serial: u32
+    pub sender: str
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub error_name: str
+    pub body: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+pub fn DbusMessage.from_raw(raw: DbusEventRaw, body_buf: [u8]) -> DbusMessage {
+    let blen = raw.body_len.to_u64()
+    let clamped = if blen > body_buf.len() { body_buf.len() } else { blen }
+    let body = body_buf[..clamped].to_vec()
+    let fds: Vec<i32> = []
+    let fcnt = raw.fd_count.to_u64()
+    let fmax = if fcnt > 16 { 16 } else { fcnt }
+    for i in 0..fmax {
+        fds.push(raw.fds[i])
+    }
+    DbusMessage {
+        kind: raw.kind,
+        serial: raw.serial,
+        reply_serial: raw.reply_serial,
+        sender: cbuf_to_str(raw.sender),
+        path: cbuf_to_str(raw.path),
+        iface: cbuf_to_str(raw.iface),
+        member: cbuf_to_str(raw.member),
+        error_name: cbuf_to_str(raw.error_name),
+        body,
+        fds,
+    }
+}
+
+/// TLV encoder matching `apps/artery/c/artery_dbus.h`.
+pub struct TlvEncoder {
+    pub buf: std.bytes.Bytes
+    pub arg_count: u32
+    pub fds: Vec<i32>
+}
+
+pub fn TlvEncoder.new() -> TlvEncoder {
+    TlvEncoder {
+        buf: std.bytes.Bytes.new(),
+        arg_count: 0,
+        fds: [],
+    }
+}
+
+pub fn TlvEncoder.push_byte(mut e: TlvEncoder, v: u8) {
+    e.buf.push_byte(TAG_BYTE)
+    e.buf.push_byte(v)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_bool(mut e: TlvEncoder, v: bool) {
+    e.buf.push_byte(TAG_BOOL)
+    e.buf.push_byte(if v { 1 } else { 0 })
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_i16(mut e: TlvEncoder, v: i16) {
+    e.buf.push_byte(TAG_I16)
+    e.buf.push_u16_le(v.to_u16())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_u16(mut e: TlvEncoder, v: u16) {
+    e.buf.push_byte(TAG_U16)
+    e.buf.push_u16_le(v)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_i32(mut e: TlvEncoder, v: i32) {
+    e.buf.push_byte(TAG_I32)
+    e.buf.push_u32_le(v.to_u32())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_u32(mut e: TlvEncoder, v: u32) {
+    e.buf.push_byte(TAG_U32)
+    e.buf.push_u32_le(v)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_i64(mut e: TlvEncoder, v: i64) {
+    e.buf.push_byte(TAG_I64)
+    e.buf.push_u64_le(v.to_u64())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_u64(mut e: TlvEncoder, v: u64) {
+    e.buf.push_byte(TAG_U64)
+    e.buf.push_u64_le(v)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_f64(mut e: TlvEncoder, v: f64) {
+    e.buf.push_byte(TAG_F64)
+    e.buf.push_u64_le(v.to_bits())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_str(mut e: TlvEncoder, s: str) {
+    e.buf.push_byte(TAG_STR)
+    e.buf.push_u32_le(s.len().to_u32())
+    e.buf.push_str(s)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_path(mut e: TlvEncoder, p: str) {
+    e.buf.push_byte(TAG_PATH)
+    e.buf.push_u32_le(p.len().to_u32())
+    e.buf.push_str(p)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_sig(mut e: TlvEncoder, sig: str) {
+    e.buf.push_byte(TAG_SIG)
+    e.buf.push_u32_le(sig.len().to_u32())
+    e.buf.push_str(sig)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_unix_fd(mut e: TlvEncoder, fd: i32) {
+    let idx = e.fds.len().to_u32()
+    e.fds.push(fd)
+    e.buf.push_byte(TAG_UNIX_FD)
+    e.buf.push_u32_le(idx)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_variant_str(mut e: TlvEncoder, s: str) {
+    e.buf.push_byte(TAG_VARIANT)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("s")
+    e.buf.push_byte(TAG_STR)
+    e.buf.push_u32_le(s.len().to_u32())
+    e.buf.push_str(s)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_variant_u32(mut e: TlvEncoder, v: u32) {
+    e.buf.push_byte(TAG_VARIANT)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("u")
+    e.buf.push_byte(TAG_U32)
+    e.buf.push_u32_le(v)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_variant_i32(mut e: TlvEncoder, v: i32) {
+    e.buf.push_byte(TAG_VARIANT)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("i")
+    e.buf.push_byte(TAG_I32)
+    e.buf.push_u32_le(v.to_u32())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_variant_bool(mut e: TlvEncoder, v: bool) {
+    e.buf.push_byte(TAG_VARIANT)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("b")
+    e.buf.push_byte(TAG_BOOL)
+    e.buf.push_byte(if v { 1 } else { 0 })
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_variant_f64(mut e: TlvEncoder, v: f64) {
+    e.buf.push_byte(TAG_VARIANT)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("d")
+    e.buf.push_byte(TAG_F64)
+    e.buf.push_u64_le(v.to_bits())
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_empty_array(mut e: TlvEncoder, elem_sig: str) {
+    e.buf.push_byte(TAG_ARRAY)
+    e.buf.push_u32_le(elem_sig.len().to_u32())
+    e.buf.push_str(elem_sig)
+    e.buf.push_u32_le(0)
+    e.arg_count += 1
+}
+
+pub fn TlvEncoder.push_str_array(mut e: TlvEncoder, items: [str]) {
+    e.buf.push_byte(TAG_ARRAY)
+    e.buf.push_u32_le(1)
+    e.buf.push_str("s")
+    e.buf.push_u32_le(items.len().to_u32())
+    for s in items {
+        e.buf.push_byte(TAG_STR)
+        e.buf.push_u32_le(s.len().to_u32())
+        e.buf.push_str(s)
+    }
+    e.arg_count += 1
+}
+
+/// Cursor-based TLV decoder matching `apps/artery/c/artery_dbus.h`.
+pub struct TlvDecoder {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+pub fn TlvDecoder.new(move data: Vec<u8>) -> TlvDecoder {
+    TlvDecoder { data, pos: 0 }
+}
+
+pub fn TlvDecoder.remaining(d: TlvDecoder) -> u64 {
+    if d.pos >= d.data.len() { 0 } else { d.data.len() - d.pos }
+}
+
+pub fn TlvDecoder.peek_tag(d: TlvDecoder) -> u8 {
+    if d.pos >= d.data.len() { TAG_INVALID } else { d.data[d.pos] }
+}
+
+pub fn TlvDecoder.read_u8(mut d: TlvDecoder) -> u8 fails { std.Malformed } {
+    if d.remaining() < 1 { fail std.Malformed { at: d.pos } }
+    let v = d.data[d.pos]
+    d.pos += 1
+    v
+}
+
+pub fn TlvDecoder.read_u16_le(mut d: TlvDecoder) -> u16 fails { std.Malformed } {
+    if d.remaining() < 2 { fail std.Malformed { at: d.pos } }
+    let b0 = d.data[d.pos].to_u16()
+    let b1 = d.data[d.pos + 1].to_u16()
+    d.pos += 2
+    b0 | (b1 << 8)
+}
+
+pub fn TlvDecoder.read_u32_le(mut d: TlvDecoder) -> u32 fails { std.Malformed } {
+    if d.remaining() < 4 { fail std.Malformed { at: d.pos } }
+    let b0 = d.data[d.pos].to_u32()
+    let b1 = d.data[d.pos + 1].to_u32()
+    let b2 = d.data[d.pos + 2].to_u32()
+    let b3 = d.data[d.pos + 3].to_u32()
+    d.pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn TlvDecoder.read_u64_le(mut d: TlvDecoder) -> u64 fails { std.Malformed } {
+    let lo = d.read_u32_le()?.to_u64()
+    let hi = d.read_u32_le()?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn TlvDecoder.read_raw_str(mut d: TlvDecoder) -> str fails { std.Malformed } {
+    let n = d.read_u32_le()?.to_u64()
+    if d.remaining() < n { fail std.Malformed { at: d.pos } }
+    let start = d.pos
+    d.pos += n
+    std.text.from_utf8_lossy(d.data.view_of()[start..d.pos])
+}
+
+pub fn TlvDecoder.read_str(mut d: TlvDecoder) -> str fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_STR && tag != TAG_PATH && tag != TAG_SIG {
+        fail std.Malformed { at: d.pos }
+    }
+    d.read_raw_str()?
+}
+
+pub fn TlvDecoder.read_bool(mut d: TlvDecoder) -> bool fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_BOOL { fail std.Malformed { at: d.pos } }
+    d.read_u8()? != 0
+}
+
+pub fn TlvDecoder.read_u32(mut d: TlvDecoder) -> u32 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_U32 && tag != TAG_I32 && tag != TAG_UNIX_FD {
+        fail std.Malformed { at: d.pos }
+    }
+    d.read_u32_le()?
+}
+
+pub fn TlvDecoder.read_i32(mut d: TlvDecoder) -> i32 fails { std.Malformed } {
+    d.read_u32()?.to_i32()
+}
+
+pub fn TlvDecoder.read_f64(mut d: TlvDecoder) -> f64 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_F64 { fail std.Malformed { at: d.pos } }
+    let bits = d.read_u64_le()?
+    std.f64.from_bits(bits)
+}
+
+pub fn TlvDecoder.enter_variant(mut d: TlvDecoder) -> str fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_VARIANT { fail std.Malformed { at: d.pos } }
+    d.read_raw_str()?
+}
+
+pub fn TlvDecoder.enter_array(mut d: TlvDecoder) -> (str, u32) fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_ARRAY { fail std.Malformed { at: d.pos } }
+    let sig = d.read_raw_str()?
+    let count = d.read_u32_le()?
+    (sig, count)
+}
+
+pub fn TlvDecoder.enter_struct(mut d: TlvDecoder) -> u32 fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_STRUCT { fail std.Malformed { at: d.pos } }
+    d.read_u32_le()?
+}
+
+pub fn TlvDecoder.enter_dict(mut d: TlvDecoder) fails { std.Malformed } {
+    let tag = d.read_u8()?
+    if tag != TAG_DICT { fail std.Malformed { at: d.pos } }
+}
+
+/// D-Bus connection wrapper over `ArteryDbusSys`.
+pub struct DbusConn {
+    pub handle: DbusHandle
+}
+pub struct DbusError {
+    pub message: str
+}
+
+pub fn DbusConn.open_session() -> DbusConn needs { ArteryDbusSys } fails { DbusError } {
+    let err: [u8; 256] = [0; 256]
+    let h = ArteryDbusSys.open(BUS_SESSION, mut err, std.ffi.CSize.from_u64(256))
+    if h.is_null() {
+        fail DbusError { message: cbuf_to_str(err) }
+    }
+    DbusConn { handle: h }
+}
+
+pub fn DbusConn.open_system() -> DbusConn needs { ArteryDbusSys } fails { DbusError } {
+    let err: [u8; 256] = [0; 256]
+    let h = ArteryDbusSys.open(BUS_SYSTEM, mut err, std.ffi.CSize.from_u64(256))
+    if h.is_null() {
+        fail DbusError { message: cbuf_to_str(err) }
+    }
+    DbusConn { handle: h }
+}
+
+pub fn DbusConn.open_private(address: str) -> DbusConn needs { ArteryDbusSys, std.mem.Arena } fails { DbusError, std.Malformed } {
+    let err: [u8; 256] = [0; 256]
+    let caddr = std.ffi.CStr.from_str(address)?
+    let h = ArteryDbusSys.open_private(caddr, mut err, std.ffi.CSize.from_u64(256))
+    if h.is_null() {
+        fail DbusError { message: cbuf_to_str(err) }
+    }
+    DbusConn { handle: h }
+}
+
+pub fn DbusConn.close(mut c: DbusConn) needs { ArteryDbusSys } {
+    if !c.handle.is_null() {
+        ArteryDbusSys.close(c.handle)
+        c.handle = DbusHandle.null()
+    }
+}
+
+pub fn DbusConn.event_fd(c: DbusConn) -> i32 needs { ArteryDbusSys } {
+    ArteryDbusSys.event_fd(c.handle)
+}
+
+pub fn DbusConn.unique_name(c: DbusConn) -> str needs { ArteryDbusSys } {
+    let out: [u8; 256] = [0; 256]
+    let n = ArteryDbusSys.unique_name(c.handle, mut out, std.ffi.CSize.from_u64(256))
+    if n <= 0 { "" } else { cbuf_to_str(out) }
+}
+
+pub fn DbusConn.request_name(c: DbusConn, name: str, flags: u32) -> i32 needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let cname = std.ffi.CStr.from_str(name)?
+    ArteryDbusSys.request_name(c.handle, cname, flags)
+}
+
+pub fn DbusConn.release_name(c: DbusConn, name: str) -> i32 needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let cname = std.ffi.CStr.from_str(name)?
+    ArteryDbusSys.release_name(c.handle, cname)
+}
+
+pub fn DbusConn.add_match(c: DbusConn, rule: str) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let crule = std.ffi.CStr.from_str(rule)?
+    ArteryDbusSys.add_match(c.handle, crule) == 0
+}
+
+pub fn DbusConn.dispatch(c: DbusConn, timeout_ms: i32) -> i32 needs { ArteryDbusSys } {
+    ArteryDbusSys.dispatch(c.handle, timeout_ms)
+}
+
+pub fn DbusConn.poll_event(c: DbusConn) -> Option<DbusMessage> needs { ArteryDbusSys } {
+    let ev = DbusEventRaw.empty()
+    let body: Vec<u8> = Vec.filled(MAX_BODY_BYTES, 0)
+    let rc = ArteryDbusSys.poll_event(
+        c.handle,
+        mut ev,
+        mut body.view_of_mut(),
+        std.ffi.CSize.from_u64(MAX_BODY_BYTES),
+    )
+    if rc == 1 {
+        .Some(DbusMessage.from_raw(ev, body.view_of()))
+    } else {
+        .None
+    }
+}
+
+pub fn DbusConn.call(
+    c: DbusConn,
+    dest: str,
+    path: str,
+    iface: str,
+    method: str,
+    args: TlvEncoder,
+    timeout_ms: i32,
+) -> DbusMessage needs { ArteryDbusSys, std.mem.Arena } fails { DbusError, std.Malformed } {
+    let cdest = std.ffi.CStr.from_str(dest)?
+    let cpath = std.ffi.CStr.from_str(path)?
+    let ciface = std.ffi.CStr.from_str(iface)?
+    let cmethod = std.ffi.CStr.from_str(method)?
+    let ev = DbusEventRaw.empty()
+    let body: Vec<u8> = Vec.filled(MAX_BODY_BYTES, 0)
+    let rc = ArteryDbusSys.call(
+        c.handle,
+        cdest,
+        cpath,
+        ciface,
+        cmethod,
+        args.buf.view_of(),
+        std.ffi.CSize.from_u64(args.buf.len()),
+        args.arg_count,
+        args.fds.view_of(),
+        args.fds.len().to_u32(),
+        timeout_ms,
+        mut ev,
+        mut body.view_of_mut(),
+        std.ffi.CSize.from_u64(MAX_BODY_BYTES),
+    )
+    if rc < 0 {
+        fail DbusError { message: "dbus call transport failure" }
+    }
+    let msg = DbusMessage.from_raw(ev, body.view_of())
+    if rc == 1 {
+        let detail = if msg.member.is_empty() { msg.error_name.clone() } else { msg.member.clone() }
+        fail DbusError { message: detail }
+    }
+    msg
+}
+
+pub fn DbusConn.send_reply(
+    c: DbusConn,
+    dest: str,
+    reply_serial: u32,
+    body: TlvEncoder,
+) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let cdest = std.ffi.CStr.from_str(dest)?
+    ArteryDbusSys.send_reply(
+        c.handle,
+        cdest,
+        reply_serial,
+        body.buf.view_of(),
+        std.ffi.CSize.from_u64(body.buf.len()),
+        body.arg_count,
+        body.fds.view_of(),
+        body.fds.len().to_u32(),
+    ) == 0
+}
+
+pub fn DbusConn.send_error(
+    c: DbusConn,
+    dest: str,
+    reply_serial: u32,
+    error_name: str,
+    error_msg: str,
+) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let cdest = std.ffi.CStr.from_str(dest)?
+    let cname = std.ffi.CStr.from_str(error_name)?
+    let cmsg = std.ffi.CStr.from_str(error_msg)?
+    ArteryDbusSys.send_error(c.handle, cdest, reply_serial, cname, cmsg) == 0
+}
+
+pub fn DbusConn.emit_signal(
+    c: DbusConn,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    body: TlvEncoder,
+) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let cdest = std.ffi.CStr.from_str(dest)?
+    let cpath = std.ffi.CStr.from_str(path)?
+    let ciface = std.ffi.CStr.from_str(iface)?
+    let cmember = std.ffi.CStr.from_str(member)?
+    ArteryDbusSys.emit_signal(
+        c.handle,
+        cdest,
+        cpath,
+        ciface,
+        cmember,
+        body.buf.view_of(),
+        std.ffi.CSize.from_u64(body.buf.len()),
+        body.arg_count,
+        body.fds.view_of(),
+        body.fds.len().to_u32(),
+    ) == 0
+}

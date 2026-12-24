@@ -1,0 +1,59 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/shell_watch.rs`.
+/// Covers shell/config watcher lifecycle, crash backoff & healthy reset window,
+/// special exit codes (87 retry without dmabuf, 88 degraded exhausted), and
+/// live config reload state transitions.
+namespace artery.tests
+
+test "shell crash backoff escalates, caps at RESTART_SLOW_MS, and resets after healthy window" {
+    let d1 = artery.state.shell_lifecycle.compute_restart_backoff(0, 0, 10_000)
+    assert d1.attempt == 1 && d1.delay_ms == 0
+
+    let d2 = artery.state.shell_lifecycle.compute_restart_backoff(1, 10_000, 12_000)
+    assert d2.attempt == 2 && d2.delay_ms == 1_000
+
+    let d3 = artery.state.shell_lifecycle.compute_restart_backoff(2, 12_000, 14_000)
+    assert d3.attempt == 3 && d3.delay_ms == 2_000
+
+    let d5 = artery.state.shell_lifecycle.compute_restart_backoff(4, 14_000, 16_000)
+    assert d5.attempt == 5 && d5.delay_ms == artery.state.shell_lifecycle.RESTART_SLOW_MS
+
+    // After 60s healthy uptime, counter resets cleanly to attempt 1.
+    let reset = artery.state.shell_lifecycle.compute_restart_backoff(5, 16_000, 80_000)
+    assert reset.attempt == 1 && reset.delay_ms == 0
+}
+
+test "shell supervisor handles EXIT_RETRY_WITHOUT_DMABUF and EXIT_DEGRADED_EXHAUSTED" {
+    let sh = artery.state.shell_lifecycle.ShellLifecycle.new()
+    sh.on_child_exit(artery.state.shell_lifecycle.EXIT_RETRY_WITHOUT_DMABUF, 5_000)
+    assert sh.disable_dmabuf
+    assert !sh.exhausted
+    assert sh.next_restart_ms == 5_000
+
+    sh.on_child_exit(artery.state.shell_lifecycle.EXIT_DEGRADED_EXHAUSTED, 6_000)
+    assert sh.exhausted
+    assert sh.next_restart_ms == 0
+}
+
+test "config.reload marks auto_hdr_pending and needs_render; watcher polls safely when closed" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        state.auto_hdr_pending = false
+        state.needs_render = false
+        assert !state.config_watch.poll_changed()
+        assert !state.shell.poll_watch_changed()
+
+        dispatch_json(mut state, shell, "{\"type\":\"config.reload\"}")
+        assert state.auto_hdr_pending
+        assert state.needs_render
+    }
+}
+
+test "stray locked shell restarts only when desktop shell drawing lock lost connection" {
+    assert artery.state.lock_power.stray_shell(true, true, true, true, false) == .Restart
+    assert artery.state.lock_power.stray_shell(true, true, true, true, true) == .Leave
+    assert artery.state.lock_power.stray_shell(true, false, true, true, false) == .Leave
+    assert artery.state.lock_power.stray_shell(false, true, true, true, false) == .Leave
+    assert artery.state.lock_power.stray_shell(true, true, true, false, false) == .Leave
+}

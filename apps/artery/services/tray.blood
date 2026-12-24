@@ -1,0 +1,203 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.kde.StatusNotifierWatcher`, `StatusNotifierItem` properties/icons,
+/// and `com.canonical.dbusmenu` bounded layout parser.
+namespace artery.services
+
+pub const SNI_ITEM_IFACE: str = "org.kde.StatusNotifierItem"
+pub const DBUSMENU_IFACE: str = "com.canonical.dbusmenu"
+pub const SNW_BUS_NAME: str = "org.kde.StatusNotifierWatcher"
+pub const SNW_PATH: str = "/StatusNotifierWatcher"
+pub const SNI_DEFAULT_PATH: str = "/StatusNotifierItem"
+
+pub const TRAY_ICON_SIZE: u32 = 22
+pub const MAX_TRAY_ITEMS: u64 = 256
+pub const MAX_ITEMS_PER_OWNER: u64 = 16
+pub const MAX_TRAY_TITLE: u64 = 1024
+pub const MAX_TRAY_TOOLTIP: u64 = 4096
+pub const MAX_TRAY_ICON_NAME: u64 = 4096
+pub const MAX_TRAY_THEME_PATH: u64 = 4096
+pub const MAX_TRAY_PATH: u64 = 1024
+pub const MAX_MENU_DEPTH: u64 = 16
+pub const MAX_MENU_ITEMS: u64 = 512
+pub const MAX_PIXMAPS: u64 = 32
+pub const MAX_PIXMAP_TOTAL_BYTES: u64 = 16_777_216
+pub const MAX_SNAPSHOT_ICON_BYTES: u64 = 4_194_304
+pub const MAX_MENU_ICON_BYTES: u64 = 4_194_304
+pub const MAX_TRAY_SCROLL_DELTA: i32 = 120
+pub struct TrayItem {
+    pub id: str
+    pub bus_name: str
+    pub object_path: str
+    pub owner: str
+    pub title: str
+    pub tooltip: str
+    pub status: str
+    pub icon_name: str
+    pub icon_theme_path: str
+    pub icon_url: str
+    pub menu_path: str
+    pub item_is_menu: bool
+    pub unresponsive: bool
+}
+pub struct TrayMenuItem {
+    pub id: i32
+    pub label: str
+    pub enabled: bool
+    pub visible: bool
+    pub separator: bool
+    pub toggle_type: str
+    pub toggle_state: i32
+    pub icon_url: str
+    pub children: Vec<TrayMenuItem>
+}
+pub struct TrayWatcher {
+    pub items: Map<str, TrayItem>
+    pub owner_counts: Map<str, u64>
+    pub hosts: Vec<str>
+    pub icon_theme: str
+}
+
+pub fn TrayWatcher.new(icon_theme: str) -> TrayWatcher {
+    TrayWatcher {
+        items: Map.new(),
+        owner_counts: Map.new(),
+        hosts: [],
+        icon_theme: if icon_theme.is_empty() { "hicolor" } else { icon_theme.clone() },
+    }
+}
+
+/// Normalize a `RegisterStatusNotifierItem` argument (bus name or object path).
+pub fn parse_sni_registration(service: str, sender: str) -> Option<(str, str)> {
+    if service.is_empty() || service.len() > MAX_TRAY_PATH {
+        return .None
+    }
+    if service.starts_with("/") {
+        if sender.is_empty() { return .None }
+        return .Some((sender.clone(), service.clone()))
+    }
+    .Some((service.clone(), SNI_DEFAULT_PATH))
+}
+
+/// Register a StatusNotifierItem enforcing global and per-owner ceilings.
+pub fn TrayWatcher.register_item(
+    mut w: TrayWatcher,
+    service: str,
+    sender: str,
+) -> Option<str> {
+    let (bus_name, object_path) = parse_sni_registration(service, sender)?
+    let key = "$bus_name$object_path"
+    if w.items.contains_str(key) {
+        return .Some(key)
+    }
+    if w.items.len() >= MAX_TRAY_ITEMS {
+        return .None
+    }
+    let count = w.owner_counts.get_cloned(sender) ?? 0
+    if count >= MAX_ITEMS_PER_OWNER {
+        return .None
+    }
+    let item = TrayItem {
+        id: key.clone(),
+        bus_name,
+        object_path,
+        owner: sender.clone(),
+        title: "",
+        tooltip: "",
+        status: "Active",
+        icon_name: "",
+        icon_theme_path: "",
+        icon_url: "",
+        menu_path: "",
+        item_is_menu: false,
+        unresponsive: false,
+    }
+    w.items.insert(key.clone(), item)
+    w.owner_counts.insert(sender.clone(), count + 1)
+    .Some(key)
+}
+
+/// Register a StatusNotifierHost bus name.
+pub fn TrayWatcher.register_host(mut w: TrayWatcher, host: str) {
+    if !host.is_empty() && !w.hosts.contains(host) {
+        w.hosts.push(host.clone())
+    }
+}
+
+/// Remove all items owned by a bus unique name that disconnected.
+pub fn TrayWatcher.remove_owner(mut w: TrayWatcher, owner: str) -> u64 {
+    let drop_keys: Vec<str> = []
+    w.items.for_each { k, item =>
+        if item.owner == owner {
+            drop_keys.push(k.clone())
+        }
+    }
+    for k in drop_keys {
+        let _ = w.items.remove(k)
+    }
+    let _ = w.owner_counts.remove(owner)
+    drop_keys.len()
+}
+
+/// Clamp scroll delta matching `viewport_ipc::request::MAX_WHEEL_NOTCHES`.
+pub fn clamp_tray_scroll(delta: i32) -> i32 {
+    if delta > MAX_TRAY_SCROLL_DELTA { MAX_TRAY_SCROLL_DELTA }
+    else if delta < -MAX_TRAY_SCROLL_DELTA { -MAX_TRAY_SCROLL_DELTA }
+    else { delta }
+}
+
+/// Select the best-scoring ARGB32 pixmap from a bounded list and encode as PNG data URL.
+pub fn choose_pixmap_url(
+    pixmaps: [(u32, u32, Vec<u8>)],
+    target_size: u32,
+) -> Option<str> {
+    let best_idx: u64 = 0
+    let best_diff: u64 = std.u64.MAX
+    let total_bytes: u64 = 0
+    let found = false
+    let limit = if pixmaps.len() < MAX_PIXMAPS { pixmaps.len() } else { MAX_PIXMAPS }
+    for i in 0..limit {
+        let (w, h, data) = pixmaps[i]
+        total_bytes += data.len()
+        if total_bytes > MAX_PIXMAP_TOTAL_BYTES { break }
+        if w == 0 || h == 0 || data.len() < w.to_u64() * h.to_u64() * 4 {
+            continue
+        }
+        let dim = if w > h { w } else { h }
+        let diff = if dim >= target_size {
+            (dim - target_size).to_u64()
+        } else {
+            (target_size - dim).to_u64() + 1000
+        }
+        if !found || diff < best_diff {
+            best_idx = i
+            best_diff = diff
+            found = true
+        }
+    }
+    if !found { return .None }
+    let (w, h, data) = pixmaps[best_idx]
+    pixmap_data_url(w, h, data.view_of())
+}
+
+/// Budget-capped snapshot copy: clears icon URLs once aggregate base64 exceeds 4 MiB.
+pub fn TrayWatcher.snapshot_items(w: TrayWatcher) -> Vec<TrayItem> {
+    let out: Vec<TrayItem> = []
+    let icon_budget: u64 = 0
+    w.items.for_each { _, item =>
+        let copy = item.clone()
+        if !copy.icon_url.is_empty() {
+            if icon_budget + copy.icon_url.len() <= MAX_SNAPSHOT_ICON_BYTES {
+                icon_budget += copy.icon_url.len()
+            } else {
+                copy.icon_url = ""
+            }
+        }
+        out.push(copy)
+    }
+    out
+}
+
+/// Check menu bounds before appending a node to a `com.canonical.dbusmenu` tree.
+pub fn menu_walk_allowed(depth: u64, seen_items: u64) -> bool {
+    depth <= MAX_MENU_DEPTH && seen_items < MAX_MENU_ITEMS
+}

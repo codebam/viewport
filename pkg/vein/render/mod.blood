@@ -1,0 +1,428 @@
+namespace vein.render
+
+// DRM fourcc constants used by SHM and DMA-BUF paths.
+pub const FOURCC_ARGB8888: u32 = 0x34325241u32
+pub const FOURCC_XRGB8888: u32 = 0x34325258u32
+pub const FOURCC_ABGR8888: u32 = 0x34324241u32
+pub const FOURCC_XBGR8888: u32 = 0x34324258u32
+pub const FOURCC_NV12: u32 = 0x3231564Eu32
+pub const FOURCC_NV21: u32 = 0x3132564Eu32
+pub const FOURCC_NV16: u32 = 0x3631564Eu32
+pub const FOURCC_P010: u32 = 0x30313050u32
+pub const FOURCC_P016: u32 = 0x36313050u32
+pub const FOURCC_YUV420: u32 = 0x32315559u32
+pub const FOURCC_YVU420: u32 = 0x32315659u32
+pub const FOURCC_YUV422: u32 = 0x36315559u32
+pub const FOURCC_YUV444: u32 = 0x34325559u32
+
+pub const DRM_MOD_INVALID: u64 = 0x00FFFFFFFFFFFFFFu64
+
+@derive(Eq, Show)
+pub enum RenderError {
+    InitFailed { msg: str }
+    TargetFailed { msg: str }
+    TextureFailed { msg: str }
+    DrawFailed { msg: str }
+    ReadbackFailed { msg: str }
+    Unsupported { msg: str }
+    LutFailed { msg: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextureId {
+    pub raw: u64
+}
+
+pub fn TextureId.new(raw: u64) -> TextureId {
+    TextureId { raw }
+}
+
+pub fn TextureId.is_valid(t: TextureId) -> bool {
+    t.raw != 0u64
+}
+
+@derive(Copy, Show)
+pub struct Color4 {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub fn Color4.rgba(r: f32, g: f32, b: f32, a: f32) -> Color4 {
+    Color4 { r, g, b, a }
+}
+
+pub fn Color4.rgb(r: f32, g: f32, b: f32) -> Color4 {
+    Color4 { r, g, b, a: 1.0f32 }
+}
+
+pub fn Color4.transparent() -> Color4 {
+    Color4 { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+}
+
+@derive(Copy, Show)
+pub struct CornerRadii {
+    pub tl: f32
+    pub tr: f32
+    pub br: f32
+    pub bl: f32
+}
+
+pub fn CornerRadii.zero() -> CornerRadii {
+    CornerRadii { tl: 0.0f32, tr: 0.0f32, br: 0.0f32, bl: 0.0f32 }
+}
+
+pub fn CornerRadii.uniform(r: f32) -> CornerRadii {
+    CornerRadii { tl: r, tr: r, br: r, bl: r }
+}
+
+pub fn CornerRadii.new(tl: f32, tr: f32, br: f32, bl: f32) -> CornerRadii {
+    CornerRadii { tl, tr, br, bl }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransferFunction {
+    Linear
+    Srgb
+    Gamma22
+    Gamma28
+    Pq
+    Hlg
+}
+
+pub fn TransferFunction.code(tf: TransferFunction) -> u32 {
+    match tf {
+        .Linear => 0u32,
+        .Srgb => 1u32,
+        .Gamma22 => 2u32,
+        .Gamma28 => 3u32,
+        .Pq => 4u32,
+        .Hlg => 5u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrimariesKind {
+    Srgb
+    Bt2020
+    DisplayP3
+    AdobeRgb
+}
+
+@derive(Copy, Eq, Show)
+pub enum TonemapMode {
+    Off
+    On
+    Clamp
+    Limited
+}
+
+pub fn TonemapMode.code(m: TonemapMode) -> u32 {
+    match m {
+        .Off => 0u32,
+        .On => 1u32,
+        .Clamp => 2u32,
+        .Limited => 3u32,
+    }
+}
+
+@derive(Copy, Show)
+pub enum ColorDescription {
+    Srgb
+    Linear
+    Bt2020Pq { max_luminance: f32, ref_white: f32 }
+    WindowsScrgb { ref_white: f32 }
+    WindowsBt2100 { max_luminance: f32, ref_white: f32 }
+    Parametric {
+        transfer: TransferFunction
+        primaries: PrimariesKind
+        max_luminance: f32
+        ref_white: f32
+    }
+}
+
+pub fn ColorDescription.transfer(cd: ColorDescription) -> TransferFunction {
+    match cd {
+        .Srgb => .Srgb,
+        .Linear => .Linear,
+        .Bt2020Pq { .. } => .Pq,
+        .WindowsScrgb { .. } => .Linear,
+        .WindowsBt2100 { .. } => .Pq,
+        .Parametric { transfer, .. } => transfer,
+    }
+}
+
+pub fn ColorDescription.primaries(cd: ColorDescription) -> PrimariesKind {
+    match cd {
+        .Srgb => .Srgb,
+        .Linear => .Srgb,
+        .Bt2020Pq { .. } => .Bt2020,
+        .WindowsScrgb { .. } => .Srgb,
+        .WindowsBt2100 { .. } => .Bt2020,
+        .Parametric { primaries, .. } => primaries,
+    }
+}
+
+pub fn ColorDescription.ref_white(cd: ColorDescription) -> f32 {
+    match cd {
+        .Srgb => 203.0f32,
+        .Linear => 203.0f32,
+        .Bt2020Pq { ref_white, .. } => ref_white,
+        .WindowsScrgb { ref_white } => ref_white,
+        .WindowsBt2100 { ref_white, .. } => ref_white,
+        .Parametric { ref_white, .. } => ref_white,
+    }
+}
+
+pub fn ColorDescription.max_luminance(cd: ColorDescription) -> f32 {
+    match cd {
+        .Srgb => 203.0f32,
+        .Linear => 203.0f32,
+        .Bt2020Pq { max_luminance, .. } => max_luminance,
+        .WindowsScrgb { ref_white } => ref_white,
+        .WindowsBt2100 { max_luminance, .. } => max_luminance,
+        .Parametric { max_luminance, .. } => max_luminance,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum YcbcrMatrix {
+    Auto
+    Bt709
+    Bt601
+    Bt2020
+}
+
+pub fn YcbcrMatrix.code(m: YcbcrMatrix) -> u32 {
+    match m {
+        .Auto => 0u32,
+        .Bt709 => 1u32,
+        .Bt601 => 2u32,
+        .Bt2020 => 3u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum YcbcrRange {
+    Auto
+    Narrow
+    Full
+}
+
+pub fn YcbcrRange.code(r: YcbcrRange) -> u32 {
+    match r {
+        .Auto => 0u32,
+        .Narrow => 1u32,
+        .Full => 2u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChromaSiting {
+    CositedEven
+    Midpoint
+}
+
+pub fn ChromaSiting.code(s: ChromaSiting) -> u32 {
+    match s {
+        .CositedEven => 0u32,
+        .Midpoint => 1u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct YcbcrInfo {
+    pub matrix: YcbcrMatrix
+    pub range: YcbcrRange
+    pub siting: ChromaSiting
+}
+
+pub fn YcbcrInfo.auto() -> YcbcrInfo {
+    YcbcrInfo {
+        matrix: .Auto,
+        range: .Auto,
+        siting: .CositedEven,
+    }
+}
+
+// wp-color-representation-v1 fallback: <=576 BT.601 / >576 BT.709, narrow range.
+pub fn YcbcrInfo.resolve_for_height(info: YcbcrInfo, height: u32) -> YcbcrInfo {
+    let m = match info.matrix {
+        .Auto => if height <= 576u32 { YcbcrMatrix.Bt601 } else { YcbcrMatrix.Bt709 },
+        other => other,
+    }
+    let r = match info.range {
+        .Auto => YcbcrRange.Narrow,
+        other => other,
+    }
+    YcbcrInfo { matrix: m, range: r, siting: info.siting }
+}
+
+pub struct DmabufDesc {
+    pub width: u32
+    pub height: u32
+    pub fourcc: u32
+    pub fds: Vec<i32>
+    pub offsets: Vec<u32>
+    pub strides: Vec<u32>
+    pub modifiers: Vec<u64>
+    pub ycbcr: YcbcrInfo
+}
+
+pub fn DmabufDesc.single_plane(width: u32, height: u32, fourcc: u32, fd: i32, offset: u32, stride: u32, modifier: u64) -> DmabufDesc {
+    DmabufDesc {
+        width,
+        height,
+        fourcc,
+        fds: [fd],
+        offsets: [offset],
+        strides: [stride],
+        modifiers: [modifier],
+        ycbcr: YcbcrInfo.auto(),
+    }
+}
+
+pub enum RenderElement {
+    Solid {
+        rect: vein.desktop.Rect
+        color: Color4
+        radii: CornerRadii
+        alpha: f32
+    }
+    Texture {
+        tex: TextureId
+        dst: vein.desktop.Rect
+        src_x: f32
+        src_y: f32
+        src_w: f32
+        src_h: f32
+        radii: CornerRadii
+        alpha: f32
+        transform: u32
+        opaque: bool
+        color_desc: ColorDescription
+    }
+    Crop {
+        clip: vein.desktop.Rect
+        inner: RenderElement
+    }
+    Rounded {
+        radii: CornerRadii
+        inner: RenderElement
+    }
+    Rescale {
+        scale_x: f32
+        scale_y: f32
+        inner: RenderElement
+    }
+    Relocate {
+        dx: i32
+        dy: i32
+        inner: RenderElement
+    }
+    Blur {
+        rect: vein.desktop.Rect
+        radii: CornerRadii
+        alpha: f32
+        radius: f32
+    }
+    Memory {
+        pixels: Vec<u8>
+        width: u32
+        height: u32
+        stride: u32
+        fourcc: u32
+        dst: vein.desktop.Rect
+        alpha: f32
+    }
+}
+
+pub struct FrameContext {
+    pub width: i32
+    pub height: i32
+    pub scale: f32
+    pub transform: u32
+    pub clear_color: Color4
+    pub output_color: ColorDescription
+    pub tonemap: TonemapMode
+}
+
+pub fn FrameContext.new(width: i32, height: i32) -> FrameContext {
+    FrameContext {
+        width,
+        height,
+        scale: 1.0f32,
+        transform: 0u32,
+        clear_color: Color4.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        output_color: .Srgb,
+        tonemap: .Off,
+    }
+}
+
+pub struct OutputFrame {
+    pub output_id: u64
+    pub ctx: FrameContext
+    pub elements: Vec<RenderElement>
+    pub damage: Vec<vein.desktop.Rect>
+}
+
+pub fn OutputFrame.new(output_id: u64, ctx: FrameContext) -> OutputFrame {
+    OutputFrame {
+        output_id,
+        ctx: ctx.clone(),
+        elements: [],
+        damage: [],
+    }
+}
+
+pub fn OutputFrame.push(mut f: OutputFrame, move elem: RenderElement) {
+    f.elements.push(move elem)
+}
+
+pub fn fourcc_is_opaque(fourcc: u32) -> bool {
+    fourcc == FOURCC_XRGB8888 || fourcc == FOURCC_XBGR8888
+}
+
+// 3x3 linear primaries conversion matrix (row-major [r0, r1, r2]) for common D65 spaces.
+pub fn primaries_matrix(src: PrimariesKind, dst: PrimariesKind) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    if src == dst {
+        return (
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+        )
+    }
+    match (src, dst) {
+        (.Bt2020, .Srgb) => (
+            [1.660491f32, -0.587641f32, -0.072850f32],
+            [-0.124550f32, 1.132900f32, -0.008349f32],
+            [-0.018151f32, -0.100579f32, 1.118730f32],
+        ),
+        (.Srgb, .Bt2020) => (
+            [0.627404f32, 0.329283f32, 0.043313f32],
+            [0.069097f32, 0.919540f32, 0.011362f32],
+            [0.016391f32, 0.088013f32, 0.895595f32],
+        ),
+        (.DisplayP3, .Srgb) => (
+            [1.224940f32, -0.224940f32, 0.0f32],
+            [-0.042057f32, 1.042057f32, 0.0f32],
+            [-0.019638f32, -0.078636f32, 1.098274f32],
+        ),
+        (.Srgb, .DisplayP3) => (
+            [0.822462f32, 0.177538f32, 0.0f32],
+            [0.033194f32, 0.966806f32, 0.0f32],
+            [0.017083f32, 0.072397f32, 0.910520f32],
+        ),
+        (.Bt2020, .DisplayP3) => (
+            [1.343578f32, -0.282180f32, -0.061399f32],
+            [-0.065297f32, 1.075788f32, -0.010490f32],
+            [0.002822f32, -0.019598f32, 1.016777f32],
+        ),
+        _ => (
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+        ),
+    }
+}

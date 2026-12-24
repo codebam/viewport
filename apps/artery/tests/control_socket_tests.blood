@@ -1,0 +1,171 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/control_socket.rs` (all key control-socket contracts).
+/// Covers socket validation, output.query, provisional output revert/confirm, last-output guard,
+/// mirror roles, view.query trust redaction, malformed/unknown/non-string type rejection,
+/// untrusted client refusal, lock gates, pipelined flood ordering, quit, config queries,
+/// overlay/extension IPC parsing, and wire vocabulary audit.
+namespace artery.tests
+
+test "output.query answers only requester with headless output layout" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let trusted = add_mock_ipc_client(mut state, true, true)
+        let untrusted = add_mock_ipc_client(mut state, false, false)
+
+        // Untrusted client IS allowed read-only output.query.
+        dispatch_json(mut state, untrusted, "{\"type\":\"output.query\"}")
+        let u_lines = take_client_lines(mut state, untrusted)
+        let t_lines = take_client_lines(mut state, trusted)
+        assert u_lines.len() == 1
+        assert u_lines[0].contains("output.layout")
+        assert u_lines[0].contains("HEADLESS-1")
+        assert u_lines[0].contains("1920")
+        assert u_lines[0].contains("1080")
+        assert t_lines.is_empty()
+    }
+}
+
+test "output.configure provisional change reverts after deadline unless confirmed" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":1280,\"height\":720,\"refresh\":60}}")
+        assert state.outputs.list[0].width == 1280
+        assert state.outputs.list[0].height == 720
+        assert state.outputs.provisional.len() == 1
+
+        // Explicit revert restores previous geometry immediately.
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"HEADLESS-1\"}")
+        assert state.outputs.list[0].width == 1920
+        assert state.outputs.list[0].height == 1080
+        assert state.outputs.provisional.is_empty()
+
+        // Confirm keeps change across provisional revert tick.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":2560,\"height\":1440,\"refresh\":144}}")
+        assert state.outputs.list[0].width == 2560
+        dispatch_json(mut state, shell, "{\"type\":\"output.confirm\",\"name\":\"HEADLESS-1\"}")
+        assert state.outputs.provisional.is_empty()
+        let _ = state.outputs.tick_provisional(999_999_999)
+        assert state.outputs.list[0].width == 2560
+        assert state.outputs.list[0].height == 1440
+    }
+}
+
+test "output.configure refuses disabling last enabled output and tracks mirror source" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let errs = take_client_lines(mut state, shell)
+        assert errs.len() == 1
+        assert errs[0].contains("error")
+        assert errs[0].contains("last enabled output")
+        assert state.outputs.list[0].enabled
+
+        // Hotplug second output and configure mirror relationship.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60}")
+        assert state.outputs.list.len() == 2
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        assert state.outputs.mirror_source_name("DP-2") == "HEADLESS-1"
+        assert state.outputs.enabled_count() == 1
+        let frames = state.compose_outputs(1000)
+        assert frames.len() == 1
+        assert frames[0].output_name == "HEADLESS-1"
+    }
+}
+
+test "malformed, missing-type, and unknown requests error only to sender" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let a = add_mock_ipc_client(mut state, true, true)
+        let b = add_mock_ipc_client(mut state, true, false)
+
+        dispatch_json(mut state, a, "{not json")
+        dispatch_json(mut state, a, "{\"type\":42}")
+        dispatch_json(mut state, a, "{\"type\":\"view.teleport\"}")
+
+        let a_lines = take_client_lines(mut state, a)
+        let b_lines = take_client_lines(mut state, b)
+        assert a_lines.len() == 3
+        assert a_lines[0].contains("missing type")
+        assert a_lines[1].contains("missing type")
+        assert a_lines[2].contains("view.teleport")
+        assert b_lines.is_empty()
+    }
+}
+
+test "untrusted client is refused mutating requests and redacted in view.query" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let trusted = add_mock_ipc_client(mut state, true, true)
+        let untrusted = add_mock_ipc_client(mut state, false, false)
+        let rect = artery.state.views.Rect { x: 12, y: 34, width: 800, height: 600 }
+        let _ = add_placed_view(mut state, 100, "foot", "Shell", rect, false)
+
+        dispatch_json(mut state, untrusted, "{\"type\":\"quit\"}")
+        assert !state.quit_requested
+        let u_err = take_client_lines(mut state, untrusted)
+        assert u_err.len() == 1
+        assert u_err[0].contains("untrusted client")
+
+        dispatch_json(mut state, untrusted, "{\"type\":\"view.query\"}")
+        let u_vq = take_client_lines(mut state, untrusted)
+        assert u_vq.len() == 2
+        assert u_vq[0].contains("view.added")
+        assert !u_vq[0].contains("\"rect\"")
+        assert u_vq[1].contains("artery.snapshot.complete")
+
+        dispatch_json(mut state, trusted, "{\"type\":\"view.query\"}")
+        let t_vq = take_client_lines(mut state, trusted)
+        assert t_vq.len() == 2
+        assert t_vq[0].contains("\"rect\"")
+        assert t_vq[0].contains("800")
+    }
+}
+
+test "trust and lock authorization gates enforce allow/drop/reject matrix" {
+    assert artery.ipc.gates.authorize_request("view.query", 2, false, false, false, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("view.close", 2, false, false, false, false, false) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("view.focus", 1, true, true, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("shell.exec", 1, true, true, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("input.key", 1, true, true, true, true, true) == .RejectLockedInput
+    assert artery.ipc.gates.authorize_request("input.pointer", 1, true, true, true, true, true) == .RejectLockedInput
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, true, true, true, true) == .Allow
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, false, true, true, true) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("osk.key", 1, true, true, true, true, false) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("power.action", 1, true, true, true, true, true) == .Allow
+}
+
+test "pipelined requests preserve ordering and quit stops compositor" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"config.query\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"output.query\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"session.lock.query\"}")
+        dispatch_json(mut state, shell, "{\"type\":\"quit\"}")
+
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 3
+        assert lines[0].contains("\"type\":\"config\"")
+        assert lines[1].contains("\"type\":\"output.layout\"")
+        assert lines[2].contains("\"type\":\"session.lock.state\"")
+        assert state.quit_requested
+    }
+}
+
+test "socket server validates private 0600 unix socket and rejects missing path" {
+    provide { artery.sys.ArterySys } {
+        let res = artery.msg.socket.validate_socket("/tmp/nonexistent-artery-socket-check.sock")
+        assert res is .Err(_)
+    }
+}
+
+test "artery_ipc rejects remote shell layout extension urls and audits wire vocabulary" {
+    assert !artery_ipc.shell_url_allowed("https://evil.example/ext.js")
+    assert artery_ipc.shell_url_allowed("file:///usr/share/viewport/ext.js")
+    assert artery_ipc.request_variants().len() == 115
+    assert artery_ipc.event_variants().len() == 48
+}

@@ -1,0 +1,346 @@
+namespace vein.handlers
+
+// zwlr_screencopy_manager_v1 / zwlr_screencopy_frame_v1
+// ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+// ext_foreign_toplevel_image_capture_source_manager_v1,
+// ext_image_copy_capture_manager_v1, ext_image_copy_capture_session_v1,
+// ext_image_copy_capture_frame_v1
+
+pub const DRM_FORMAT_ARGB8888: u32 = 0x34325241u32
+pub const DRM_FORMAT_XRGB8888: u32 = 0x34325258u32
+pub const WL_SHM_FORMAT_ARGB8888: u32 = 0u32
+pub const WL_SHM_FORMAT_XRGB8888: u32 = 1u32
+
+pub struct ScreencopyFrame {
+    pub obj_id: u64
+    pub output_id: u64
+    pub r#region: vein.desktop.Rect
+    pub width: u32
+    pub height: u32
+    pub used: bool
+    pub with_damage: bool
+    pub buffer_id: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptureSourceKind {
+    Output
+    ForeignToplevel
+}
+
+pub struct CaptureSource {
+    pub obj_id: u64
+    pub kind: CaptureSourceKind
+    pub target_id: u64
+}
+
+pub struct CopyCaptureSession {
+    pub obj_id: u64
+    pub source_obj_id: u64
+    pub paint_cursors: bool
+    pub width: u32
+    pub height: u32
+    pub active_frame: u64
+}
+
+pub struct CopyCaptureFrame {
+    pub obj_id: u64
+    pub session_obj_id: u64
+    pub buffer_id: u64
+    pub captured: bool
+    pub damaged: bool
+}
+
+pub struct ScreencopyState {
+    pub wlr_frames: Vec<ScreencopyFrame>
+    pub sources: Vec<CaptureSource>
+    pub sessions: Vec<CopyCaptureSession>
+    pub copy_frames: Vec<CopyCaptureFrame>
+}
+
+pub fn ScreencopyState.new() -> ScreencopyState {
+    ScreencopyState {
+        wlr_frames: [],
+        sources: [],
+        sessions: [],
+        copy_frames: [],
+    }
+}
+
+pub fn ScreencopyState.complete_wlr_frame(mut s: ScreencopyState, frame_obj: u64, ok: bool, sec: u64, nsec: u32) needs { vein.VeinSys } {
+    if ok {
+        vein.wl.post_event(
+            frame_obj,
+            vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FLAGS,
+            [vein.wl.RawArg.uint(0u32)],
+            [],
+        )
+        let tv_sec_hi = (sec >> 32u64).to_u32()
+        let tv_sec_lo = (sec & 0xffffffffu64).to_u32()
+        vein.wl.post_event(
+            frame_obj,
+            vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_READY,
+            [vein.wl.RawArg.uint(tv_sec_hi), vein.wl.RawArg.uint(tv_sec_lo), vein.wl.RawArg.uint(nsec)],
+            [],
+        )
+    } else {
+        vein.wl.post_event(frame_obj, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
+    }
+}
+
+pub fn ScreencopyState.complete_copy_frame(mut s: ScreencopyState, frame_obj: u64, ok: bool, reason: u32, sec: u64, nsec: u32) needs { vein.VeinSys } {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].active_frame == frame_obj {
+            s.sessions[i].active_frame = 0u64
+        }
+    }
+    if ok {
+        vein.wl.post_event(
+            frame_obj,
+            vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_TRANSFORM,
+            [vein.wl.RawArg.uint(vein.proto.ENUM_WL_OUTPUT_TRANSFORM_NORMAL)],
+            [],
+        )
+        let tv_sec_hi = (sec >> 32u64).to_u32()
+        let tv_sec_lo = (sec & 0xffffffffu64).to_u32()
+        vein.wl.post_event(
+            frame_obj,
+            vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_PRESENTATION_TIME,
+            [vein.wl.RawArg.uint(tv_sec_hi), vein.wl.RawArg.uint(tv_sec_lo), vein.wl.RawArg.uint(nsec)],
+            [],
+        )
+        vein.wl.post_event(frame_obj, vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_READY, [], [])
+    } else {
+        vein.wl.post_event(
+            frame_obj,
+            vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED,
+            [vein.wl.RawArg.uint(reason)],
+            [],
+        )
+    }
+}
+
+priv fn ScreencopyState.emit_buffer_info(frame_obj: u64, w: u32, h: u32) needs { vein.VeinSys } {
+    let stride = w * 4u32
+    vein.wl.post_event(
+        frame_obj,
+        vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER,
+        [vein.wl.RawArg.uint(WL_SHM_FORMAT_XRGB8888), vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h), vein.wl.RawArg.uint(stride)],
+        [],
+    )
+    if vein.VeinSys.wl_obj_version(frame_obj) >= 3u32 {
+        vein.wl.post_event(
+            frame_obj,
+            vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_LINUX_DMABUF,
+            [vein.wl.RawArg.uint(DRM_FORMAT_XRGB8888), vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h)],
+            [],
+        )
+        vein.wl.post_event(frame_obj, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_BUFFER_DONE, [], [])
+    }
+}
+
+pub fn ScreencopyState.handle_event(
+    mut s: ScreencopyState,
+    ev: vein.wl.WlEvent,
+    space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_SCREENCOPY_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT {
+            let out_id = r.args[2].obj_id
+            let w: u32 = 1920u32
+            let h: u32 = 1080u32
+            for o in space.outputs {
+                if o.id == out_id {
+                    let m = o.physical_mode()
+                    w = std.num.max(m.width, 1i32).to_u32()
+                    h = std.num.max(m.height, 1i32).to_u32()
+                }
+            }
+            s.wlr_frames.push(ScreencopyFrame {
+                obj_id: r.new_obj_id,
+                output_id: out_id,
+                r#region: vein.desktop.Rect.new(0i32, 0i32, w.to_i32(), h.to_i32()),
+                width: w,
+                height: h,
+                used: false,
+                with_damage: false,
+                buffer_id: 0u64,
+            })
+            ScreencopyState.emit_buffer_info(r.new_obj_id, w, h)
+        } else if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_CAPTURE_OUTPUT_REGION {
+            let out_id = r.args[2].obj_id
+            let w = std.num.max(r.args[5].i, 1i32).to_u32()
+            let h = std.num.max(r.args[6].i, 1i32).to_u32()
+            let reg = vein.desktop.Rect.new(r.args[3].i, r.args[4].i, w.to_i32(), h.to_i32())
+            s.wlr_frames.push(ScreencopyFrame {
+                obj_id: r.new_obj_id,
+                output_id: out_id,
+                r#region: reg,
+                width: w,
+                height: h,
+                used: false,
+                with_damage: false,
+                buffer_id: 0u64,
+            })
+            ScreencopyState.emit_buffer_info(r.new_obj_id, w, h)
+        } else if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_SCREENCOPY_FRAME_V1 {
+        for i in 0..s.wlr_frames.len() {
+            if s.wlr_frames[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY || r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE {
+                    if s.wlr_frames[i].used {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED, "screencopy frame already used")
+                        return true
+                    }
+                    s.wlr_frames[i].used = true
+                    s.wlr_frames[i].buffer_id = r.args[0].obj_id
+                    s.wlr_frames[i].with_damage = r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE
+                } else if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_DESTROY {
+                    s.wlr_frames.retain { f => f.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE {
+            s.sources.push(CaptureSource { obj_id: r.new_obj_id, kind: .Output, target_id: r.args[1].obj_id })
+        } else if r.opcode == vein.proto.REQ_EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_CREATE_SOURCE {
+            s.sources.push(CaptureSource { obj_id: r.new_obj_id, kind: .ForeignToplevel, target_id: r.args[1].obj_id })
+        } else if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_IMAGE_CAPTURE_SOURCE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_IMAGE_CAPTURE_SOURCE_V1_DESTROY {
+            s.sources.retain { src => src.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_CREATE_SESSION {
+            let src_id = r.args[1].obj_id
+            let opts = r.args[2].u
+            let w: u32 = 1920u32
+            let h: u32 = 1080u32
+            if space.outputs.len() > 0u64 {
+                let m = space.outputs[0].physical_mode()
+                w = std.num.max(m.width, 1i32).to_u32()
+                h = std.num.max(m.height, 1i32).to_u32()
+            }
+            s.sessions.push(CopyCaptureSession {
+                obj_id: r.new_obj_id,
+                source_obj_id: src_id,
+                paint_cursors: (opts & vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS) != 0u32,
+                width: w,
+                height: h,
+                active_frame: 0u64,
+            })
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_BUFFER_SIZE,
+                [vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h)],
+                [],
+            )
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT,
+                [vein.wl.RawArg.uint(WL_SHM_FORMAT_XRGB8888)],
+                [],
+            )
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_SHM_FORMAT,
+                [vein.wl.RawArg.uint(WL_SHM_FORMAT_ARGB8888)],
+                [],
+            )
+            vein.wl.post_event(r.new_obj_id, vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DONE, [], [])
+        } else if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_SESSION_V1 {
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME {
+                    if s.sessions[i].active_frame != 0u64 {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME,
+                            "capture session already has an active frame",
+                        )
+                        return true
+                    }
+                    s.sessions[i].active_frame = r.new_obj_id
+                    s.copy_frames.push(CopyCaptureFrame {
+                        obj_id: r.new_obj_id,
+                        session_obj_id: r.obj_id,
+                        buffer_id: 0u64,
+                        captured: false,
+                        damaged: false,
+                    })
+                } else if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_DESTROY {
+                    s.sessions.retain { sess => sess.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_IMAGE_COPY_CAPTURE_FRAME_V1 {
+        for i in 0..s.copy_frames.len() {
+            if s.copy_frames[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ATTACH_BUFFER {
+                    s.copy_frames[i].buffer_id = r.args[0].obj_id
+                } else if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DAMAGE_BUFFER {
+                    s.copy_frames[i].damaged = true
+                } else if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_CAPTURE {
+                    if s.copy_frames[i].captured {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED, "frame already captured")
+                        return true
+                    }
+                    if s.copy_frames[i].buffer_id == 0u64 {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_NO_BUFFER, "no buffer attached")
+                        return true
+                    }
+                    s.copy_frames[i].captured = true
+                } else if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_DESTROY {
+                    s.copy_frames.retain { f => f.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    false
+}

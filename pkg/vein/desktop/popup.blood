@@ -1,0 +1,244 @@
+namespace vein.desktop
+
+@derive(Copy, Eq, Show)
+pub struct PositionerState {
+    pub width: i32
+    pub height: i32
+    pub anchor_rect: Rect
+    pub anchor: u32
+    pub gravity: u32
+    pub constraint_adjustment: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub reactive: bool
+    pub parent_width: i32
+    pub parent_height: i32
+    pub parent_configure: u32
+}
+
+pub fn PositionerState.new() -> PositionerState {
+    PositionerState {
+        width: 0i32,
+        height: 0i32,
+        anchor_rect: Rect.new(0i32, 0i32, 0i32, 0i32),
+        anchor: vein.proto.ENUM_XDG_POSITIONER_ANCHOR_NONE,
+        gravity: vein.proto.ENUM_XDG_POSITIONER_GRAVITY_NONE,
+        constraint_adjustment: vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE,
+        offset_x: 0i32,
+        offset_y: 0i32,
+        reactive: false,
+        parent_width: 0i32,
+        parent_height: 0i32,
+        parent_configure: 0u32,
+    }
+}
+
+pub fn PositionerState.is_complete(p: PositionerState) -> bool {
+    p.width > 0i32 && p.height > 0i32 && p.anchor_rect.width >= 0i32 && p.anchor_rect.height >= 0i32
+}
+
+priv fn anchor_has_left(a: u32) -> bool {
+    a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_LEFT
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_TOP_LEFT
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM_LEFT
+}
+
+priv fn anchor_has_right(a: u32) -> bool {
+    a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_RIGHT
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_TOP_RIGHT
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT
+}
+
+priv fn anchor_has_top(a: u32) -> bool {
+    a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_TOP
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_TOP_LEFT
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_TOP_RIGHT
+}
+
+priv fn anchor_has_bottom(a: u32) -> bool {
+    a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM_LEFT
+        || a == vein.proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT
+}
+
+priv fn flip_horiz(v: u32) -> u32 {
+    match v {
+        3u32 => 4u32, // LEFT -> RIGHT
+        4u32 => 3u32, // RIGHT -> LEFT
+        5u32 => 7u32, // TOP_LEFT -> TOP_RIGHT
+        7u32 => 5u32, // TOP_RIGHT -> TOP_LEFT
+        6u32 => 8u32, // BOTTOM_LEFT -> BOTTOM_RIGHT
+        8u32 => 6u32, // BOTTOM_RIGHT -> BOTTOM_LEFT
+        _ => v,
+    }
+}
+
+priv fn flip_vert(v: u32) -> u32 {
+    match v {
+        1u32 => 2u32, // TOP -> BOTTOM
+        2u32 => 1u32, // BOTTOM -> TOP
+        5u32 => 6u32, // TOP_LEFT -> BOTTOM_LEFT
+        6u32 => 5u32, // BOTTOM_LEFT -> TOP_LEFT
+        7u32 => 8u32, // TOP_RIGHT -> BOTTOM_RIGHT
+        8u32 => 7u32, // BOTTOM_RIGHT -> TOP_RIGHT
+        _ => v,
+    }
+}
+
+priv fn place_x(anchor_rect: Rect, anchor: u32, gravity: u32, width: i32, off_x: i32) -> i32 {
+    let ax = if anchor_has_left(anchor) {
+        anchor_rect.x
+    } else if anchor_has_right(anchor) {
+        anchor_rect.x + anchor_rect.width
+    } else {
+        anchor_rect.x + anchor_rect.width / 2i32
+    }
+    let gx = ax + off_x
+    if anchor_has_left(gravity) {
+        gx - width
+    } else if anchor_has_right(gravity) {
+        gx
+    } else {
+        gx - width / 2i32
+    }
+}
+
+priv fn place_y(anchor_rect: Rect, anchor: u32, gravity: u32, height: i32, off_y: i32) -> i32 {
+    let ay = if anchor_has_top(anchor) {
+        anchor_rect.y
+    } else if anchor_has_bottom(anchor) {
+        anchor_rect.y + anchor_rect.height
+    } else {
+        anchor_rect.y + anchor_rect.height / 2i32
+    }
+    let gy = ay + off_y
+    if anchor_has_top(gravity) {
+        gy - height
+    } else if anchor_has_bottom(gravity) {
+        gy
+    } else {
+        gy - height / 2i32
+    }
+}
+
+priv fn fits_x(x: i32, w: i32, area: Rect) -> bool {
+    x >= area.x && x + w <= area.x + area.width
+}
+
+priv fn fits_y(y: i32, h: i32, area: Rect) -> bool {
+    y >= area.y && y + h <= area.y + area.height
+}
+
+pub fn PositionerState.unconstrain(p: PositionerState, work_area: Rect) -> Rect {
+    let w = p.width
+    let h = p.height
+    let ca = p.constraint_adjustment
+
+    let px = place_x(p.anchor_rect, p.anchor, p.gravity, w, p.offset_x)
+    if !fits_x(px, w, work_area) {
+        if (ca & vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X) != 0u32 {
+            let fpx = place_x(p.anchor_rect, flip_horiz(p.anchor), flip_horiz(p.gravity), w, -p.offset_x)
+            if fits_x(fpx, w, work_area) {
+                px = fpx
+            }
+        }
+        if !fits_x(px, w, work_area) && (ca & vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) != 0u32 {
+            if px + w > work_area.x + work_area.width {
+                px = work_area.x + work_area.width - w
+            }
+            if px < work_area.x {
+                px = work_area.x
+            }
+        }
+        if !fits_x(px, w, work_area) && (ca & vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X) != 0u32 {
+            if px < work_area.x {
+                let delta = work_area.x - px
+                px = work_area.x
+                w = std.num.max(1i32, w - delta)
+            }
+            if px + w > work_area.x + work_area.width {
+                w = std.num.max(1i32, work_area.x + work_area.width - px)
+            }
+        }
+    }
+
+    let py = place_y(p.anchor_rect, p.anchor, p.gravity, h, p.offset_y)
+    if !fits_y(py, h, work_area) {
+        if (ca & vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y) != 0u32 {
+            let fpy = place_y(p.anchor_rect, flip_vert(p.anchor), flip_vert(p.gravity), h, -p.offset_y)
+            if fits_y(fpy, h, work_area) {
+                py = fpy
+            }
+        }
+        if !fits_y(py, h, work_area) && (ca & vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y) != 0u32 {
+            if py + h > work_area.y + work_area.height {
+                py = work_area.y + work_area.height - h
+            }
+            if py < work_area.y {
+                py = work_area.y
+            }
+        }
+        if !fits_y(py, h, work_area) && (ca & vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y) != 0u32 {
+            if py < work_area.y {
+                let delta = work_area.y - py
+                py = work_area.y
+                h = std.num.max(1i32, h - delta)
+            }
+            if py + h > work_area.y + work_area.height {
+                h = std.num.max(1i32, work_area.y + work_area.height - py)
+            }
+        }
+    }
+
+    Rect.new(px, py, w, h)
+}
+
+pub struct Popup {
+    pub id: u64
+    pub surface_id: u64
+    pub parent_surface_id: u64
+    pub positioner: PositionerState
+    pub geometry: Rect
+    pub grabbed: bool
+    pub grab_serial: u32
+    pub mapped: bool
+}
+
+pub struct PopupManager {
+    pub popups: Vec<Popup>
+}
+
+pub fn PopupManager.new() -> PopupManager {
+    PopupManager { popups: [] }
+}
+
+pub fn PopupManager.add(mut pm: PopupManager, move p: Popup) {
+    pm.popups.push(move p)
+}
+
+pub fn PopupManager.remove(mut pm: PopupManager, id: u64) {
+    pm.popups.retain { p => p.id != id }
+}
+
+pub fn PopupManager.topmost_grabbed(pm: PopupManager) -> Option<u64> {
+    let n = pm.popups.len()
+    for rev in 0..n {
+        let idx = n - 1u64 - rev
+        if pm.popups[idx].grabbed {
+            return .Some(pm.popups[idx].id)
+        }
+    }
+    .None
+}
+
+pub fn PopupManager.popup_at(pm: PopupManager, px: i32, py: i32) -> Option<u64> {
+    let n = pm.popups.len()
+    for rev in 0..n {
+        let idx = n - 1u64 - rev
+        let p = pm.popups[idx]
+        if p.mapped && p.geometry.contains(px, py) {
+            return .Some(p.surface_id)
+        }
+    }
+    .None
+}

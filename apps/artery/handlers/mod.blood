@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.handlers
+
+// Compositor policy callbacks intended to wire into `vein.handlers.*`
+// (seat, compositor, xdg_shell, layer_shell, session_lock, screencopy, dmabuf).
+
+pub fn on_seat_cursor_image(mut state: artery.state.ArteryState, status: artery.input.cursor.CursorStatus) {
+    state.input.cursor.status = status.clone()
+    state.needs_render = true
+}
+
+pub fn on_tablet_tool_image(mut state: artery.state.ArteryState, status: artery.input.cursor.CursorStatus) {
+    state.input.cursor.tablet_status = .Some(status.clone())
+    state.needs_render = true
+}
+
+pub fn on_xdg_toplevel_mapped(
+    mut state: artery.state.ArteryState,
+    surface_id: u64,
+    app_id: str,
+    title: str,
+    proc_id: Option<artery.state.views.ProcessIdentity>
+) -> u32 {
+    let id = state.views.insert(surface_id, false, proc_id)
+    if state.views.find_index(id) is .Some(idx) {
+        state.views.items[idx].app_id = app_id.clone()
+        state.views.items[idx].title = title.clone()
+        state.views.items[idx].mapped = true
+        if artery.config.rules.find_window_rule(state.config.rules.view_of(), app_id, title) is .Some(rule) {
+            if rule.opacity is .Some(op) { state.views.items[idx].rule_opacity = op }
+            if rule.capture_allowed is .Some(ca) { state.views.items[idx].capture_allowed = ca }
+            if rule.tearing is .Some(t) { state.views.items[idx].rule_tearing = t }
+            if rule.blur is .Some(b) { state.views.items[idx].rule_blur = b }
+            if rule.idle_inhibit is .Some(ii) { state.views.items[idx].rule_idle_inhibit = ii }
+            if rule.confine_pointer is .Some(cp) { state.views.items[idx].rule_confine_pointer = cp }
+            if rule.decorate is .Some(dec) { state.views.items[idx].rule_decorate = .Some(dec) }
+            if rule.floating is .Some(fl) { state.views.items[idx].floating = fl }
+        }
+    }
+    state.needs_render = true
+    id
+}
+
+pub fn on_xdg_client_pong(mut state: artery.state.ArteryState, view_id: u32) {
+    state.input.anr.on_pong(view_id)
+}
+
+pub fn on_session_lock_surface_created(mut state: artery.state.ArteryState, surface_id: u64) {
+    state.lock_power.locked = true
+    state.lock_power.lock_owned_by_shell = false
+    state.lock_power.external_lock_surface_id = .Some(surface_id)
+    let _ = state.capture.reap_on_lock()
+    state.input.release_grabs()
+    state.needs_render = true
+}
+
+pub fn on_session_lock_finished(mut state: artery.state.ArteryState) {
+    state.lock_power.unlock()
+    state.needs_render = true
+}
+
+pub fn on_layer_surface_mapped(mut state: artery.state.ArteryState, move item: artery.state.render_frame.LayerSurfaceItem) {
+    if artery.config.rules.layer_blur_for(state.config.layer_rules.view_of(), item.namespace_name) is .Some(rule) {
+        item.blur = rule.blur
+    }
+    state.layers.push(move item)
+    state.needs_render = true
+}

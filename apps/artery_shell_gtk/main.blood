@@ -1,0 +1,249 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Pure-Blood recovery state machine, single-flight `Drain`, and launcher for `artery_shell_gtk`.
+namespace artery.shell.gtk;
+
+pub const APP_ID: str = "dev.viewport.shell"
+pub const FALLBACK_URI: str = "file:///fallback.html"
+
+pub const WEB_PROCESS_CRASH_LIMIT: u32 = 3
+pub const DEGRADED_RELOAD_LIMIT: u32 = 5
+pub const STABLE_WINDOW_MS: u64 = 60000
+pub const DEGRADED_RELOAD_BACKOFF_MS: u64 = 1000
+pub const DEGRADED_RELOAD_CAP_MS: u64 = 30000
+
+/// Exit status asking the compositor to restart without WebKit's DMA-BUF renderer.
+pub const RETRY_WITHOUT_DMABUF: i32 = 87
+
+/// Exit status telling the compositor this slot exhausted all recovery attempts.
+pub const DEGRADED_EXHAUSTED: i32 = 88
+
+/// Native GTK4 + WebKitGTK 6.0 shim probe.
+pub extern service GtkShim {
+    priv fn available() -> i32 = "artery_gtk_available"
+}
+
+pub fn gtk_available() -> bool needs { GtkShim } {
+    GtkShim.available() != 0
+}
+
+/// Three-state view contents for reload and load-failure decisions.
+@derive(Copy, Eq, Show)
+pub enum Showing {
+    Shell
+    Fallback
+    ErrorPage
+}
+
+/// Outcome of a `load-failed` signal.
+@derive(Copy, Eq, Show)
+pub enum LoadFailureAction {
+    ShowFallback
+    ShowWebKitError
+    Ignore
+}
+
+/// What a reload action must load.
+@derive(Copy, Eq, Show)
+pub enum Reload {
+    InPlace
+    LoadFallback
+    LoadShell
+}
+
+/// Outcome of a `web-process-terminated` signal.
+@derive(Copy, Eq, Show)
+pub enum TerminationAction {
+    ReloadNow
+    ReloadAfter(u64)
+    Exit(i32)
+    Ignore
+}
+
+/// Decide how to respond to one failed load.
+pub fn load_failure_action(
+    failing_uri: str,
+    fallback_uri: str,
+    showing: Showing,
+    superseded: bool,
+) -> LoadFailureAction {
+    if superseded {
+        return .Ignore
+    }
+    if showing == .Fallback || failing_uri == fallback_uri {
+        return .ShowWebKitError
+    }
+    .ShowFallback
+}
+
+/// Decide what a web-process crash should load next.
+pub fn crash_reload(showing: Showing, origin_allowed: bool) -> Reload {
+    match showing {
+        .Fallback => .LoadFallback
+        .Shell if origin_allowed => .InPlace
+        _ => .LoadShell
+    }
+}
+
+/// Decide what a compositor `shell.reload` should load next.
+pub fn forced_reload(showing: Showing, origin_allowed: bool) -> Reload {
+    match showing {
+        .Shell if origin_allowed => .InPlace
+        _ => .LoadShell
+    }
+}
+
+/// Per-run termination counters reset after `STABLE_WINDOW_MS` of quiet uptime.
+@derive(Copy, Eq, Show)
+pub struct TerminationCounts {
+    pub crashes: u32
+    pub died: u32
+    pub slow_reloads: u32
+    pub last_ms: Option<u64>
+}
+
+pub fn TerminationCounts.new() -> TerminationCounts {
+    TerminationCounts { crashes: 0, died: 0, slow_reloads: 0, last_ms: .None }
+}
+
+priv fn TerminationCounts.forget_quiet_run(mut c: TerminationCounts, now_ms: u64) {
+    let quiet = match c.last_ms {
+        .Some(last) => now_ms >= last && (now_ms - last) >= STABLE_WINDOW_MS
+        .None => false
+    }
+    if quiet {
+        c.crashes = 0
+        c.died = 0
+        c.slow_reloads = 0
+        c.last_ms = .None
+    }
+}
+
+/// Compute exponential backoff wait in ms for degraded reload `attempt` (1-indexed).
+pub fn degraded_backoff_ms(attempt: u32) -> u64 {
+    let doublings = if attempt > 0 { attempt - 1 } else { 0 }
+    let shift = if doublings > 16 { 16 } else { doublings }
+    let factor: u64 = 1
+    for _ in 0..shift {
+        factor = factor * 2
+    }
+    let raw = DEGRADED_RELOAD_BACKOFF_MS * factor
+    if raw > DEGRADED_RELOAD_CAP_MS { DEGRADED_RELOAD_CAP_MS } else { raw }
+}
+
+priv fn slow_reload(mut counts: TerminationCounts) -> TerminationAction {
+    counts.slow_reloads = counts.slow_reloads + 1
+    if counts.slow_reloads > DEGRADED_RELOAD_LIMIT {
+        return .Exit(DEGRADED_EXHAUSTED)
+    }
+    .ReloadAfter(degraded_backoff_ms(counts.slow_reloads))
+}
+
+/// Classify a `WebKitWebProcessTerminationReason` (`0=Crashed`, `1=ExceededMemoryLimit`,
+/// `2=TerminatedByApi`, unknown=Crashed).
+pub fn termination_action(
+    reason: u32,
+    mut counts: TerminationCounts,
+    degraded: bool,
+    now_ms: u64,
+) -> TerminationAction {
+    if reason == 2 {
+        return .Ignore
+    }
+    counts.forget_quiet_run(now_ms)
+    counts.last_ms = .Some(now_ms)
+    counts.died = counts.died + 1
+
+    if reason == 1 {
+        return slow_reload(mut counts)
+    }
+
+    counts.crashes = counts.crashes + 1
+    if counts.crashes < WEB_PROCESS_CRASH_LIMIT {
+        return .ReloadNow
+    }
+    if !degraded {
+        return .Exit(RETRY_WITHOUT_DMABUF)
+    }
+    slow_reload(mut counts)
+}
+
+/// Single-flight coordinator ensuring only one asynchronous queue drain runs at a time.
+/// A commit arriving mid-drain sets `again` so the ending pass restarts in FIFO order.
+@derive(Copy, Eq, Show)
+pub struct Drain {
+    priv active: bool
+    priv again: bool
+}
+
+pub fn Drain.new() -> Drain {
+    Drain { active: false, again: false }
+}
+
+pub fn Drain.is_active(d: Drain) -> bool {
+    d.active
+}
+
+pub fn Drain.claim(mut d: Drain) -> bool {
+    if d.active {
+        d.again = true
+        return false
+    }
+    d.active = true
+    true
+}
+
+pub fn Drain.finish(mut d: Drain) -> bool {
+    d.active = false
+    let restart = d.again
+    d.again = false
+    restart
+}
+
+/// Cached origin-policy gate updated on `notify::uri`.
+@derive(Copy, Eq, Show)
+pub struct OriginGate {
+    priv allowed: Option<bool>
+}
+
+pub fn OriginGate.new() -> OriginGate {
+    OriginGate { allowed: .None }
+}
+
+pub fn OriginGate.update_uri(mut g: OriginGate, uri: Option<str>) {
+    match uri {
+        .Some(u) => g.allowed = .Some(artery_ipc.shell_url_allowed(u))
+        .None => g.allowed = .None
+    }
+}
+
+pub fn OriginGate.allows(g: OriginGate) -> bool {
+    g.allowed == .Some(true)
+}
+
+/// Determine whether a live event must queue behind an active drain or unloaded page.
+pub fn deliver_live_must_queue(loaded: bool, drain: Drain, queue: artery.bridge.EventQueue) -> bool {
+    !loaded || drain.is_active() || !queue.is_empty()
+}
+
+/// Entry point for the out-of-process WebKitGTK shell.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { GtkShim } {
+        let argv = std.os.args()
+        let opts = try {
+            artery.bridge.parse_checked(argv.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_gtk: $e")
+                return 1
+            }
+        }
+        let _transparent = artery.bridge.env_flag("VIEWPORT_SHELL_TRANSPARENT")
+        let _degraded = artery.bridge.env_flag("WEBKIT_DISABLE_DMABUF_RENDERER")
+        if !gtk_available() {
+            std.sys.Stdio.eprintln("artery_shell_gtk: GTK4/WebKitGTK 6.0 headers not compiled in (${opts.url})")
+            return 1
+        }
+        0
+    }
+}

@@ -1,0 +1,121 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Shared startup helpers: `/dev/urandom` hex tokens, exclusive `0700` private directories,
+/// and whitespace-split extra engine arguments from environment variables.
+namespace artery.bridge;
+
+/// Linear RAII-style handle for a fresh `0700` temporary directory.
+/// Call `PrivateDir.cleanup(move dir)` when finished so no stale profile/token dir leaks.
+pub linear struct PrivateDir {
+    pub path: str
+}
+
+/// Generate `n_bytes` of cryptographic randomness from `/dev/urandom` as lowercase hex.
+pub fn random_hex(n_bytes: u64) -> str needs { BridgeSys } fails { BridgeError } {
+    if n_bytes == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.filled(n_bytes * 2 + 1, 0)
+    let rc = BridgeSys.random_hex(std.ffi.CSize.from_u64(n_bytes), mut buf)
+    if rc != 0 {
+        fail BridgeError.IoFailure { message: "reading /dev/urandom failed (errno=$rc)" }
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..(n_bytes * 2) {
+        bytes.push(buf[i])
+    }
+    let s = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail BridgeError.IoFailure { message: "invalid hex bytes from urandom" }
+    }
+    s
+}
+
+/// Create a fresh mode `0700` directory under `base_dir` (default `/tmp`).
+/// Never adopts a pre-existing directory or symlink (`mkdir` retries on `EEXIST`).
+pub fn private_dir_in(base_dir: str, prefix: str) -> str needs { BridgeSys } fails { BridgeError } {
+    let out: Vec<u8> = Vec.filled(1024, 0)
+    let rc = provide { std.mem.Arena } {
+        let base_c = try { std.ffi.CStr.from_str(base_dir)? } catch {
+            std.Malformed { .. } => fail BridgeError.IoFailure { message: "base_dir contains NUL" }
+        }
+        let pref_c = try { std.ffi.CStr.from_str(prefix)? } catch {
+            std.Malformed { .. } => fail BridgeError.IoFailure { message: "prefix contains NUL" }
+        }
+        BridgeSys.private_dir(base_c, pref_c, mut out)
+    }
+    if rc != 0 {
+        fail BridgeError.IoFailure { message: "could not create private directory (errno=$rc)" }
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..out.len() {
+        if out[i] == 0 {
+            break
+        }
+        bytes.push(out[i])
+    }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail BridgeError.IoFailure { message: "non-utf8 path" }
+    }
+}
+
+/// Create a fresh mode `0700` directory under `$TMPDIR` or `/tmp`.
+pub fn private_dir(prefix: str) -> str needs { BridgeSys, std.sys.Env } fails { BridgeError } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    private_dir_in(tmp, prefix)?
+}
+
+/// Create a linear `PrivateDir` handle that must be explicitly cleaned up via `cleanup`.
+pub fn PrivateDir.new(prefix: str) -> PrivateDir needs { BridgeSys, std.sys.Env } fails { BridgeError } {
+    let p = private_dir(prefix)?
+    PrivateDir { path: move p }
+}
+
+/// Remove the directory tree owned by `dir`.
+pub fn PrivateDir.cleanup(move dir: PrivateDir) needs { BridgeSys } {
+    let PrivateDir { path: p } = move dir
+    let _ = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => return }
+        let _ = BridgeSys.remove_dir_all(c)
+    }
+}
+
+/// Split an extra-args string on ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+pub fn split_args_whitespace(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !cur.is_empty() {
+                let s = cur.to_str() catch { std.Malformed { .. } => "" }
+                if !s.is_empty() {
+                    out.push(move s)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        let s = cur.to_str() catch { std.Malformed { .. } => "" }
+        if !s.is_empty() {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Read extra command-line arguments from an environment variable (`VIEWPORT_CHROMIUM_ARGS`,
+/// `VIEWPORT_CEF_ARGS`, `VIEWPORT_SERVOSHELL_ARGS`), split on whitespace.
+pub fn extra_args_env(var: str) -> Vec<str> needs { std.sys.Env } {
+    match std.sys.Env.var(var) {
+        .Some(v) => split_args_whitespace(v)
+        .None => []
+    }
+}

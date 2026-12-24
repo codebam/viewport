@@ -1,0 +1,376 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.ipc.server
+
+pub const MAX_CLIENTS: u64 = 64
+pub const MAX_BACKLOG: u64 = 1_048_576
+pub const HARD_BACKLOG: u64 = 67_108_864
+pub const MAX_DISPATCH_PER_READ: u64 = 32
+pub const MAX_PENDING_IN: u64 = 1_048_576
+pub const STUCK_TIMEOUT_MS: u64 = 5_000
+
+/// Connected IPC client tracked by the compositor control socket server.
+pub struct IpcClient {
+    pub id: u64
+    pub fd: i32
+    pub pid: i32 = -1
+    pub exe: Option<str> = .None
+    pub trusted: bool = false
+    pub is_shell: bool = false
+    pub rx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub stalled_since_ms: Option<u64> = .None
+    pub dead: bool = false
+}
+
+/// Default control socket path: `$XDG_RUNTIME_DIR/artery-$WAYLAND_DISPLAY.sock`.
+pub fn default_socket_path() -> Option<str> needs { std.sys.Env } {
+    let runtime = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) if !d.is_empty() => d
+        _ => return .None,
+    }
+    let disp = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    let d = if disp.is_empty() { "wayland-0" } else { disp }
+    .Some(std.path.join(runtime, "artery-$d.sock"))
+}
+
+/// Nonblocking UNIX control socket server (`0600`, `SO_PEERCRED` trust classification).
+pub struct IpcServer {
+    pub listen_fd: i32 = -1
+    pub socket_path: Option<str> = .None
+    pub self_exe: Option<str> = .None
+    pub shell_pid: i32 = -1
+    pub next_client_id: u64 = 1
+    pub clients: Vec<IpcClient> = []
+}
+
+pub fn IpcServer.new() -> IpcServer {
+    IpcServer {}
+}
+
+pub fn IpcServer.listen(mut r#self: IpcServer, path: str) -> Result<(), str> needs { artery.sys.ArterySys } {
+    let fd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err("socket path contains NUL") }; artery.sys.ArterySys.unix_listen(cp, 64, 1) }
+    if fd < 0 {
+        return .Err("unix_listen($path) failed (errno ${0 - fd})")
+    }
+    r#self.listen_fd = fd
+    r#self.socket_path = .Some(path.clone())
+    r#self.self_exe = artery.sys.read_self_exe()
+    .Ok(())
+}
+
+pub fn IpcServer.is_client_trusted(r#self: IpcServer, client_id: u64) -> bool {
+    if client_id == 0 {
+        return true
+    }
+    for i in 0..r#self.clients.len() {
+        if r#self.clients[i].id == client_id {
+            return r#self.clients[i].trusted
+        }
+    }
+    false
+}
+
+pub fn IpcServer.is_client_shell(r#self: IpcServer, client_id: u64) -> bool {
+    for i in 0..r#self.clients.len() {
+        if r#self.clients[i].id == client_id {
+            return r#self.clients[i].is_shell
+        }
+    }
+    false
+}
+
+pub fn IpcServer.accept_pending(mut r#self: IpcServer) needs { artery.sys.ArterySys } {
+    if r#self.listen_fd < 0 {
+        return
+    }
+    loop {
+        if r#self.clients.len() >= MAX_CLIENTS {
+            break
+        }
+        let fd = artery.sys.ArterySys.unix_accept(r#self.listen_fd)
+        if fd < 0 {
+            break
+        }
+        let cred = artery.sys.query_peercred(fd)
+        let pid: i32 = match cred { .Some(c) => c.pid, .None => -1 }
+        let exe: Option<str> = if pid > 0 { artery.sys.read_peer_exe(pid) } else { .None }
+        let is_shell = r#self.shell_pid > 0 && pid == r#self.shell_pid
+        let matches_self = match (r#self.self_exe, exe) {
+            (.Some(a), .Some(b)) => a == b
+            _ => false,
+        }
+        let id = r#self.next_client_id
+        r#self.next_client_id += 1
+        r#self.clients.push(IpcClient {
+            id,
+            fd,
+            pid,
+            exe,
+            trusted: is_shell || matches_self,
+            is_shell,
+        })
+    }
+}
+
+pub fn IpcServer.send_to(mut r#self: IpcServer, client_id: u64, json_line: str) {
+    for i in 0..r#self.clients.len() {
+        if r#self.clients[i].id == client_id && !r#self.clients[i].dead {
+            let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
+            if r#self.clients[i].tx_buf.len() + line.len() > HARD_BACKLOG {
+                r#self.clients[i].dead = true
+            } else {
+                r#self.clients[i].tx_buf.push_str(line)
+            }
+            return
+        }
+    }
+}
+
+pub fn IpcServer.broadcast(mut r#self: IpcServer, json_line: str, private_only: bool) {
+    let line = if json_line.ends_with("\n") { json_line } else { "$json_line\n" }
+    for i in 0..r#self.clients.len() {
+        if r#self.clients[i].dead {
+            continue
+        }
+        if private_only && !r#self.clients[i].trusted {
+            continue
+        }
+        if r#self.clients[i].tx_buf.len() + line.len() > HARD_BACKLOG {
+            r#self.clients[i].dead = true
+        } else {
+            r#self.clients[i].tx_buf.push_str(line)
+        }
+    }
+}
+
+pub fn IpcServer.flush_client(mut r#self: IpcServer, idx: u64, now_ms: u64) needs { artery.sys.ArterySys } {
+    if r#self.clients[idx].tx_buf.is_empty() || r#self.clients[idx].dead {
+        r#self.clients[idx].stalled_since_ms = .None
+        return
+    }
+    let data = r#self.clients[idx].tx_buf.view_of()
+    let n = artery.sys.ArterySys.fd_write(r#self.clients[idx].fd, data, data.len())
+    if n > 0 {
+        let tail = data[n.to_u64()..].to_vec()
+        r#self.clients[idx].tx_buf = std.bytes.Bytes.from_vec(move tail)
+        r#self.clients[idx].stalled_since_ms = .None
+        return
+    }
+    if n < 0 {
+        let err = 0 - n
+        if err == 11 {
+            if r#self.clients[idx].tx_buf.len() > MAX_BACKLOG {
+                match r#self.clients[idx].stalled_since_ms {
+                    .Some(t0) if now_ms > t0 && (now_ms - t0) >= STUCK_TIMEOUT_MS => {
+                        r#self.clients[idx].dead = true
+                    }
+                    .None => r#self.clients[idx].stalled_since_ms = .Some(now_ms)
+                    _ => {}
+                }
+            }
+            return
+        }
+        r#self.clients[idx].dead = true
+    }
+}
+
+priv fn extract_type_field(line: str) -> Option<str> {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let f = cur.field("type") catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+/// Dispatch one framed JSON request through trust/lock gates and `apply/*`.
+pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: str) needs { artery.sys.ArterySys } {
+    let req_type = match extract_type_field(line) {
+        .Some(t) => t
+        .None => {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"missing type\"}")
+            return
+        }
+    }
+    if req_type == "artery.msg.barrier" || req_type == "viewport.msg.barrier" {
+        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"barrier\"}")
+        return
+    }
+    let trusted = state.ipc.is_client_trusted(client_id)
+    let is_shell = state.ipc.is_client_shell(client_id)
+    let verdict = artery.ipc.gates.authorize_request(
+        req_type,
+        client_id,
+        trusted,
+        is_shell,
+        state.lock_power.locked,
+        state.lock_power.lock_owned_by_shell,
+        state.lock_power.is_drawing()
+    )
+    match verdict {
+        .RejectUntrusted => {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"ipc\",\"message\":\"untrusted client\"}")
+            return
+        }
+        .RejectLockedInput => {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"session locked\"}")
+            return
+        }
+        .RejectLockedOsk => {
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"osk.key\",\"message\":\"session locked\"}")
+            return
+        }
+        .DropLocked => return
+        .Allow => {}
+    }
+
+    if req_type != "view.layout" {
+        artery.ipc.settle.settle(mut state)
+    }
+
+    state.dispatch_client = client_id
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    if req_type.starts_with("view.") {
+        artery.apply.view.dispatch(mut state, req_type, cur, client_id)
+    } else if req_type.starts_with("output.") {
+        artery.apply.output.dispatch(mut state, req_type, cur, client_id)
+    } else if req_type.starts_with("config.") || req_type == "settings.apply" {
+        artery.apply.config.dispatch(mut state, req_type, cur, client_id)
+    } else if req_type == "session.lock" {
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        state.lock_power.request_lock(now_ms)
+        if state.lock_power.locked {
+            let _ = state.capture.reap_on_lock()
+            state.input.release_grabs()
+        }
+        state.needs_render = true
+    } else if req_type == "session.lock.query" {
+        let l = if state.lock_power.locked { "true" } else { "false" }
+        let d = if state.lock_power.is_drawing() { "true" } else { "false" }
+        state.ipc.send_to(client_id, "{\"type\":\"session.lock.state\",\"locked\":$l,\"drawing\":$d,\"generation\":${state.lock_power.lock_generation}}")
+    } else if req_type == "session.lock.drawn" {
+        let gen = match (try { Result<std.json.Cursor, ()>.Ok(cur.field("generation")?) } catch { std.json.Bad { .. } => Result<std.json.Cursor, ()>.Err(()) }) {
+            .Ok(f) => f.as_u64() catch { std.json.Bad { .. } => 0 }
+            .Err(_) => state.lock_power.lock_generation,
+        }
+        state.lock_power.mark_drawn(gen)
+        state.needs_render = true
+    } else if req_type == "session.unlock" {
+        let pw = match (try { Result<std.json.Cursor, ()>.Ok(cur.field("password")?) } catch { std.json.Bad { .. } => Result<std.json.Cursor, ()>.Err(()) }) {
+            .Ok(f) => f.as_str() catch { std.json.Bad { .. } => "" }
+            .Err(_) => "",
+        }
+        let v = state.lock_power.auth.verify(state.lock_power.lock_generation, pw)
+        if v.ok {
+            state.lock_power.unlock()
+            state.needs_render = true
+        } else {
+            let msg = v.message ?? "authentication failed"
+            state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"session.unlock\",\"message\":\"$msg\"}")
+        }
+    } else if req_type == "quit" {
+        state.quit_requested = true
+    } else {
+        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"$req_type\",\"message\":\"unknown request type\"}")
+    }
+    state.dispatch_client = 0
+}
+
+pub fn IpcServer.accept_and_read(mut r#self: IpcServer, timeout_ms: i32) -> Vec<(u64, str)> needs { artery.sys.ArterySys } {
+    if r#self.clients.is_empty() && r#self.listen_fd >= 0 && timeout_ms > 0 {
+        let _ = artery.sys.ArterySys.fd_poll(r#self.listen_fd, artery.sys.POLL_IN, timeout_ms)
+    }
+    r#self.accept_pending()
+    let scratch: [u8; 4096] = [0; 4096]
+    let pending_lines: Vec<(u64, str)> = []
+    let had_io = false
+
+    for i in 0..r#self.clients.len() {
+        if r#self.clients[i].dead {
+            continue
+        }
+        let n = artery.sys.ArterySys.fd_read(r#self.clients[i].fd, mut scratch, 4096)
+        if n == 0 {
+            r#self.clients[i].dead = true
+            had_io = true
+            continue
+        }
+        if n > 0 {
+            had_io = true
+            let un = n.to_u64()
+            if r#self.clients[i].rx_buf.len() + un > MAX_PENDING_IN {
+                r#self.clients[i].dead = true
+                continue
+            }
+            r#self.clients[i].rx_buf.push_bytes(scratch[0..un])
+        }
+        let dispatched: u64 = 0
+        loop {
+            if dispatched >= MAX_DISPATCH_PER_READ {
+                break
+            }
+            let view_b = r#self.clients[i].rx_buf.view_of()
+            let nl = loop (k: u64 = 0) {
+                if k >= view_b.len() { break view_b.len() }
+                if view_b[k] == '\n' { break k }
+                continue(k + 1)
+            }
+            if nl >= view_b.len() {
+                break
+            }
+            let line = std.text.from_utf8_lossy(view_b[0..nl])
+            let tail = view_b[nl + 1..].to_vec()
+            r#self.clients[i].rx_buf = std.bytes.Bytes.from_vec(move tail)
+            if !line.is_empty() {
+                pending_lines.push((r#self.clients[i].id, line))
+                dispatched += 1
+            }
+        }
+    }
+    if !had_io && timeout_ms > 0 && pending_lines.is_empty() {
+        artery.sys.ArterySys.sleep_ms(if timeout_ms > 16 { 16 } else { timeout_ms.to_u32() })
+    }
+    pending_lines
+}
+
+pub fn IpcServer.flush_and_reap(mut r#self: IpcServer, now_ms: u64) needs { artery.sys.ArterySys } {
+    for i in 0..r#self.clients.len() {
+        if !r#self.clients[i].dead {
+            r#self.flush_client(i, now_ms)
+        }
+    }
+    let alive: Vec<IpcClient> = []
+    for i in 0..r#self.clients.len() {
+        if r#self.clients[i].dead {
+            let _ = artery.sys.ArterySys.fd_close(r#self.clients[i].fd)
+        } else {
+            alive.push(r#self.clients[i].clone())
+        }
+    }
+    r#self.clients = alive
+}
+
+pub fn IpcServer.poll_once(mut r#self: IpcServer, mut state: artery.state.ArteryState, timeout_ms: i32) needs { artery.sys.ArterySys } {
+    let pending_lines = r#self.accept_and_read(timeout_ms)
+    for i in 0..pending_lines.len() {
+        let pair = pending_lines[i]
+        dispatch_line(mut state, pair.0, pair.1)
+    }
+    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    r#self.flush_and_reap(now_ms)
+}
+
+pub fn IpcServer.shutdown(mut r#self: IpcServer) needs { artery.sys.ArterySys } {
+    for i in 0..r#self.clients.len() {
+        let _ = artery.sys.ArterySys.fd_close(r#self.clients[i].fd)
+    }
+    r#self.clients = []
+    if r#self.listen_fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(r#self.listen_fd)
+        r#self.listen_fd = -1
+    }
+    if r#self.socket_path is .Some(p) {
+        let _ = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unlink(cp) }
+        r#self.socket_path = .None
+    }
+}

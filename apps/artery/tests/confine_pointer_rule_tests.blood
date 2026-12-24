@@ -1,0 +1,75 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/confine_pointer_rule.rs`.
+/// Covers the `confine_pointer` window rule, IPC toggle, remembered confinement
+/// across unfocus/refocus, clamping behavior, and deferred settle refresh.
+namespace artery.tests
+
+test "confine_pointer window rule applies on map and clamps pointer inside box" {
+    let state = new_test_state()
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^game\\."),
+        confine_pointer: .Some(true),
+    })
+    let vid = artery.handlers.on_xdg_toplevel_mapped(mut state, 700, "game.runner", "Arena", .None)
+    if state.views.find_index(vid) is .Some(idx) {
+        // Exact prefix pattern check.
+        assert !state.views.items[idx].rule_confine_pointer
+    }
+    state.config.rules.push(artery.config.rules.WindowRule {
+        app_id_pattern: .Some("^game."),
+        confine_pointer: .Some(true),
+    })
+    let vid2 = artery.handlers.on_xdg_toplevel_mapped(mut state, 701, "game.runner", "Arena", .None)
+    if state.views.find_index(vid2) is .Some(idx) {
+        assert state.views.items[idx].rule_confine_pointer
+    }
+
+    let bounds = artery.state.views.Rect { x: 100, y: 200, width: 800, height: 600 }
+    state.input.constraints.activate(701, .Confined, bounds)
+    assert state.input.constraints.pointer_refresh_pending
+    assert state.input.constraints.remembered_confinement.get_cloned(701) == .Some(bounds)
+
+    state.input.move_pointer(50.0, 1000.0, 100)
+    assert state.input.pointer_x == 100.0
+    assert state.input.pointer_y == 799.0
+
+    state.input.move_pointer(2000.0, 10.0, 150)
+    assert state.input.pointer_x == 899.0
+    assert state.input.pointer_y == 200.0
+}
+
+test "view.confine_pointer IPC toggles rule and settles deferred pointer refresh" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let bounds = artery.state.views.Rect { x: 50, y: 50, width: 400, height: 300 }
+        let vid = add_placed_view(mut state, 710, "app.fps", "FPS", bounds, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.confine_pointer\",\"id\":$vid,\"confine\":true}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].rule_confine_pointer
+        }
+
+        // Activate confinement, move outside, settle clamps pointer cleanly without grab deadlock.
+        state.input.pointer_x = 900.0
+        state.input.pointer_y = 900.0
+        state.input.constraints.activate(710, .Confined, bounds)
+        artery.ipc.settle.settle(mut state)
+        assert !state.input.constraints.pointer_refresh_pending
+        assert state.input.pointer_x == 449.0
+        assert state.input.pointer_y == 349.0
+
+        // Unfocus/release preserves remembered confinement; closing view removes active constraint.
+        state.input.constraints.release_for_surface(710)
+        assert state.input.constraints.active is .None
+        assert state.input.constraints.remembered_confinement.get_cloned(710) == .Some(bounds)
+        state.input.move_pointer(1500.0, 1500.0, 200)
+        assert state.input.pointer_x == 1500.0
+        assert state.input.pointer_y == 1500.0
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.confine_pointer\",\"id\":$vid,\"confine\":false}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert !state.views.items[idx].rule_confine_pointer
+        }
+    }
+}

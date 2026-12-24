@@ -1,0 +1,331 @@
+namespace vein.desktop
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn Rect.new(x: i32, y: i32, width: i32, height: i32) -> Rect {
+    Rect { x, y, width, height }
+}
+
+pub fn Rect.right(r: Rect) -> i32 {
+    r.x + r.width
+}
+
+pub fn Rect.bottom(r: Rect) -> i32 {
+    r.y + r.height
+}
+
+pub fn Rect.contains(r: Rect, px: i32, py: i32) -> bool {
+    r.width > 0i32
+        && r.height > 0i32
+        && px >= r.x
+        && py >= r.y
+        && px < r.x + r.width
+        && py < r.y + r.height
+}
+
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    a.width > 0i32
+        && a.height > 0i32
+        && b.width > 0i32
+        && b.height > 0i32
+        && a.x < b.x + b.width
+        && a.x + a.width > b.x
+        && a.y < b.y + b.height
+        && a.y + a.height > b.y
+}
+
+pub fn Rect.intersection(a: Rect, b: Rect) -> Option<Rect> {
+    if !a.intersects(b) {
+        return .None
+    }
+    let ix = std.num.max(a.x, b.x)
+    let iy = std.num.max(a.y, b.y)
+    let rx = std.num.min(a.x + a.width, b.x + b.width)
+    let by = std.num.min(a.y + a.height, b.y + b.height)
+    .Some(Rect { x: ix, y: iy, width: rx - ix, height: by - iy })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mode {
+    pub width: i32
+    pub height: i32
+    pub refresh_mhz: i32
+    pub preferred: bool
+}
+
+pub fn Mode.new(width: i32, height: i32, refresh_mhz: i32, preferred: bool) -> Mode {
+    Mode { width, height, refresh_mhz, preferred }
+}
+
+pub struct Output {
+    pub id: u64
+    pub name: str
+    pub description: str
+    pub make: str
+    pub model: str
+    pub serial: str
+    pub physical_w_mm: i32
+    pub physical_h_mm: i32
+    pub modes: Vec<Mode>
+    pub current_mode: u64
+    pub x: i32
+    pub y: i32
+    pub scale: i32
+    pub fractional_scale_120: u32
+    pub transform: u32
+    pub subpixel: u32
+    pub enabled: bool
+    pub power_on: bool
+    pub usable_rect: Rect
+    pub hdr_enabled: bool
+    pub vrr_enabled: bool
+    pub max_luminance_cdm2: u32
+    pub ref_white_cdm2: u32
+    pub min_luminance_0001cdm2: u32
+    pub wl_outputs: Vec<u64>
+    pub xdg_outputs: Vec<u64>
+}
+
+pub fn Output.new(
+    id: u64,
+    name: str,
+    make: str,
+    model: str,
+    serial: str,
+    physical_w_mm: i32,
+    physical_h_mm: i32,
+    width: i32,
+    height: i32,
+    refresh_mhz: i32,
+) -> Output {
+    let modes: Vec<Mode> = [Mode.new(width, height, refresh_mhz, true)]
+    let rect = Rect.new(0i32, 0i32, width, height)
+    Output {
+        id,
+        name: name.clone(),
+        description: "${make} ${model} (${name})",
+        make: make.clone(),
+        model: model.clone(),
+        serial: serial.clone(),
+        physical_w_mm,
+        physical_h_mm,
+        modes,
+        current_mode: 0u64,
+        x: 0i32,
+        y: 0i32,
+        scale: 1i32,
+        fractional_scale_120: 120u32,
+        transform: vein.proto.ENUM_WL_OUTPUT_TRANSFORM_NORMAL,
+        subpixel: vein.proto.ENUM_WL_OUTPUT_SUBPIXEL_NONE,
+        enabled: true,
+        power_on: true,
+        usable_rect: rect,
+        hdr_enabled: false,
+        vrr_enabled: false,
+        max_luminance_cdm2: 300u32,
+        ref_white_cdm2: 203u32,
+        min_luminance_0001cdm2: 1000u32,
+        wl_outputs: [],
+        xdg_outputs: [],
+    }
+}
+
+pub fn Output.add_mode(mut o: Output, mode: Mode) {
+    o.modes.push(mode)
+}
+
+pub fn Output.set_hdr(mut o: Output, enabled: bool, max_lum_cdm2: u32, ref_white_cdm2: u32) {
+    o.hdr_enabled = enabled
+    o.max_luminance_cdm2 = max_lum_cdm2
+    o.ref_white_cdm2 = ref_white_cdm2
+}
+
+pub fn Output.set_vrr(mut o: Output, enabled: bool) {
+    o.vrr_enabled = enabled
+}
+
+pub fn Output.physical_mode(o: Output) -> Mode {
+    if o.modes.get_view(o.current_mode) is .Some(m) {
+        return m.to_owned()
+    }
+    Mode.new(1920i32, 1080i32, 60000i32, true)
+}
+
+priv fn transform_swaps_axes(transform: u32) -> bool {
+    transform == vein.proto.ENUM_WL_OUTPUT_TRANSFORM_90
+        || transform == vein.proto.ENUM_WL_OUTPUT_TRANSFORM_270
+        || transform == vein.proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_90
+        || transform == vein.proto.ENUM_WL_OUTPUT_TRANSFORM_FLIPPED_270
+}
+
+pub fn Output.logical_size(o: Output) -> (i32, i32) {
+    let m = o.physical_mode()
+    let sc = if o.scale > 0i32 { o.scale } else { 1i32 }
+    let raw_w = if transform_swaps_axes(o.transform) { m.height } else { m.width }
+    let raw_h = if transform_swaps_axes(o.transform) { m.width } else { m.height }
+    let lw = std.num.max(1i32, (raw_w + sc - 1i32) / sc)
+    let lh = std.num.max(1i32, (raw_h + sc - 1i32) / sc)
+    (lw, lh)
+}
+
+pub fn Output.logical_rect(o: Output) -> Rect {
+    let (w, h) = o.logical_size()
+    Rect.new(o.x, o.y, w, h)
+}
+
+pub fn Output.set_position(mut o: Output, x: i32, y: i32) {
+    o.x = x
+    o.y = y
+}
+
+pub fn Output.set_scale(mut o: Output, scale: i32) {
+    if scale > 0i32 {
+        o.scale = scale
+        o.fractional_scale_120 = (scale * 120i32).to_u32()
+    }
+}
+
+priv fn push_str_arg(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = (payload.len().to_u32()) - off
+    a
+}
+
+priv fn send_wl_output_state(o: Output, obj_id: u64) needs { vein.VeinSys } {
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    let payload: Vec<u8> = []
+    let make_arg = push_str_arg(mut payload, o.make)
+    let model_arg = push_str_arg(mut payload, o.model)
+    vein.wl.post_event(
+        obj_id,
+        vein.proto.EV_WL_OUTPUT_GEOMETRY,
+        [
+            vein.wl.RawArg.int(o.x),
+            vein.wl.RawArg.int(o.y),
+            vein.wl.RawArg.int(o.physical_w_mm),
+            vein.wl.RawArg.int(o.physical_h_mm),
+            vein.wl.RawArg.int(o.subpixel.to_i32()),
+            make_arg,
+            model_arg,
+            vein.wl.RawArg.int(o.transform.to_i32()),
+        ],
+        payload.view_of(),
+    )
+
+    for i in 0..o.modes.len() {
+        let m = o.modes[i]
+        let flags: u32 = 0u32
+        if i == o.current_mode {
+            flags |= vein.proto.ENUM_WL_OUTPUT_MODE_CURRENT
+        }
+        if m.preferred {
+            flags |= vein.proto.ENUM_WL_OUTPUT_MODE_PREFERRED
+        }
+        vein.wl.post_event(
+            obj_id,
+            vein.proto.EV_WL_OUTPUT_MODE,
+            [
+                vein.wl.RawArg.uint(flags),
+                vein.wl.RawArg.int(m.width),
+                vein.wl.RawArg.int(m.height),
+                vein.wl.RawArg.int(m.refresh_mhz),
+            ],
+            [],
+        )
+    }
+
+    if ver >= 2u32 {
+        vein.wl.post_event(
+            obj_id,
+            vein.proto.EV_WL_OUTPUT_SCALE,
+            [vein.wl.RawArg.int(o.scale)],
+            [],
+        )
+    }
+    if ver >= 4u32 {
+        let p_name: Vec<u8> = []
+        let name_arg = push_str_arg(mut p_name, o.name)
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_NAME, [name_arg], p_name.view_of())
+
+        let p_desc: Vec<u8> = []
+        let desc_arg = push_str_arg(mut p_desc, o.description)
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_DESCRIPTION, [desc_arg], p_desc.view_of())
+    }
+    if ver >= 2u32 {
+        vein.wl.post_event(obj_id, vein.proto.EV_WL_OUTPUT_DONE, [], [])
+    }
+}
+
+priv fn send_xdg_output_state(o: Output, obj_id: u64, send_names: bool) needs { vein.VeinSys } {
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    let (lw, lh) = o.logical_size()
+    vein.wl.post_event(
+        obj_id,
+        vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_POSITION,
+        [vein.wl.RawArg.int(o.x), vein.wl.RawArg.int(o.y)],
+        [],
+    )
+    vein.wl.post_event(
+        obj_id,
+        vein.proto.EV_ZXDG_OUTPUT_V1_LOGICAL_SIZE,
+        [vein.wl.RawArg.int(lw), vein.wl.RawArg.int(lh)],
+        [],
+    )
+    if send_names && ver >= 2u32 {
+        let pn: Vec<u8> = []
+        let na = push_str_arg(mut pn, o.name)
+        vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_NAME, [na], pn.view_of())
+        let pd: Vec<u8> = []
+        let da = push_str_arg(mut pd, o.description)
+        vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DESCRIPTION, [da], pd.view_of())
+    }
+    if ver < 3u32 {
+        vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
+    }
+}
+
+pub fn Output.bind_wl_output(mut o: Output, obj_id: u64) needs { vein.VeinSys } {
+    o.wl_outputs.push(obj_id)
+    send_wl_output_state(o, obj_id)
+}
+
+pub fn Output.unbind_wl_output(mut o: Output, obj_id: u64) {
+    o.wl_outputs.retain { x => x != obj_id }
+}
+
+pub fn Output.bind_xdg_output(mut o: Output, obj_id: u64) needs { vein.VeinSys } {
+    o.xdg_outputs.push(obj_id)
+    send_xdg_output_state(o, obj_id, true)
+    let ver = vein.VeinSys.wl_obj_version(obj_id)
+    if ver >= 3u32 {
+        let client = vein.VeinSys.wl_obj_client(obj_id)
+        for wl_oid in o.wl_outputs {
+            if vein.VeinSys.wl_obj_client(wl_oid) == client {
+                vein.wl.post_event(wl_oid, vein.proto.EV_WL_OUTPUT_DONE, [], [])
+            }
+        }
+    }
+}
+
+pub fn Output.unbind_xdg_output(mut o: Output, obj_id: u64) {
+    o.xdg_outputs.retain { x => x != obj_id }
+}
+
+pub fn Output.emit_changes(o: Output) needs { vein.VeinSys } {
+    for xdg_oid in o.xdg_outputs {
+        send_xdg_output_state(o, xdg_oid, false)
+    }
+    for wl_oid in o.wl_outputs {
+        send_wl_output_state(o, wl_oid)
+    }
+}

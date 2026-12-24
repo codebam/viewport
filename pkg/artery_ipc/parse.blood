@@ -1,0 +1,151 @@
+/// SPDX-License-Identifier: MIT
+/// Top-level IPC parser, `ParseError`, type-membership oracle, and event
+/// serialization helpers. Ports `crates/viewport-ipc/src/lib.rs`.
+namespace artery_ipc
+
+/// Maximum unknown `type` name bytes echoed back in `ParseError` / `Event.Error`.
+pub const MAX_TYPE_NAME_BYTES: u64 = 64
+/// Maximum `BadBody` complaint bytes echoed back in `ParseError` / `Event.Error`.
+pub const MAX_ERROR_MESSAGE_BYTES: u64 = 512
+
+/// A message the compositor refused, matching the C build error categories.
+@derive(std.Eq)
+pub enum ParseError {
+    Malformed { message: str },
+    NotAnObject,
+    MissingType,
+    UnknownType { name: str },
+    BadBody { name: str, message: str },
+}
+
+/// The `context` member of the `Event.Error` produced by `e`.
+pub fn ParseError.context(e: ParseError) -> str {
+    match e {
+        .Malformed { .. } | .NotAnObject | .MissingType => "ipc",
+        .UnknownType { name } => name.clone(),
+        .BadBody { name, .. } => name.clone(),
+    }
+}
+
+/// Human-readable error message matching `viewport-ipc`'s `Display` output.
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        .Malformed { message } => "malformed IPC message: ${message}",
+        .NotAnObject => "JSON root is not an object",
+        .MissingType => "missing or non-string 'type'",
+        .UnknownType { name } => "unknown IPC message type '${name}'",
+        .BadBody { name, message } => "${name}: ${message}",
+    }
+}
+
+/// Converts `e` into the `Event.Error` sent back over IPC.
+pub fn ParseError.to_event(e: ParseError) -> Event {
+    .Error { context: e.context(), message: e.message() }
+}
+
+impl std.Show for ParseError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// Cuts `text` to at most `max` bytes on a UTF-8 char boundary, appending `…`.
+pub fn truncated_for_echo(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let end: u64 = text.floor_char_boundary(max)
+    let out: str = text[0..end].clone()
+    out.push("…")
+    out
+}
+
+/// Fast-path membership table for all 115 known `Request` wire types.
+pub fn is_known_type(name: str) -> bool {
+    if name == "view.layout" || name == "view.visible" || name == "view.fullscreen"
+        || name == "view.maximized" || name == "view.minimized" || name == "view.focus"
+        || name == "view.close" || name == "view.opacity" || name == "view.opacity_rule"
+        || name == "view.capture" || name == "view.tearing" || name == "view.blur"
+        || name == "view.idle_inhibit" || name == "view.confine_pointer"
+        || name == "view.anr_resolve" || name == "view.decorations" || name == "view.query"
+        || name == "shell.focus" || name == "shell.overview" || name == "session.save"
+        || name == "session.query" || name == "session.lock" || name == "session.lock.query"
+        || name == "session.lock.drawn" || name == "session.unlock"
+        || name == "notification.action" || name == "notification.dismiss"
+        || name == "notification.expire" || name == "notification.list"
+        || name == "notification.forget" || name == "tray.activate" || name == "tray.scroll"
+        || name == "clipboard.query" || name == "clipboard.paste" || name == "clipboard.forget"
+        || name == "launcher.query" || name == "launcher.launch" || name == "mpris.control"
+        || name == "ai.login" || name == "power.profile" || name == "power.action"
+        || name == "osk.key" || name == "network.scan" || name == "network.connect"
+        || name == "network.disconnect" || name == "network.radio"
+        || name == "bluetooth.power" || name == "bluetooth.scan" || name == "bluetooth.device"
+        || name == "tray.menu.click" || name == "tray.menu.closed" || name == "tray.menu.key"
+        || name == "output.configure" || name == "output.hdr" || name == "output.confirm"
+        || name == "output.active" || name == "gesture.capture" || name == "output.query"
+        || name == "output.test_add" || name == "output.test_remove" || name == "bind.add"
+        || name == "quit" || name == "background.focus" || name == "screencast.rect"
+        || name == "shell.overlay" || name == "workspace.list" || name == "shell.command"
+        || name == "shell.exec" || name == "status.refresh" || name == "status.volume"
+        || name == "input.pointer" || name == "input.button" || name == "input.key"
+        || name == "input.scroll" || name == "config.gaps" || name == "config.border"
+        || name == "config.wallpaper" || name == "config.wallpaper_options"
+        || name == "config.dark_mode" || name == "config.game_mode" || name == "config.cursor"
+        || name == "config.motion" || name == "config.group" || name == "config.clock"
+        || name == "config.bar" || name == "config.bar_blur" || name == "config.bar_widgets"
+        || name == "config.bar_items" || name == "config.logo" || name == "config.tutorial"
+        || name == "config.tiling_mode" || name == "config.layout"
+        || name == "config.layout_extensions" || name == "config.focus_crosses_outputs"
+        || name == "config.osk" || name == "config.tray" || name == "config.clipboard_history"
+        || name == "config.icon_theme" || name == "config.theme" || name == "config.rules"
+        || name == "config.layer_rules" || name == "config.decorations"
+        || name == "config.workspaces" || name == "config.opacity" || name == "config.idle"
+        || name == "config.lid" || name == "config.keyboard" || name == "config.input"
+        || name == "config.notifications" || name == "config.magnify" || name == "config.save"
+        || name == "output.revert" || name == "extensions.query" || name == "extensions.reload"
+        || name == "config.extensions" {
+        return true
+    }
+    false
+}
+
+/// Parses one shell-to-compositor JSON message from raw UTF-8 bytes.
+pub fn parse(bytes: [u8]) -> Result<Request, ParseError> {
+    if decode_view_layout(bytes) is .Some(layout) {
+        return .Ok(.ViewLayout(layout))
+    }
+    let parsed: Result<std.json.Value, str> = try { .Ok(std.json.Value.parse_bytes(bytes)?) } catch { b => .Err(b.format()) }
+    let val: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(.Malformed { message: msg }),
+    }
+    if !val.is_object() {
+        return .Err(.NotAnObject)
+    }
+    let name: str = match j_get(val, "type") {
+        .Some(.Str { value }) => value.clone(),
+        .None | .Some(_) => return .Err(.MissingType),
+    }
+    if !is_known_type(name) {
+        return .Err(.UnknownType { name: truncated_for_echo(name, MAX_TYPE_NAME_BYTES) })
+    }
+    match Request.from_json_value(val) {
+        .Ok(req) => .Ok(req),
+        .Err(msg) => .Err(.BadBody { name, message: truncated_for_echo(msg, MAX_ERROR_MESSAGE_BYTES) }),
+    }
+}
+
+/// Parses one shell-to-compositor JSON message from a string.
+pub fn parse_str(text: str) -> Result<Request, ParseError> {
+    parse(text)
+}
+
+/// Serializes an outbound `Event` to a single-line JSON string.
+pub fn to_string(event: Event) -> str {
+    event.to_json_line()
+}
+
+/// Serializes an outbound `Event` to a single-line JSON string.
+pub fn to_json_line(event: Event) -> str {
+    event.to_json_line()
+}

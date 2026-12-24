@@ -1,0 +1,51 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.magnify
+
+pub const MIN_ZOOM: f64 = 1.0
+pub const MAX_ZOOM: f64 = 8.0
+pub const ZOOM_STEP: f64 = 0.25
+
+@derive(Copy, Eq)
+pub enum Step {
+    In
+    Out
+    Reset
+}
+pub struct MagnifyState {
+    pub zoom: f64 = 1.0
+    pub center_x: f64 = 0.0
+    pub center_y: f64 = 0.0
+}
+
+pub fn MagnifyState.new() -> MagnifyState {
+    MagnifyState {}
+}
+
+pub fn MagnifyState.apply_step(mut r#self: MagnifyState, step: Step, pointer_x: f64, pointer_y: f64) {
+    match step {
+        .In => {
+            r#self.zoom = std.num.min(r#self.zoom + ZOOM_STEP, MAX_ZOOM)
+            r#self.center_x = pointer_x
+            r#self.center_y = pointer_y
+        }
+        .Out => {
+            r#self.zoom = std.num.max(r#self.zoom - ZOOM_STEP, MIN_ZOOM)
+            r#self.center_x = pointer_x
+            r#self.center_y = pointer_y
+        }
+        .Reset => {
+            r#self.zoom = MIN_ZOOM
+        }
+    }
+}
+
+pub fn MagnifyState.apply_delta(mut r#self: MagnifyState, delta: f64, pointer_x: f64, pointer_y: f64) {
+    let next = r#self.zoom + delta
+    r#self.zoom = if next < MIN_ZOOM { MIN_ZOOM } else if next > MAX_ZOOM { MAX_ZOOM } else { next }
+    r#self.center_x = pointer_x
+    r#self.center_y = pointer_y
+}
+
+pub fn MagnifyState.is_active(r#self: MagnifyState) -> bool {
+    r#self.zoom > 1.001
+}

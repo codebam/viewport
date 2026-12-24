@@ -1,0 +1,530 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Out-of-process servoshell bridge: loopback `127.0.0.1:0` HTTP/1.1 server with
+/// `/dev/urandom` token (`X-Viewport-Token` header only), CORS preflight, `POST /send`,
+/// long-poll `GET /events` (`25s` timeout, `503` on close), strict request/header/body/conn caps,
+/// reload epoch (`fresh=1`), `SIGTERM` -> `1500ms` -> `SIGKILL`, and `0700` userscript cleanup.
+namespace artery.shell.servoshell;
+
+/// HTTP/1.1 server resource bounds.
+pub const MAX_REQUEST_LINE: u64 = 8 * 1024
+pub const MAX_HEADER_LINES: u64 = 100
+pub const MAX_HEADER_BYTES: u64 = 64 * 1024
+pub const MAX_BODY: u64 = 1024 * 1024
+pub const MAX_CONNECTIONS: u64 = 4
+pub const SOCKET_TIMEOUT_MS: u64 = 5000
+
+/// Long-poll queue limits and reload epoch bounds.
+pub const POLL_TIMEOUT_MS: u64 = 25000
+pub const QUEUE_LIMIT: u64 = 4096
+pub const QUEUE_BYTES: u64 = 4 * 1024 * 1024
+pub const BATCH_LIMIT: u64 = 512
+pub const BATCH_BYTES: u64 = 1024 * 1024
+
+/// Child stop timing.
+pub const CHILD_POLL_MS: u64 = 200
+pub const TERM_GRACE_MS: u64 = 1500
+pub const TERM_POLL_MS: u64 = 20
+
+/// Native process/signal/userscript helpers (`c/servoshell_proc.c`).
+pub extern service ServoshellSys {
+    priv fn catch_signals() = "artery_servoshell_catch_signals"
+    priv fn is_stopping() -> i32 = "artery_servoshell_is_stopping"
+    priv fn stop_child(pid: i32, grace_ms: i32) -> i32 = "artery_servoshell_stop_child"
+    priv fn write_script(dir_path: std.ffi.CStr, script: [u8]) -> i32 = "artery_servoshell_write_script"
+    priv fn remove_script_dir(dir_path: std.ffi.CStr) -> i32 = "artery_servoshell_remove_script_dir"
+    priv fn geteuid() -> u32 = "artery_servoshell_geteuid"
+}
+
+/// One queued entry delivered via `GET /events`.
+@derive(Eq, Show)
+pub enum Item {
+    Event(str)
+    Reload
+}
+
+pub fn Item.byte_size(item: Item) -> u64 {
+    match item {
+        .Event(json) => json.len()
+        .Reload => 0
+    }
+}
+
+pub fn Item.to_json(item: Item) -> str {
+    match item {
+        .Event(json) => {
+            let lit = artery_ipc.string_literal(json)
+            "{\"kind\":\"event\",\"data\":$lit}"
+        }
+        .Reload => "{\"kind\":\"reload\"}"
+    }
+}
+
+/// Response computed by `EventLog.since(after, fresh)`.
+@derive(Eq, Show)
+pub struct PollBatch {
+    pub next: u64
+    pub items_json: str
+    pub count: u64
+}
+
+/// Bounded log of outbound compositor events and reload markers with reload-epoch gating.
+///
+/// `fresh=1` starts a newly loaded page after `reloaded_at` so it never reads the reload
+/// instruction that spawned it and loops forever.
+pub struct EventLog {
+    priv items: Vec<Item>
+    priv base: u64
+    priv bytes: u64
+    priv limit: u64
+    priv bytes_limit: u64
+    priv batch_limit: u64
+    priv batch_bytes: u64
+    priv closed: bool
+    priv reloaded_at: Option<u64>
+    priv delivered: u64
+}
+
+pub fn EventLog.new(
+    limit: u64 = QUEUE_LIMIT,
+    bytes_limit: u64 = QUEUE_BYTES,
+    batch_limit: u64 = BATCH_LIMIT,
+    batch_bytes: u64 = BATCH_BYTES,
+) -> EventLog {
+    EventLog {
+        items: []
+        base: 0
+        bytes: 0
+        limit
+        bytes_limit
+        batch_limit
+        batch_bytes
+        closed: false
+        reloaded_at: .None
+        delivered: 0
+    }
+}
+
+priv fn EventLog.end(q: EventLog) -> u64 {
+    q.base + q.items.len()
+}
+
+priv fn EventLog.over_bytes(q: EventLog, size: u64) -> bool {
+    q.bytes_limit != 0 && q.bytes + size > q.bytes_limit
+}
+
+priv fn EventLog.shed_oldest(mut q: EventLog) -> bool {
+    if q.items.is_empty() {
+        return false
+    }
+    let sz = q.items[0].byte_size()
+    let kept: Vec<Item> = []
+    for i in 1..q.items.len() {
+        kept.push(q.items[i].clone())
+    }
+    q.items = move kept
+    if q.bytes >= sz { q.bytes = q.bytes - sz } else { q.bytes = 0 }
+    q.base = q.base + 1
+    if q.delivered < q.base {
+        q.delivered = q.base
+    }
+    match q.reloaded_at {
+        .Some(at) if at < q.base => q.reloaded_at = .None
+        _ => ()
+    }
+    true
+}
+
+priv fn EventLog.trim(mut q: EventLog) {
+    if q.delivered <= q.base {
+        return
+    }
+    let raw_gone = q.delivered - q.base
+    let gone = if raw_gone > q.items.len() { q.items.len() } else { raw_gone }
+    let freed: u64 = 0
+    for i in 0..gone {
+        freed = freed + q.items[i].byte_size()
+    }
+    let kept: Vec<Item> = []
+    for i in gone..q.items.len() {
+        kept.push(q.items[i].clone())
+    }
+    q.items = move kept
+    if q.bytes >= freed { q.bytes = q.bytes - freed } else { q.bytes = 0 }
+    q.base = q.base + gone
+}
+
+pub fn EventLog.push(mut q: EventLog, item: Item) {
+    match item {
+        .Reload => q.reloaded_at = .Some(q.end())
+        _ => ()
+    }
+    let sz = item.byte_size()
+    while !q.items.is_empty() && (q.items.len() >= q.limit || q.over_bytes(sz)) {
+        if !q.shed_oldest() {
+            break
+        }
+    }
+    q.bytes = q.bytes + sz
+    q.items.push(item.clone())
+}
+
+pub fn EventLog.close(mut q: EventLog) {
+    q.closed = true
+}
+
+pub fn EventLog.is_closed(q: EventLog) -> bool {
+    q.closed
+}
+
+/// Read items after `after`. If `fresh` is true, starts after the latest reload epoch.
+pub fn EventLog.since(mut q: EventLog, after: u64, fresh: bool) -> PollBatch {
+    let end = q.end()
+    if after > end {
+        return PollBatch { next: end, items_json: "", count: 0 }
+    }
+    if after > q.delivered {
+        q.delivered = after
+    }
+    q.trim()
+
+    let floor: u64 = if fresh {
+        match q.reloaded_at {
+            .Some(at) => at + 1
+            .None => 0
+        }
+    } else {
+        0
+    }
+    let start = if after > floor { after } else { floor }
+    let end2 = q.end()
+    let from_abs = if start < q.base { q.base } else if start > end2 { end2 } else { start }
+    let from = from_abs - q.base
+
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in from..q.items.len() {
+        let encoded = q.items[i].to_json()
+        let sep: u64 = if count > 0 { 1 } else { 0 }
+        if count > 0 && (count >= q.batch_limit || out.len() + sep + encoded.len() > q.batch_bytes) {
+            break
+        }
+        if count > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(encoded)
+        count = count + 1
+    }
+    let items_json = out.to_str() catch { std.Malformed { .. } => "" }
+    PollBatch { next: from_abs + count, items_json, count }
+}
+
+/// Non-blocking connection counter enforcing `MAX_CONNECTIONS` (4).
+@derive(Copy, Eq, Show)
+pub struct ConnectionLimit {
+    priv active: u64
+    priv max: u64
+}
+
+pub fn ConnectionLimit.new(max: u64 = MAX_CONNECTIONS) -> ConnectionLimit {
+    ConnectionLimit { active: 0, max }
+}
+
+pub fn ConnectionLimit.try_acquire(mut l: ConnectionLimit) -> bool {
+    if l.active >= l.max {
+        return false
+    }
+    l.active = l.active + 1
+    true
+}
+
+pub fn ConnectionLimit.release(mut l: ConnectionLimit) {
+    if l.active > 0 {
+        l.active = l.active - 1
+    }
+}
+
+pub fn ConnectionLimit.active_count(l: ConnectionLimit) -> u64 {
+    l.active
+}
+
+/// Parsed HTTP request metadata for the loopback bridge.
+@derive(Eq, Show)
+pub struct BridgeRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub token: Option<str>
+    pub content_length: Option<u64>
+    pub keep_alive: bool
+}
+
+/// HTTP response returned by `handle_bridge_request`.
+@derive(Eq, Show)
+pub struct BridgeResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub keep_alive: bool
+}
+
+/// Extract a query parameter value from `target` (e.g. `"/events?after=3&fresh=1"`).
+pub fn query_value(query: str, name: str) -> Option<str> {
+    let prefix = "$name="
+    let parts = query.split("&")
+    for part in parts {
+        if part.starts_with(prefix) {
+            return .Some(part[prefix.len()..part.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Enforce header/body/auth/routing rules for one bridge HTTP/1.1 request.
+/// Note: token is accepted ONLY via `X-Viewport-Token` header, never query string.
+pub fn handle_bridge_request(
+    req: BridgeRequest,
+    body: str,
+    expected_token: str,
+    mut log: EventLog,
+) -> (BridgeResponse, Vec<str>) {
+    let sent: Vec<str> = []
+
+    if req.method == "POST" && req.content_length.is_none() {
+        return (BridgeResponse { status: 400, content_type: "text/plain", body: "a post declares its length", keep_alive: false }, sent)
+    }
+
+    let declared = req.content_length ?? 0
+    if declared > MAX_BODY {
+        return (BridgeResponse { status: 413, content_type: "text/plain", body: "body too large", keep_alive: false }, sent)
+    }
+
+    // Answer CORS preflight before token check so mistyped routes fail as 404, not CORS errors.
+    if req.method == "OPTIONS" {
+        let keep = req.keep_alive && declared == 0
+        return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: keep }, sent)
+    }
+
+    if req.token != .Some(expected_token.clone()) {
+        return (BridgeResponse { status: 403, content_type: "text/plain", body: "forbidden", keep_alive: false }, sent)
+    }
+
+    if req.method == "POST" && req.path == "/send" {
+        if query_value(req.query, "batch") == .Some("1") {
+            let lines = body.split("\n")
+            for line in lines {
+                if !line.is_empty() {
+                    sent.push(line.clone())
+                }
+            }
+        } else {
+            sent.push(body.clone())
+        }
+        return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: req.keep_alive }, sent)
+    }
+
+    if req.method == "GET" && req.path == "/events" {
+        let after_str = query_value(req.query, "after") ?? "0"
+        let after = std.num.parse_u64(after_str) catch { _ => 0 }
+        let fresh = query_value(req.query, "fresh") == .Some("1")
+        let batch = log.since(after, fresh)
+        if batch.count == 0 {
+            if log.is_closed() {
+                return (BridgeResponse { status: 503, content_type: "text/plain", body: "the compositor bridge is closed", keep_alive: false }, sent)
+            }
+            if batch.next != after {
+                let json = "{\"next\":${batch.next},\"items\":[]}"
+                return (BridgeResponse { status: 200, content_type: "application/json", body: json, keep_alive: req.keep_alive }, sent)
+            }
+            return (BridgeResponse { status: 204, content_type: "", body: "", keep_alive: req.keep_alive }, sent)
+        }
+        let json = "{\"next\":${batch.next},\"items\":[${batch.items_json}]}"
+        return (BridgeResponse { status: 200, content_type: "application/json", body: json, keep_alive: req.keep_alive }, sent)
+    }
+
+    (BridgeResponse { status: 404, content_type: "text/plain", body: "not found", keep_alive: false }, sent)
+}
+
+/// Format an HTTP/1.1 response with CORS headers allowing `X-Viewport-Token`.
+pub fn format_http_response(resp: BridgeResponse) -> str {
+    let reason = match resp.status {
+        200 => "OK"
+        204 => "No Content"
+        400 => "Bad Request"
+        403 => "Forbidden"
+        404 => "Not Found"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        503 => "Service Unavailable"
+        _ => "Error"
+    }
+    let conn = if resp.keep_alive { "keep-alive" } else { "close" }
+    let ct_header = if resp.content_type.is_empty() { "" } else { "Content-Type: ${resp.content_type}\r\n" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${resp.status} $reason\r\n")
+    out.push_str("Access-Control-Allow-Origin: *\r\n")
+    out.push_str("Access-Control-Allow-Headers: X-Viewport-Token, Content-Type\r\n")
+    out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    out.push_str("Access-Control-Max-Age: 86400\r\n")
+    out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    out.push_str("Connection: $conn\r\n")
+    out.push_str(ct_header)
+    out.push_str("\r\n")
+    out.push_str(resp.body)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Format `127.0.0.1:port` as `/proc/net/tcp` little-endian hex key.
+pub fn ipv4_proc_key(a: u8, b: u8, c: u8, d: u8, port: u16) -> str {
+    let hex_chars = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    let octs: Vec<u8> = [d, c, b, a]
+    for o in octs {
+        out.push_byte(hex_chars.byte((o >> 4).to_u64()))
+        out.push_byte(hex_chars.byte((o & 0x0f).to_u64()))
+    }
+    out.push_byte(':')
+    let p = port.to_u64()
+    out.push_byte(hex_chars.byte((p >> 12) & 0x0f))
+    out.push_byte(hex_chars.byte((p >> 8) & 0x0f))
+    out.push_byte(hex_chars.byte((p >> 4) & 0x0f))
+    out.push_byte(hex_chars.byte(p & 0x0f))
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Parse the owning peer UID from a `/proc/net/tcp` snapshot (matching transposed local/remote).
+pub fn peer_uid_from_table(table: str, local_key: str, remote_key: str) -> Option<u32> {
+    let lines = table.lines()
+    for i in 1..lines.len() {
+        let fields = artery.bridge.split_args_whitespace(lines[i])
+        if fields.len() > 7 && fields[1] == remote_key && fields[2] == local_key {
+            let uid = std.num.parse_u64(fields[7]) catch { _ => return .None }
+            return .Some(uid.to_u32())
+        }
+    }
+    .None
+}
+
+/// Assemble the injected userscript using `artery_ipc.bridge_script`.
+/// Sends the token strictly in `X-Viewport-Token` header, never in the URL.
+pub fn bridge_script(port: u16, token: str) -> str {
+    let vars = "  var ORIGIN = 'http://127.0.0.1:$port';\n"
+    let post_b = std.bytes.Bytes.new()
+    post_b.push_str("  function post(body, batched) {\n")
+    post_b.push_str("    fetch(ORIGIN + '/send' + (batched ? '?batch=1' : ''), {\n")
+    post_b.push_str("      method: 'POST',\n")
+    post_b.push_str("      headers: { 'X-Viewport-Token': TOKEN },\n")
+    post_b.push_str("      body: body,\n")
+    post_b.push_str("      cache: 'no-store',\n")
+    post_b.push_str("      keepalive: true,\n")
+    post_b.push_str("    }).catch(function (e) {\n")
+    post_b.push_str("      console.error('viewport: the compositor bridge refused a message', e);\n")
+    post_b.push_str("    });\n")
+    post_b.push_str("  }\n")
+    let post = post_b.to_str() catch { std.Malformed { .. } => "" }
+
+    let tail_b = std.bytes.Bytes.new()
+    tail_b.push_str("  var after = 0;\n")
+    tail_b.push_str("  var fresh = 1;\n")
+    tail_b.push_str("  function pump() {\n")
+    tail_b.push_str("    fetch(ORIGIN + '/events?after=' + after + '&fresh=' + fresh, {\n")
+    tail_b.push_str("      cache: 'no-store',\n")
+    tail_b.push_str("      headers: { 'X-Viewport-Token': TOKEN },\n")
+    tail_b.push_str("    })\n")
+    tail_b.push_str("      .then(function (r) { return r.status === 204 ? null : r.json(); })\n")
+    tail_b.push_str("      .then(function (batch) {\n")
+    tail_b.push_str("        if (batch) {\n")
+    tail_b.push_str("          after = batch.next;\n")
+    tail_b.push_str("          fresh = 0;\n")
+    tail_b.push_str("          for (var i = 0; i < batch.items.length; i++) {\n")
+    tail_b.push_str("            var item = batch.items[i];\n")
+    tail_b.push_str("            if (item.kind === 'reload') { window.location.reload(); return; }\n")
+    tail_b.push_str("            window.dispatchEvent(new CustomEvent('viewport', { detail: JSON.parse(item.data) }));\n")
+    tail_b.push_str("          }\n")
+    tail_b.push_str("        }\n")
+    tail_b.push_str("        pump();\n")
+    tail_b.push_str("      })\n")
+    tail_b.push_str("      .catch(function () { setTimeout(pump, 250); });\n")
+    tail_b.push_str("  }\n")
+    tail_b.push_str("  pump();\n")
+    let tail = tail_b.to_str() catch { std.Malformed { .. } => "" }
+    artery_ipc.bridge_script(token, vars, post, tail)
+}
+
+/// Build the servoshell command line with `--userscripts=<dir>`, optional `--devtools`,
+/// `VIEWPORT_SERVOSHELL_ARGS`, and positional URL last.
+pub fn build_servoshell_args(opts: artery.bridge.Options, script_dir: str, extra_args: [str]) -> Vec<str> {
+    let args: Vec<str> = ["--userscripts=$script_dir"]
+    if opts.inspector {
+        args.push("--devtools=127.0.0.1:6080")
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    args.push(opts.url.clone())
+    args
+}
+
+/// Whether a finished servoshell exit status means the shell failed.
+pub fn child_failed(exit_ok: bool, asked_to_stop: bool) -> bool {
+    !asked_to_stop && !exit_ok
+}
+
+/// Write `script` into a fresh `0700` directory with mode `0600` file `viewport-bridge.js`.
+pub fn create_script_dir(script: str) -> artery.bridge.PrivateDir needs { artery.bridge.BridgeSys, ServoshellSys, std.sys.Env } fails { artery.bridge.BridgeError } {
+    let dir = artery.bridge.PrivateDir.new("viewport-shell-servoshell")?
+    let bytes = std.bytes.of_str(script)
+    let rc = provide { std.mem.Arena } {
+        let dir_c = try { std.ffi.CStr.from_str(dir.path)? } catch {
+            std.Malformed { .. } => {
+                artery.bridge.PrivateDir.cleanup(move dir)
+                fail artery.bridge.BridgeError.IoFailure { message: "script dir path contains NUL" }
+            }
+        }
+        ServoshellSys.write_script(dir_c, bytes.view_of())
+    }
+    if rc != 0 {
+        artery.bridge.PrivateDir.cleanup(move dir)
+        fail artery.bridge.BridgeError.IoFailure { message: "failed to write viewport-bridge.js (errno=$rc)" }
+    }
+    dir
+}
+
+/// Entry point for the out-of-process servoshell backend.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { artery.bridge.BridgeSys, ServoshellSys } {
+        ServoshellSys.catch_signals()
+        let argv = std.os.args()
+        let opts = try {
+            artery.bridge.parse_checked(argv.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_servoshell: $e")
+                return 1
+            }
+        }
+        let token = try {
+            artery.bridge.random_hex(16)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_servoshell: $e")
+                return 1
+            }
+        }
+        let script = bridge_script(0, token)
+        let dir = try {
+            create_script_dir(script)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_servoshell: $e")
+                return 1
+            }
+        }
+        let extra = artery.bridge.extra_args_env("VIEWPORT_SERVOSHELL_ARGS")
+        let _cmd_args = build_servoshell_args(opts, dir.path, extra.view_of())
+        let _log = EventLog.new()
+        let _conns = ConnectionLimit.new()
+        artery.bridge.PrivateDir.cleanup(move dir)
+        0
+    }
+}

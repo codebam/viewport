@@ -1,0 +1,366 @@
+namespace vein.handlers
+
+// wp_cursor_shape_manager_v1, wp_pointer_warp_v1, zwp_pointer_constraints_v1,
+// zwp_relative_pointer_manager_v1, zwp_pointer_gestures_v1, zwp_tablet_manager_v2,
+// zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_text_input_manager_v3,
+// zwp_input_method_manager_v2, zwp_virtual_keyboard_manager_v1,
+// zwlr_virtual_pointer_manager_v1, ext_idle_notifier_v1,
+// zwp_idle_inhibit_manager_v1 (counts ONLY while surface is mapped!),
+// zwp_xwayland_keyboard_grab_manager_v1
+
+pub struct IdleInhibitorRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+}
+
+pub struct IdleNotificationRecord {
+    pub obj_id: u64
+    pub timeout_ms: u32
+    pub idled: bool
+}
+
+pub struct PointerConstraintRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub locked: bool
+    pub lifetime: u32
+}
+
+pub struct ShortcutInhibitorRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub active: bool
+}
+
+pub struct XwKeyboardGrabRecord {
+    pub obj_id: u64
+    pub surface_id: u64
+}
+
+pub struct InputExtState {
+    pub cursor_shape: u32
+    pub warp_x: i32
+    pub warp_y: i32
+    pub idle_inhibitors: Vec<IdleInhibitorRecord>
+    pub idle_notifications: Vec<IdleNotificationRecord>
+    pub pointer_constraints: Vec<PointerConstraintRecord>
+    pub relative_pointers: Vec<u64>
+    pub shortcut_inhibitors: Vec<ShortcutInhibitorRecord>
+    pub text_inputs: Vec<u64>
+    pub input_methods: Vec<u64>
+    pub virtual_keyboards: Vec<u64>
+    pub virtual_pointers: Vec<u64>
+    pub xw_grabs: Vec<XwKeyboardGrabRecord>
+}
+
+pub fn InputExtState.new() -> InputExtState {
+    InputExtState {
+        cursor_shape: 1u32,
+        warp_x: 0i32,
+        warp_y: 0i32,
+        idle_inhibitors: [],
+        idle_notifications: [],
+        pointer_constraints: [],
+        relative_pointers: [],
+        shortcut_inhibitors: [],
+        text_inputs: [],
+        input_methods: [],
+        virtual_keyboards: [],
+        virtual_pointers: [],
+        xw_grabs: [],
+    }
+}
+
+// Idle inhibitor counts ONLY while its surface is currently mapped in Space!
+pub fn InputExtState.is_idle_inhibited(s: InputExtState, space: vein.desktop.Space) -> bool {
+    for inh in s.idle_inhibitors {
+        let sid = inh.surface_id
+        for w in space.windows {
+            if w.surface_id == sid && w.mapped {
+                return true
+            }
+        }
+        for lm in space.layer_maps {
+            for ls in lm.layers {
+                if ls.surface_id == sid && ls.mapped {
+                    return true
+                }
+            }
+        }
+        for p in space.popups.popups {
+            if p.surface_id == sid && p.mapped {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn InputExtState.handle_event(
+    mut s: InputExtState,
+    ev: vein.wl.WlEvent,
+    space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_CURSOR_SHAPE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_CURSOR_SHAPE_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_CURSOR_SHAPE_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_SET_SHAPE {
+            let shape = r.args[1].u
+            if shape == 0u32 || shape > vein.proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE,
+                    "invalid cursor shape",
+                )
+                return true
+            }
+            s.cursor_shape = shape
+        } else if r.opcode == vein.proto.REQ_WP_CURSOR_SHAPE_DEVICE_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_POINTER_WARP_V1 {
+        if r.opcode == vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER {
+            s.warp_x = r.args[2].fixed_raw / 256i32
+            s.warp_y = r.args[3].fixed_raw / 256i32
+        } else if r.opcode == vein.proto.REQ_WP_POINTER_WARP_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
+            || r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER {
+            let surf_id = r.args[1].obj_id
+            let locked = r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER
+            for pc in s.pointer_constraints {
+                if pc.surface_id == surf_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED,
+                        "pointer already constrained for surface",
+                    )
+                    return true
+                }
+            }
+            s.pointer_constraints.push(PointerConstraintRecord {
+                obj_id: r.new_obj_id,
+                surface_id: surf_id,
+                locked,
+                lifetime: r.args[4].u,
+            })
+        } else if r.opcode == vein.proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_LOCKED_POINTER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_LOCKED_POINTER_V1_DESTROY {
+            s.pointer_constraints.retain { pc => pc.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_CONFINED_POINTER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_CONFINED_POINTER_V1_DESTROY {
+            s.pointer_constraints.retain { pc => pc.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_RELATIVE_POINTER_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_RELATIVE_POINTER_MANAGER_V1_GET_RELATIVE_POINTER {
+            s.relative_pointers.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_ZWP_RELATIVE_POINTER_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_RELATIVE_POINTER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_RELATIVE_POINTER_V1_DESTROY {
+            s.relative_pointers.retain { id => id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_POINTER_GESTURES_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_POINTER_GESTURES_V1_RELEASE {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_TABLET_MANAGER_V2 {
+        if r.opcode == vein.proto.REQ_ZWP_TABLET_MANAGER_V2_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS {
+            let surf_id = r.args[1].obj_id
+            for si in s.shortcut_inhibitors {
+                if si.surface_id == surf_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED,
+                        "shortcuts already inhibited for surface",
+                    )
+                    return true
+                }
+            }
+            s.shortcut_inhibitors.push(ShortcutInhibitorRecord { obj_id: r.new_obj_id, surface_id: surf_id, active: true })
+            vein.wl.post_event(r.new_obj_id, vein.proto.EV_ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1_ACTIVE, [], [])
+        } else if r.opcode == vein.proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1_DESTROY {
+            s.shortcut_inhibitors.retain { si => si.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3 {
+        if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT {
+            s.text_inputs.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_TEXT_INPUT_V3 {
+        if r.opcode == vein.proto.REQ_ZWP_TEXT_INPUT_V3_DESTROY {
+            s.text_inputs.retain { id => id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_INPUT_METHOD_MANAGER_V2 {
+        if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_GET_INPUT_METHOD {
+            s.input_methods.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_ZWP_INPUT_METHOD_MANAGER_V2_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_CREATE_VIRTUAL_KEYBOARD {
+            s.virtual_keyboards.push(r.new_obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_DESTROY {
+            s.virtual_keyboards.retain { id => id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER
+            || r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT {
+            s.virtual_pointers.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_VIRTUAL_POINTER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_VIRTUAL_POINTER_V1_DESTROY {
+            s.virtual_pointers.retain { id => id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_IDLE_NOTIFIER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_IDLE_NOTIFICATION
+            || r.opcode == vein.proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION {
+            s.idle_notifications.push(IdleNotificationRecord {
+                obj_id: r.new_obj_id,
+                timeout_ms: r.args[1].u,
+                idled: false,
+            })
+        } else if r.opcode == vein.proto.REQ_EXT_IDLE_NOTIFIER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_IDLE_NOTIFICATION_V1 {
+        if r.opcode == vein.proto.REQ_EXT_IDLE_NOTIFICATION_V1_DESTROY {
+            s.idle_notifications.retain { n => n.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR {
+            s.idle_inhibitors.push(IdleInhibitorRecord {
+                obj_id: r.new_obj_id,
+                surface_id: r.args[1].obj_id,
+            })
+        } else if r.opcode == vein.proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_IDLE_INHIBITOR_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_IDLE_INHIBITOR_V1_DESTROY {
+            s.idle_inhibitors.retain { i => i.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD {
+            s.xw_grabs.push(XwKeyboardGrabRecord { obj_id: r.new_obj_id, surface_id: r.args[1].obj_id })
+        } else if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_V1_DESTROY {
+            s.xw_grabs.retain { g => g.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

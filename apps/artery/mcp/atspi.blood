@@ -1,0 +1,355 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// AT-SPI accessibility bus client using `dbus_connection_open_private` P2P.
+/// Supports `DoAction`, `Value.CurrentValue`, and `EditableText` with read-back
+/// verification (`path: "ax"`, `verified: true`, `effect: "confirmed"`) and
+/// honest degradation codes (`a11y_unavailable`, `a11y_no_app`, `a11y_no_pid`,
+/// `a11y_no_action`, `a11y_not_settable`, `a11y_not_editable`, `a11y_action_refused`).
+namespace artery.mcp
+
+pub const A11Y_BUS_NAME: str = "org.a11y.Bus"
+pub const A11Y_BUS_PATH: str = "/org/a11y/bus"
+pub const A11Y_BUS_IFACE: str = "org.a11y.Bus"
+
+pub const ATSPI_REGISTRY_BUS: str = "org.a11y.atspi.Registry"
+pub const ATSPI_ROOT_PATH: str = "/org/a11y/atspi/accessible/root"
+pub const ATSPI_ACCESSIBLE_IFACE: str = "org.a11y.atspi.Accessible"
+pub const ATSPI_ACTION_IFACE: str = "org.a11y.atspi.Action"
+pub const ATSPI_VALUE_IFACE: str = "org.a11y.atspi.Value"
+pub const ATSPI_TEXT_IFACE: str = "org.a11y.atspi.Text"
+pub const ATSPI_EDITABLE_TEXT_IFACE: str = "org.a11y.atspi.EditableText"
+
+pub const MAX_A11Y_ELEMENTS_DEFAULT: u64 = 256
+pub const MAX_A11Y_DEPTH_DEFAULT: u64 = 16
+pub const MAX_A11Y_TEXT_DEFAULT: u64 = 4096
+pub const MAX_A11Y_ELEMENTS_LIMIT: u64 = 10000
+pub const MAX_A11Y_DEPTH_LIMIT: u64 = 64
+pub const MAX_A11Y_TEXT_LIMIT: u64 = 65536
+pub const A11Y_CALL_TIMEOUT_MS: i32 = 2000
+
+/// Stable AT-SPI degradation / refusal codes surfaced to MCP clients.
+pub const CODE_A11Y_UNAVAILABLE: str = "a11y_unavailable"
+pub const CODE_A11Y_NO_APP: str = "a11y_no_app"
+pub const CODE_A11Y_NO_PID: str = "a11y_no_pid"
+pub const CODE_A11Y_NO_ACTION: str = "a11y_no_action"
+pub const CODE_A11Y_NOT_SETTABLE: str = "a11y_not_settable"
+pub const CODE_A11Y_NOT_EDITABLE: str = "a11y_not_editable"
+pub const CODE_A11Y_ACTION_REFUSED: str = "a11y_action_refused"
+
+/// Per-call bounds for walking one window's accessibility tree.
+@derive(Copy)
+pub struct A11yBounds {
+    pub enabled: bool
+    pub max_elements: u64
+    pub max_depth: u64
+    pub max_text: u64
+}
+
+pub fn A11yBounds.default() -> A11yBounds {
+    A11yBounds {
+        enabled: true,
+        max_elements: MAX_A11Y_ELEMENTS_DEFAULT,
+        max_depth: MAX_A11Y_DEPTH_DEFAULT,
+        max_text: MAX_A11Y_TEXT_DEFAULT,
+    }
+}
+
+/// One AT-SPI accessible element attached to a captured window.
+/// `dest` and `path` stay server-side only; clients address it via opaque token `sXXXXXXXX:ID:eN`.
+pub struct ElementInfo {
+    pub index: u64
+    pub role: str
+    pub name: str
+    pub description: str
+    pub interfaces: Vec<str>
+    pub actions: Vec<str>
+    pub value: Option<f64>
+    pub value_text: Option<str>
+    pub text: Option<str>
+    pub editable: bool
+    pub dest: str
+    pub path: str
+}
+
+pub fn ElementInfo.has_interface(e: ElementInfo, iface: str) -> bool {
+    for item in e.interfaces {
+        if item == iface { return true }
+    }
+    false
+}
+
+/// Outcome of an AX background action with honest read-back verification.
+pub struct AxVerdict {
+    pub ok: bool
+    pub path: str
+    pub verified: bool
+    pub effect: str
+    pub code: Option<str>
+    pub message: str
+}
+
+pub fn AxVerdict.confirmed(message: str) -> AxVerdict {
+    AxVerdict {
+        ok: true,
+        path: "ax",
+        verified: true,
+        effect: "confirmed",
+        code: .None,
+        message: message.clone(),
+    }
+}
+
+pub fn AxVerdict.unverified(message: str) -> AxVerdict {
+    AxVerdict {
+        ok: true,
+        path: "ax",
+        verified: false,
+        effect: "unverifiable",
+        code: .None,
+        message: message.clone(),
+    }
+}
+
+pub fn AxVerdict.refused(code: str, message: str) -> AxVerdict {
+    AxVerdict {
+        ok: false,
+        path: "ax",
+        verified: false,
+        effect: "refused",
+        code: .Some(code.clone()),
+        message: message.clone(),
+    }
+}
+
+/// Return the appropriate degradation code when an element index is missing
+/// from a window, preserving the window's `a11y_code` instead of flattening to `no_such_element`.
+pub fn missing_element_code(a11y_code: Option<str>, elements_empty: bool) -> str {
+    if elements_empty {
+        if a11y_code is .Some(c) && !c.is_empty() {
+            return c.clone()
+        }
+    }
+    "no_such_element"
+}
+
+/// Look up the AT-SPI accessibility bus address from `org.a11y.Bus.GetAddress`
+/// on the session bus and open a private P2P connection via `dbus_connection_open_private`.
+pub fn open_atspi_bus() -> Result<artery.services.DbusConn, str> needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let session = try {
+        artery.services.DbusConn.open_session()?
+    } catch {
+        artery.services.DbusError { message } => return .Err(CODE_A11Y_UNAVAILABLE),
+    }
+    let addr_msg = try {
+        session.call(
+            A11Y_BUS_NAME,
+            A11Y_BUS_PATH,
+            A11Y_BUS_IFACE,
+            "GetAddress",
+            artery.services.TlvEncoder.new(),
+            A11Y_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        _ => {
+            let s = session
+            s.close()
+            return .Err(CODE_A11Y_UNAVAILABLE)
+        }
+    }
+    let s = session
+    s.close()
+    let dec = artery.services.TlvDecoder.new(addr_msg.body)
+    let addr = try { dec.read_str()? } catch { std.Malformed { .. } => return .Err(CODE_A11Y_UNAVAILABLE) }
+    if addr.is_empty() {
+        return .Err(CODE_A11Y_UNAVAILABLE)
+    }
+    try {
+        .Ok(artery.services.DbusConn.open_private(addr)?)
+    } catch {
+        _ => .Err(CODE_A11Y_UNAVAILABLE),
+    }
+}
+
+/// Query `org.a11y.atspi.Value.CurrentValue` via `org.freedesktop.DBus.Properties.Get`.
+pub fn ax_read_value(
+    conn: artery.services.DbusConn,
+    dest: str,
+    path: str,
+) -> Option<f64> needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_str(ATSPI_VALUE_IFACE)
+    enc.push_str("CurrentValue")
+    let reply = try {
+        conn.call(
+            dest,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            enc,
+            A11Y_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        _ => return .None,
+    }
+    let dec = artery.services.TlvDecoder.new(reply.body)
+    let _sig = try { dec.enter_variant()? } catch { std.Malformed { .. } => return .None }
+    try { Option<f64>.Some(dec.read_f64()?) } catch { std.Malformed { .. } => Option<f64>.None }
+}
+
+/// Query `org.a11y.atspi.Text.GetText(0, -1)`.
+pub fn ax_read_text(
+    conn: artery.services.DbusConn,
+    dest: str,
+    path: str,
+) -> Option<str> needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_i32(0)
+    enc.push_i32(-1)
+    let reply = try {
+        conn.call(dest, path, ATSPI_TEXT_IFACE, "GetText", enc, A11Y_CALL_TIMEOUT_MS)?
+    } catch {
+        _ => return .None,
+    }
+    let dec = artery.services.TlvDecoder.new(reply.body)
+    try { Option<str>.Some(dec.read_str()?) } catch { std.Malformed { .. } => Option<str>.None }
+}
+
+/// Invoke `org.a11y.atspi.Action.DoAction(0)` on an accessible element.
+pub fn ax_do_action(
+    conn: artery.services.DbusConn,
+    elem: ElementInfo,
+    pid: Option<i64>,
+) -> AxVerdict needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if pid is .None {
+        return AxVerdict.refused(CODE_A11Y_NO_PID, "window has no trusted pid for AT-SPI lookup")
+    }
+    if !elem.has_interface(ATSPI_ACTION_IFACE) || elem.actions.is_empty() {
+        return AxVerdict.refused(CODE_A11Y_NO_ACTION, "element exposes no AT-SPI Action")
+    }
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_i32(0)
+    let reply = try {
+        conn.call(elem.dest, elem.path, ATSPI_ACTION_IFACE, "DoAction", enc, A11Y_CALL_TIMEOUT_MS)?
+    } catch {
+        _ => return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "DoAction call failed"),
+    }
+    let dec = artery.services.TlvDecoder.new(reply.body)
+    let ok = try { Option<bool>.Some(dec.read_bool()?) } catch { std.Malformed { .. } => Option<bool>.None } ?? false
+    if !ok {
+        return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "accessible refused DoAction(0)")
+    }
+    AxVerdict.confirmed("DoAction(0) accepted by accessible")
+}
+
+/// Set numeric value via `org.a11y.atspi.Value.CurrentValue` with read-back verification.
+pub fn ax_set_numeric_value(
+    conn: artery.services.DbusConn,
+    elem: ElementInfo,
+    target: f64,
+) -> AxVerdict needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if !elem.has_interface(ATSPI_VALUE_IFACE) {
+        return AxVerdict.refused(CODE_A11Y_NOT_SETTABLE, "element does not implement Value")
+    }
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_str(ATSPI_VALUE_IFACE)
+    enc.push_str("CurrentValue")
+    enc.push_variant_f64(target)
+    try {
+        let _ = conn.call(
+            elem.dest,
+            elem.path,
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            enc,
+            A11Y_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        _ => return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "Value.CurrentValue Set failed"),
+    }
+    if ax_read_value(conn, elem.dest, elem.path) is .Some(after) {
+        let diff = if after >= target { after - target } else { target - after }
+        if diff <= 0.001 {
+            return AxVerdict.confirmed("Value.CurrentValue read-back matched")
+        }
+    }
+    AxVerdict.unverified("Value.CurrentValue updated without matching read-back")
+}
+
+/// Set or insert text via `org.a11y.atspi.EditableText` with read-back verification.
+pub fn ax_set_text(
+    conn: artery.services.DbusConn,
+    elem: ElementInfo,
+    text: str,
+) -> AxVerdict needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if !elem.has_interface(ATSPI_EDITABLE_TEXT_IFACE) || !elem.editable {
+        return AxVerdict.refused(CODE_A11Y_NOT_EDITABLE, "element is not editable via EditableText")
+    }
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_str(text)
+    let reply = try {
+        conn.call(
+            elem.dest,
+            elem.path,
+            ATSPI_EDITABLE_TEXT_IFACE,
+            "SetTextContents",
+            enc,
+            A11Y_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        _ => return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "SetTextContents failed"),
+    }
+    let dec = artery.services.TlvDecoder.new(reply.body)
+    let ok = try { Option<bool>.Some(dec.read_bool()?) } catch { std.Malformed { .. } => Option<bool>.None } ?? false
+    if !ok {
+        return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "accessible refused SetTextContents")
+    }
+    if ax_read_text(conn, elem.dest, elem.path) is .Some(after) {
+        if after == text {
+            return AxVerdict.confirmed("EditableText read-back matched")
+        }
+    }
+    AxVerdict.unverified("SetTextContents returned true without matching read-back")
+}
+
+/// Insert text at caret position via `org.a11y.atspi.EditableText.InsertText` with read-back check.
+pub fn ax_insert_text(
+    conn: artery.services.DbusConn,
+    elem: ElementInfo,
+    text: str,
+    caret: i32,
+) -> AxVerdict needs { artery.services.ArteryDbusSys, std.mem.Arena } {
+    if !elem.has_interface(ATSPI_EDITABLE_TEXT_IFACE) || !elem.editable {
+        return AxVerdict.refused(CODE_A11Y_NOT_EDITABLE, "element is not editable via EditableText")
+    }
+    let before = ax_read_text(conn, elem.dest, elem.path)
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_i32(caret)
+    enc.push_str(text)
+    enc.push_i32(text.len().to_i32())
+    let reply = try {
+        conn.call(
+            elem.dest,
+            elem.path,
+            ATSPI_EDITABLE_TEXT_IFACE,
+            "InsertText",
+            enc,
+            A11Y_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        _ => return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "InsertText failed"),
+    }
+    let dec = artery.services.TlvDecoder.new(reply.body)
+    let ok = try { Option<bool>.Some(dec.read_bool()?) } catch { std.Malformed { .. } => Option<bool>.None } ?? false
+    if !ok {
+        return AxVerdict.refused(CODE_A11Y_ACTION_REFUSED, "accessible refused InsertText")
+    }
+    if ax_read_text(conn, elem.dest, elem.path) is .Some(after) {
+        if before is .Some(prev) {
+            if after != prev && after.contains(text) {
+                return AxVerdict.confirmed("EditableText InsertText read-back verified")
+            }
+        } else if after.contains(text) {
+            return AxVerdict.confirmed("EditableText InsertText read-back verified")
+        }
+    }
+    AxVerdict.unverified("InsertText returned true without confirmed read-back")
+}

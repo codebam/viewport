@@ -1,0 +1,148 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit tests for `artery.shell.servoshell`.
+namespace artery.shell.servoshell;
+
+test "event log enforces reload epoch for fresh pages" {
+    let log = EventLog.new(16, 4096, 8, 4096)
+    log.push(.Event("{\"n\":1}"))
+    log.push(.Reload)
+    log.push(.Event("{\"n\":2}"))
+
+    let fresh = log.since(0, true)
+    assert fresh.count == 1
+    assert fresh.next == 3
+    assert fresh.items_json.contains("\\\"n\\\":2")
+
+    let established = log.since(0, false)
+    assert established.count == 3
+}
+
+test "event log returns 503 when closed with no remaining events" {
+    let log = EventLog.new()
+    log.close()
+    let req = BridgeRequest {
+        method: "GET"
+        path: "/events"
+        query: "after=0&fresh=1"
+        token: .Some("tok")
+        content_length: .None
+        keep_alive: true
+    }
+    let (resp, sent) = handle_bridge_request(req, "", "tok", mut log)
+    assert resp.status == 503
+    assert !resp.keep_alive
+    assert sent.is_empty()
+}
+
+test "handle_bridge_request enforces token header, CORS preflight, body cap, and batching" {
+    let log = EventLog.new()
+
+    // OPTIONS preflight succeeds before token check.
+    let pre = BridgeRequest {
+        method: "OPTIONS"
+        path: "/send"
+        query: ""
+        token: .None
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_pre, _) = handle_bridge_request(pre, "", "secret", mut log)
+    assert r_pre.status == 204
+
+    // Missing/wrong token is rejected with 403.
+    let bad_tok = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("wrong")
+        content_length: .Some(2)
+        keep_alive: true
+    }
+    let (r_bad, _) = handle_bridge_request(bad_tok, "{}", "secret", mut log)
+    assert r_bad.status == 403
+
+    // Oversized body is rejected with 413 before processing.
+    let big = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .Some(MAX_BODY + 1)
+        keep_alive: true
+    }
+    let (r_big, _) = handle_bridge_request(big, "", "secret", mut log)
+    assert r_big.status == 413
+
+    // POST /send without Content-Length is rejected with 400.
+    let no_len = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: ""
+        token: .Some("secret")
+        content_length: .None
+        keep_alive: true
+    }
+    let (r_nl, _) = handle_bridge_request(no_len, "{}", "secret", mut log)
+    assert r_nl.status == 400
+
+    // Batched POST /send splits on newline.
+    let batch = BridgeRequest {
+        method: "POST"
+        path: "/send"
+        query: "batch=1"
+        token: .Some("secret")
+        content_length: .Some(7)
+        keep_alive: true
+    }
+    let (r_ok, sent) = handle_bridge_request(batch, "{\"a\":1}\n{\"b\":2}", "secret", mut log)
+    assert r_ok.status == 204
+    assert sent.len() == 2
+}
+
+test "connection limit caps concurrent bridge connections at 4" {
+    let lim = ConnectionLimit.new()
+    assert lim.try_acquire()
+    assert lim.try_acquire()
+    assert lim.try_acquire()
+    assert lim.try_acquire()
+    assert !lim.try_acquire()
+    lim.release()
+    assert lim.try_acquire()
+    assert lim.active_count() == 4
+}
+
+test "bridge_script puts token only in X-Viewport-Token header" {
+    let s = bridge_script(4321, "deadbeef")
+    assert s.contains("http://127.0.0.1:4321")
+    assert s.contains("'X-Viewport-Token': TOKEN")
+    assert !s.contains("?t=")
+    assert !s.contains("&t=")
+}
+
+test "child_failed distinguishes crash from requested stop" {
+    assert !child_failed(true, false)
+    assert child_failed(false, false)
+    assert !child_failed(false, true)
+    assert !child_failed(true, true)
+}
+
+test "ipv4_proc_key and peer_uid_from_table match transposed row" {
+    let local = ipv4_proc_key(127, 0, 0, 1, 8080)
+    let remote = ipv4_proc_key(127, 0, 0, 1, 45000)
+    assert local == "0100007F:1F90"
+    let tb = std.bytes.Bytes.new()
+    tb.push_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n")
+    tb.push_str("   0: $local $remote 01 00000000:00000000 00:00000000 00000000   999\n")
+    tb.push_str("   1: $remote $local 01 00000000:00000000 00:00000000 00000000  1000\n")
+    let table = tb.to_str() catch { std.Malformed { .. } => "" }
+    assert peer_uid_from_table(table, local, remote) == .Some(1000)
+}
+
+test "script dir creation and cleanup uses 0700 dir and 0600 file" {
+    provide { artery.bridge.BridgeSys, ServoshellSys, std.sys.Env.Empty } {
+        let dir = try { create_script_dir("// bridge")? } catch { _ => { assert false; return } }
+        assert !dir.path.is_empty()
+        artery.bridge.PrivateDir.cleanup(move dir)
+    }
+}

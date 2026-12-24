@@ -1,0 +1,51 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/color_representation.rs`.
+/// Covers wp-color-representation-v1 matrix/range support and RGB vs YCbCr commit validation.
+namespace artery.tests
+
+test "color representation supports identity, bt601, bt709, and bt2020 matrices only" {
+    assert vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY)
+    assert vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601)
+    assert vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709)
+    assert vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020)
+
+    assert !vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC)
+    assert !vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_SMPTE240)
+    assert !vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020_CL)
+    assert !vein.handlers.is_supported_matrix(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_ICTCP)
+}
+
+test "color representation validates full/limited ranges and classifies ycbcr" {
+    assert vein.handlers.is_supported_range(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL)
+    assert vein.handlers.is_supported_range(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_LIMITED)
+    assert !vein.handlers.is_supported_range(0u32)
+    assert !vein.handlers.is_supported_range(99u32)
+
+    assert !vein.handlers.is_ycbcr_coefficients(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY)
+    assert vein.handlers.is_ycbcr_coefficients(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601)
+    assert vein.handlers.is_ycbcr_coefficients(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709)
+    assert vein.handlers.is_ycbcr_coefficients(vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020)
+}
+
+test "color representation rejects ycbcr coefficients on RGB buffers" {
+    assert vein.handlers.check_color_repr_commit_valid(
+        vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY,
+        false,
+    )
+    assert vein.handlers.check_color_repr_commit_valid(
+        vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709,
+        true,
+    )
+    assert !vein.handlers.check_color_repr_commit_valid(
+        vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601,
+        false,
+    )
+    assert !vein.handlers.check_color_repr_commit_valid(
+        vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709,
+        false,
+    )
+    assert !vein.handlers.check_color_repr_commit_valid(
+        vein.proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020,
+        false,
+    )
+}

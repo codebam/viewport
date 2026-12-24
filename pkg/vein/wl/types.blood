@@ -1,0 +1,160 @@
+namespace vein.wl
+
+pub const CAP_DEFAULT: u32 = 1u32
+pub const CAP_XWAYLAND: u32 = 2u32
+pub const CAP_SANDBOXED: u32 = 4u32
+
+pub const EV_CLIENT_CONNECT: u32 = 1u32
+pub const EV_CLIENT_DISCONNECT: u32 = 2u32
+pub const EV_GLOBAL_BIND: u32 = 3u32
+pub const EV_REQUEST: u32 = 4u32
+pub const EV_OBJ_DESTROY: u32 = 5u32
+pub const EV_SHM_SIGBUS: u32 = 6u32
+
+pub const ARG_NONE: u32 = 0u32
+pub const ARG_INT: u32 = 1u32
+pub const ARG_UINT: u32 = 2u32
+pub const ARG_FIXED: u32 = 3u32
+pub const ARG_STR: u32 = 4u32
+pub const ARG_OBJ: u32 = 5u32
+pub const ARG_NEW_ID: u32 = 6u32
+pub const ARG_ARRAY: u32 = 7u32
+pub const ARG_FD: u32 = 8u32
+
+@repr(C)
+@derive(Copy)
+pub struct RawArg {
+    pub kind: u32
+    pub iface_idx: u32
+    pub i: i32
+    pub u: u32
+    pub fixed_raw: i32
+    pub obj_id: u64
+    pub offset: u32
+    pub len: u32
+    pub fd: i32
+    pub _pad: u32
+}
+
+pub fn RawArg.empty() -> RawArg {
+    RawArg {
+        kind: 0u32,
+        iface_idx: 0u32,
+        i: 0i32,
+        u: 0u32,
+        fixed_raw: 0i32,
+        obj_id: 0u64,
+        offset: 0u32,
+        len: 0u32,
+        fd: -1i32,
+        _pad: 0u32,
+    }
+}
+
+pub fn RawArg.int(v: i32) -> RawArg {
+    let a = RawArg.empty()
+    a.kind = ARG_INT
+    a.i = v
+    a
+}
+
+pub fn RawArg.uint(v: u32) -> RawArg {
+    let a = RawArg.empty()
+    a.kind = ARG_UINT
+    a.u = v
+    a
+}
+
+pub fn RawArg.fixed_raw(v: i32) -> RawArg {
+    let a = RawArg.empty()
+    a.kind = ARG_FIXED
+    a.fixed_raw = v
+    a
+}
+
+pub fn RawArg.obj(id: u64) -> RawArg {
+    let a = RawArg.empty()
+    a.kind = ARG_OBJ
+    a.obj_id = id
+    a
+}
+
+pub fn RawArg.fd(fd: i32) -> RawArg {
+    let a = RawArg.empty()
+    a.kind = ARG_FD
+    a.fd = fd
+    a
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawEvent {
+    pub kind: u32
+    pub iface_idx: u32
+    pub opcode: u32
+    pub version: u32
+    pub client_id: u64
+    pub obj_id: u64
+    pub new_obj_id: u64
+    pub global_id: u32
+    pub arg_count: u32
+    pub args: [RawArg; 8]
+}
+
+pub fn RawEvent.zero() -> RawEvent {
+    RawEvent {
+        kind: 0u32,
+        iface_idx: 0u32,
+        opcode: 0u32,
+        version: 0u32,
+        client_id: 0u64,
+        obj_id: 0u64,
+        new_obj_id: 0u64,
+        global_id: 0u32,
+        arg_count: 0u32,
+        args: [RawArg.empty(); 8],
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ClientCreds {
+    pub cap_mask: u32
+    pub pid: i32
+    pub uid: u32
+    pub gid: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ShmCopyMeta {
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub format: u32
+    pub offset: i32
+    pub data_len: u32
+}
+
+pub struct WlEvent {
+    pub raw: RawEvent
+    pub payload: Vec<u8>
+}
+
+pub fn WlEvent.arg_str(e: WlEvent, idx: u64) -> str {
+    if idx >= e.raw.arg_count.to_u64() { return "" }
+    let a = e.raw.args[idx]
+    let start = a.offset.to_u64()
+    let end = start + a.len.to_u64()
+    if end > e.payload.len() { return "" }
+    std.text.from_utf8_slice(e.payload.view_of()[start..end]) ?? ""
+}
+
+pub fn WlEvent.arg_bytes(e: WlEvent, idx: u64) -> Vec<u8> {
+    if idx >= e.raw.arg_count.to_u64() { return [] }
+    let a = e.raw.args[idx]
+    let start = a.offset.to_u64()
+    let end = start + a.len.to_u64()
+    if end > e.payload.len() { return [] }
+    e.payload.view_of()[start..end].to_vec()
+}

@@ -1,0 +1,213 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// External C service declarations for libdbus-1 and libpipewire-0.3 shims.
+namespace artery.services
+
+/// Opaque handle to a libdbus-1 connection wrapper (`ArteryDbus *`).
+@repr(transparent)
+@derive(Copy)
+pub struct DbusHandle {
+    priv raw: u64
+}
+
+pub fn DbusHandle.null() -> DbusHandle {
+    DbusHandle { raw: 0 }
+}
+
+pub fn DbusHandle.is_null(h: DbusHandle) -> bool {
+    h.raw == 0
+}
+
+/// Opaque handle to a PipeWire video stream producer (`ArteryPwVideo *`).
+@repr(transparent)
+@derive(Copy)
+pub struct PwVideoHandle {
+    priv raw: u64
+}
+
+pub fn PwVideoHandle.null() -> PwVideoHandle {
+    PwVideoHandle { raw: 0 }
+}
+
+pub fn PwVideoHandle.is_null(h: PwVideoHandle) -> bool {
+    h.raw == 0
+}
+
+/// Opaque handle to a PipeWire audio playback stream (`ArteryPwAudio *`).
+@repr(transparent)
+@derive(Copy)
+pub struct PwAudioHandle {
+    priv raw: u64
+}
+
+pub fn PwAudioHandle.null() -> PwAudioHandle {
+    PwAudioHandle { raw: 0 }
+}
+
+pub fn PwAudioHandle.is_null(h: PwAudioHandle) -> bool {
+    h.raw == 0
+}
+
+/// Flat event header matching `ArteryDbusEvent` in `apps/artery/c/artery_dbus.h`.
+@repr(C)
+@derive(Copy)
+pub struct DbusEventRaw {
+    pub kind: u32
+    pub serial: u32
+    pub reply_serial: u32
+    pub body_len: u32
+    pub fd_count: u32
+    pub pad: u32
+    pub sender: [u8; 256]
+    pub path: [u8; 256]
+    pub iface: [u8; 256]
+    pub member: [u8; 256]
+    pub error_name: [u8; 256]
+    pub fds: [i32; 16]
+}
+
+pub fn DbusEventRaw.empty() -> DbusEventRaw {
+    DbusEventRaw {
+        kind: 0,
+        serial: 0,
+        reply_serial: 0,
+        body_len: 0,
+        fd_count: 0,
+        pad: 0,
+        sender: [0; 256],
+        path: [0; 256],
+        iface: [0; 256],
+        member: [0; 256],
+        error_name: [0; 256],
+        fds: [-1; 16],
+    }
+}
+
+/// Damage rectangle matching `ArteryPwDamage` in `apps/artery/c/artery_pipewire.h`.
+@repr(C)
+@derive(Copy)
+pub struct PwDamageRaw {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// External C service wrapping `apps/artery/c/artery_dbus.c`.
+pub shareable extern service ArteryDbusSys {
+    fn available() -> i32 = "artery_dbus_available"
+    fn open(bus_kind: i32, @ptr mut err_buf: [u8], err_cap: std.ffi.CSize) -> DbusHandle = "artery_dbus_open"
+    fn open_private(address: std.ffi.CStr, @ptr mut err_buf: [u8], err_cap: std.ffi.CSize) -> DbusHandle = "artery_dbus_open_private"
+    fn close(bus: DbusHandle) = "artery_dbus_close"
+    fn event_fd(bus: DbusHandle) -> i32 = "artery_dbus_event_fd"
+    fn unix_fd(bus: DbusHandle) -> i32 = "artery_dbus_unix_fd"
+    fn unique_name(bus: DbusHandle, @ptr mut out_buf: [u8], out_cap: std.ffi.CSize) -> i32 = "artery_dbus_unique_name"
+    fn request_name(bus: DbusHandle, name: std.ffi.CStr, flags: u32) -> i32 = "artery_dbus_request_name"
+    fn release_name(bus: DbusHandle, name: std.ffi.CStr) -> i32 = "artery_dbus_release_name"
+    fn add_match(bus: DbusHandle, rule: std.ffi.CStr) -> i32 = "artery_dbus_add_match"
+    fn remove_match(bus: DbusHandle, rule: std.ffi.CStr) -> i32 = "artery_dbus_remove_match"
+    fn dispatch(bus: DbusHandle, timeout_ms: i32) -> i32 = "artery_dbus_dispatch"
+    fn poll_event(
+        bus: DbusHandle,
+        mut out_ev: DbusEventRaw,
+        @ptr mut out_body: [u8],
+        out_body_cap: std.ffi.CSize,
+    ) -> i32 = "artery_dbus_poll_event"
+    fn call(
+        bus: DbusHandle,
+        dest: std.ffi.CStr,
+        path: std.ffi.CStr,
+        iface: std.ffi.CStr,
+        method: std.ffi.CStr,
+        @ptr body_tlv: [u8],
+        body_len: std.ffi.CSize,
+        arg_count: u32,
+        @ptr fds: [i32],
+        fd_count: u32,
+        timeout_ms: i32,
+        mut out_ev: DbusEventRaw,
+        @ptr mut out_body: [u8],
+        out_body_cap: std.ffi.CSize,
+    ) -> i32 = "artery_dbus_call"
+    fn send_reply(
+        bus: DbusHandle,
+        dest: std.ffi.CStr,
+        reply_serial: u32,
+        @ptr body_tlv: [u8],
+        body_len: std.ffi.CSize,
+        arg_count: u32,
+        @ptr fds: [i32],
+        fd_count: u32,
+    ) -> i32 = "artery_dbus_send_reply"
+    fn send_error(
+        bus: DbusHandle,
+        dest: std.ffi.CStr,
+        reply_serial: u32,
+        error_name: std.ffi.CStr,
+        error_msg: std.ffi.CStr,
+    ) -> i32 = "artery_dbus_send_error"
+    fn emit_signal(
+        bus: DbusHandle,
+        dest: std.ffi.CStr,
+        path: std.ffi.CStr,
+        iface: std.ffi.CStr,
+        member: std.ffi.CStr,
+        @ptr body_tlv: [u8],
+        body_len: std.ffi.CSize,
+        arg_count: u32,
+        @ptr fds: [i32],
+        fd_count: u32,
+    ) -> i32 = "artery_dbus_emit_signal"
+}
+
+/// External C service wrapping `apps/artery/c/artery_pipewire.c`.
+pub shareable extern service ArteryPwSys {
+    fn init() -> i32 = "artery_pw_init"
+    fn probe() -> i32 = "artery_pw_probe"
+    fn video_create(
+        stream_name: std.ffi.CStr,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        allow_dmabuf: u32,
+    ) -> PwVideoHandle = "artery_pw_video_create"
+    fn video_node_id(v: PwVideoHandle) -> u32 = "artery_pw_video_node_id"
+    fn video_set_crop(v: PwVideoHandle, x: i32, y: i32, w: i32, h: i32) = "artery_pw_video_set_crop"
+    fn video_push_shm(
+        v: PwVideoHandle,
+        @ptr pixels: [u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+        @ptr damage: [PwDamageRaw],
+        damage_count: u32,
+        pts_ns: u64,
+    ) -> i32 = "artery_pw_video_push_shm"
+    fn video_push_dmabuf(
+        v: PwVideoHandle,
+        dmabuf_fd: i32,
+        offset: u32,
+        stride: u32,
+        width: u32,
+        height: u32,
+        @ptr damage: [PwDamageRaw],
+        damage_count: u32,
+        pts_ns: u64,
+    ) -> i32 = "artery_pw_video_push_dmabuf"
+    fn video_destroy(v: PwVideoHandle) = "artery_pw_video_destroy"
+    fn audio_open(rate: u32, channels: u32, sample_format: i32) -> PwAudioHandle = "artery_pw_audio_open"
+    fn audio_write(a: PwAudioHandle, @ptr pcm: [u8], len: std.ffi.CSize) -> i32 = "artery_pw_audio_write"
+    fn audio_drain(a: PwAudioHandle) -> i32 = "artery_pw_audio_drain"
+    fn audio_is_done(a: PwAudioHandle) -> i32 = "artery_pw_audio_is_done"
+    fn audio_destroy(a: PwAudioHandle) = "artery_pw_audio_destroy"
+    fn decode_vorbis(
+        @ptr encoded: [u8],
+        encoded_len: std.ffi.CSize,
+        max_samples: u32,
+        mut out_samples: std.ffi.MutPtr<f32>,
+        mut out_sample_count: u32,
+        mut out_rate: u32,
+        mut out_channels: u32,
+    ) -> i32 = "artery_pw_decode_vorbis"
+    fn pcm_free(samples: std.ffi.Ptr<f32>) = "artery_pw_pcm_free"
+}

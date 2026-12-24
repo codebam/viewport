@@ -1,0 +1,1604 @@
+/// SPDX-License-Identifier: MIT
+/// Inbound IPC requests: shell to compositor (all 115 variants).
+/// Ports `crates/viewport-ipc/src/request.rs`.
+namespace artery_ipc
+
+/// Maximum wheel detents per axis per message (clamped on decode).
+pub const MAX_WHEEL_NOTCHES: i32 = 255
+/// Maximum workspaces in one `workspace.list`.
+pub const MAX_WORKSPACES: u64 = 512
+/// Maximum overlay rectangles in one `shell.overlay`.
+pub const MAX_OVERLAY_RECTS: u64 = 4096
+/// Maximum gesture capture specs in one `gesture.capture`.
+pub const MAX_GESTURE_CAPTURES: u64 = 64
+/// Maximum arguments in one `shell.command`.
+pub const MAX_SHELL_COMMAND_ARGS: u64 = 256
+/// Maximum layout extensions in one `config.layout_extensions`.
+pub const MAX_LAYOUT_EXTENSIONS: u64 = 256
+/// Maximum extension names in `config.extensions` enable/disable lists.
+pub const MAX_EXTENSION_NAMES: u64 = 256
+/// Maximum serialized byte size of retained config JSON values.
+pub const MAX_CONFIG_VALUE_BYTES: u64 = 262144
+/// Maximum nesting depth of retained config JSON values.
+pub const MAX_CONFIG_VALUE_DEPTH: u64 = 32
+
+/// One gesture kind and finger count requested by the shell.
+@derive(Copy, std.Eq, std.Show)
+pub struct GestureCaptureSpec {
+    pub kind: GestureKind,
+    pub fingers: u32,
+}
+
+pub fn GestureCaptureSpec.write_json(s: GestureCaptureSpec, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("kind", s.kind.wire_name())
+    w.field_u64("fingers", s.fingers.to_u64())
+    w.end_object()
+}
+
+pub fn GestureCaptureSpec.from_json_value(v: std.json.Value) -> Result<GestureCaptureSpec, str> {
+    if !v.is_object() { return .Err("expected GestureCaptureSpec object") }
+    let ks: str = match j_req_str(v, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let kind: GestureKind = match GestureKind.from_wire_name(ks) {
+        .Some(k) => k,
+        .None => return .Err("unknown gesture kind '${ks}'"),
+    }
+    let fingers: u32 = match j_req_u32(v, "fingers") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(GestureCaptureSpec { kind, fingers })
+}
+
+/// A string wrapper that redacts its contents in `Show` and supports explicit
+/// volatile zeroing via [[Secret.zeroize]].
+pub struct Secret {
+    priv data: Vec<u8>,
+}
+
+/// Constructs a `Secret` owning a copy of `value`'s UTF-8 bytes.
+pub fn Secret.new(value: str) -> Secret {
+    Secret { data: std.bytes.of_str(value) }
+}
+
+/// Returns the secret text for authentication callers.
+pub fn Secret.expose(s: Secret) -> str {
+    std.text.from_utf8_lossy(s.data.view_of())
+}
+
+/// Volatile-zeroes the backing buffer and clears the secret length.
+pub fn Secret.zeroize(mut s: Secret) {
+    let n: u64 = s.data.len()
+    if n > 0 {
+        let slice: [u8] = s.data.items.slice_u8_mut(0, n)
+        std.mem.volatile_zero(mut slice)
+    }
+    s.data.clear()
+}
+
+impl std.Eq for Secret {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.data.len() != b.data.len() { return false }
+        for i in 0..a.data.len() {
+            if a.data[i] != b.data[i] { return false }
+        }
+        true
+    }
+}
+
+impl std.Show for Secret {
+    fn show(_x: Self, mut s: str) {
+        s.push("<secret>")
+    }
+}
+
+/// A resolved `ViewLayout` box, clamped scale, and optional resolved clip box.
+@derive(Copy, std.Eq, std.Show)
+pub struct Resolved {
+    pub box_: Box,
+    pub scale: f64,
+    pub clip: Option<Box>,
+}
+
+/// Window layout update sent once per window per animated frame.
+@derive(std.Eq, std.Show)
+pub struct ViewLayout {
+    pub id: u32,
+    pub box_: PartialBox,
+    pub scale: Option<f64> = .None,
+    pub clip: Option<PartialBox> = .None,
+    pub frame: Option<Box> = .None,
+    pub floating: bool = false,
+    pub square: bool = false,
+}
+
+/// Resolves optional fields against `current`, returning `.None` if the
+/// resulting box is degenerate (`width <= 0 || height <= 0`).
+pub fn ViewLayout.resolve(layout: ViewLayout, current: Box) -> Option<Resolved> {
+    let box_: Box = layout.box_.resolve(current)
+    if !box_.is_valid() {
+        return .None
+    }
+    let scale: f64 = match layout.scale {
+        .Some(s) => if s > 0.0 && s <= 1.0 { s } else { 1.0 },
+        .None => 1.0,
+    }
+    let clip: Option<Box> = match layout.clip {
+        .Some(c) => .Some(c.resolve(box_)),
+        .None => .None,
+    }
+    .Some(Resolved { box_, scale, clip })
+}
+
+pub fn ViewLayout.write_fields(l: ViewLayout, mut w: std.json.Writer) {
+    w.field_u64("id", l.id.to_u64())
+    l.box_.write_fields(mut w)
+    j_write_opt_f64(mut w, "scale", l.scale)
+    if l.clip is .Some(c) {
+        w.key("clip")
+        c.write_json(mut w)
+    }
+    if l.frame is .Some(f) {
+        w.key("frame")
+        f.write_json(mut w)
+    }
+    if l.floating { w.field_bool("floating", true) }
+    if l.square { w.field_bool("square", true) }
+}
+
+pub fn ViewLayout.from_json_value(v: std.json.Value) -> Result<ViewLayout, str> {
+    if !v.is_object() { return .Err("expected ViewLayout object") }
+    if j_has_duplicate_key(v) { return .Err("duplicate field in view.layout") }
+    let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let x: Option<i32> = match j_opt_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let y: Option<i32> = match j_opt_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let width: Option<i32> = match j_opt_i32(v, "width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let height: Option<i32> = match j_opt_i32(v, "height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let scale: Option<f64> = match j_opt_f64(v, "scale") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let clip: Option<PartialBox> = match j_get(v, "clip") {
+        .None | .Some(.Null) => .None,
+        .Some(cv) => match j_parse_partial_box(cv) { .Ok(c) => .Some(c), .Err(e) => return .Err(e) },
+    }
+    let frame: Option<Box> = match j_get(v, "frame") {
+        .None | .Some(.Null) => .None,
+        .Some(fv) => match j_parse_box(fv) { .Ok(f) => .Some(f), .Err(e) => return .Err(e) },
+    }
+    let floating: bool = match j_def_bool(v, "floating", false) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    let square: bool = match j_def_bool(v, "square", false) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    .Ok(ViewLayout { id, box_: PartialBox { x, y, width, height }, scale, clip, frame, floating, square })
+}
+
+/// Fast-path decoder for unescaped `"type":"view.layout"` messages.
+/// Returns `.None` for any other message, escaped tag, or invalid body so
+/// `parse` falls back to full validation and error reporting.
+pub fn decode_view_layout(bytes: [u8]) -> Option<ViewLayout> {
+    let raw_s: str = try { std.text.from_utf8_slice(bytes)? } catch { Malformed { .. } => return .None }
+    if !raw_s.contains("view.layout") { return .None }
+    // Require unescaped literal `"view.layout"` as the `"type"` value.
+    let v: std.json.Value = try { std.json.Value.parse_bytes(bytes)? } catch { std.json.Bad { .. } => return .None }
+    if !v.is_object() { return .None }
+    // Decline escaped `"type"` tags (e.g. `view.la\u0079out`) to match the Rust borrow gate.
+    if raw_s.contains("view.la\\u") || raw_s.contains("\\u") {
+        match j_get(v, "type") {
+            .Some(.Str { value }) => {
+                if value != "view.layout" { return .None }
+                // Check raw bytes actually contain `"view.layout"` adjacent to `"type"` value.
+                let found_plain: bool = raw_s.contains(":\"view.layout\"") || raw_s.contains(": \"view.layout\"")
+                if !found_plain { return .None }
+            },
+            _ => return .None,
+        }
+    }
+    match j_get(v, "type") {
+        .Some(.Str { value }) => {
+            if value != "view.layout" { return .None }
+        },
+        _ => return .None,
+    }
+    match ViewLayout.from_json_value(v) {
+        .Ok(layout) => .Some(layout),
+        .Err(_) => .None,
+    }
+}
+
+/// A rectangle of the shell that belongs above the windows.
+@derive(Copy, std.Eq, std.Show)
+pub struct OverlayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub passthrough: bool = false,
+    pub keep_focus: bool = false,
+    pub blur: bool = false,
+}
+
+pub fn OverlayRect.write_json(r: OverlayRect, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("x", r.x.to_i64())
+    w.field_i64("y", r.y.to_i64())
+    w.field_i64("width", r.width.to_i64())
+    w.field_i64("height", r.height.to_i64())
+    if r.passthrough { w.field_bool("passthrough", true) }
+    if r.keep_focus { w.field_bool("keep_focus", true) }
+    if r.blur { w.field_bool("blur", true) }
+    w.end_object()
+}
+
+pub fn OverlayRect.from_json_value(v: std.json.Value) -> Result<OverlayRect, str> {
+    if !v.is_object() { return .Err("expected OverlayRect object") }
+    let x: i32 = match j_req_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let y: i32 = match j_req_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let width: i32 = match j_req_i32(v, "width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let height: i32 = match j_req_i32(v, "height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let passthrough: bool = match j_def_bool(v, "passthrough", false) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    let keep_focus: bool = match j_def_bool(v, "keep_focus", false) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    let blur: bool = match j_def_bool(v, "blur", false) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    .Ok(OverlayRect { x, y, width, height, passthrough, keep_focus, blur })
+}
+
+/// One of the shell's workspaces, as published over `workspace.list`.
+@derive(std.Eq, std.Show)
+pub struct Workspace {
+    pub id: str,
+    pub name: str = "",
+    pub output: Option<str> = .None,
+    pub active: bool = false,
+    pub urgent: bool = false,
+    pub hidden: bool = false,
+}
+
+pub fn Workspace.write_json(ws: Workspace, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", ws.id)
+    w.field_str("name", ws.name)
+    j_write_opt_str(mut w, "output", ws.output)
+    w.field_bool("active", ws.active)
+    w.field_bool("urgent", ws.urgent)
+    w.field_bool("hidden", ws.hidden)
+    w.end_object()
+}
+
+pub fn Workspace.from_json_value(v: std.json.Value) -> Result<Workspace, str> {
+    if !v.is_object() { return .Err("expected Workspace object") }
+    let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let name: str = match j_def_str(v, "name", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let output: Option<str> = match j_opt_str(v, "output") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let active: bool = match j_def_bool(v, "active", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let urgent: bool = match j_def_bool(v, "urgent", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let hidden: bool = match j_def_bool(v, "hidden", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Workspace { id, name, output, active, urgent, hidden })
+}
+
+/// Requested output mode (`refresh` is in mHz; `0` means any refresh).
+@derive(Copy, std.Eq, std.Show)
+pub struct ModeRequest {
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub refresh: i32 = 0,
+}
+
+pub fn ModeRequest.write_json(m: ModeRequest, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("width", m.width.to_i64())
+    w.field_i64("height", m.height.to_i64())
+    w.field_i64("refresh", m.refresh.to_i64())
+    w.end_object()
+}
+
+pub fn ModeRequest.from_json_value(v: std.json.Value) -> Result<ModeRequest, str> {
+    if !v.is_object() { return .Err("expected ModeRequest object") }
+    let width: i32 = match j_def_i32(v, "width", 0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let height: i32 = match j_def_i32(v, "height", 0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let refresh: i32 = match j_def_i32(v, "refresh", 0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(ModeRequest { width, height, refresh })
+}
+
+/// Output configuration payload carried on `output.configure`.
+@derive(std.Eq, std.Show)
+pub struct OutputConfigure {
+    pub name: str,
+    pub enabled: Option<bool> = .None,
+    pub mode: Option<ModeRequest> = .None,
+    pub scale: Option<f64> = .None,
+    pub transform: Option<Transform> = .None,
+    pub adaptive_sync: Option<bool> = .None,
+    pub vrr: Option<VrrMode> = .None,
+    pub mirror: Option<str> = .None,
+    pub x: Option<i32> = .None,
+    pub y: Option<i32> = .None,
+}
+
+pub fn OutputConfigure.write_fields(c: OutputConfigure, mut w: std.json.Writer) {
+    w.field_str("name", c.name)
+    j_write_opt_bool(mut w, "enabled", c.enabled)
+    if c.mode is .Some(m) {
+        w.key("mode")
+        m.write_json(mut w)
+    }
+    j_write_opt_f64(mut w, "scale", c.scale)
+    if c.transform is .Some(t) { w.field_str("transform", t.wire_name()) }
+    j_write_opt_bool(mut w, "adaptive_sync", c.adaptive_sync)
+    if c.vrr is .Some(vr) { w.field_str("vrr", vr.wire_name()) }
+    j_write_opt_str(mut w, "mirror", c.mirror)
+    j_write_opt_i32(mut w, "x", c.x)
+    j_write_opt_i32(mut w, "y", c.y)
+}
+
+pub fn OutputConfigure.from_json_value(v: std.json.Value) -> Result<OutputConfigure, str> {
+    if !v.is_object() { return .Err("expected OutputConfigure object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let mode: Option<ModeRequest> = match j_get(v, "mode") {
+        .None | .Some(.Null) => .None,
+        .Some(mv) => match ModeRequest.from_json_value(mv) { .Ok(m) => .Some(m), .Err(e) => return .Err(e) },
+    }
+    let scale: Option<f64> = match j_opt_f64(v, "scale") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let transform: Option<Transform> = match j_opt_str(v, "transform") {
+        .Ok(.None) => .None,
+        .Ok(.Some(ts)) => match Transform.from_wire_name(ts) {
+            .Some(t) => .Some(t),
+            .None => return .Err("unknown transform '${ts}'"),
+        },
+        .Err(e) => return .Err(e),
+    }
+    let adaptive_sync: Option<bool> = match j_opt_bool(v, "adaptive_sync") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let vrr: Option<VrrMode> = match j_opt_str(v, "vrr") {
+        .Ok(.None) => .None,
+        .Ok(.Some(vs)) => match VrrMode.from_wire_name(vs) {
+            .Some(m) => .Some(m),
+            .None => return .Err("unknown vrr mode '${vs}'"),
+        },
+        .Err(e) => return .Err(e),
+    }
+    let mirror: Option<str> = match j_opt_str(v, "mirror") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let x: Option<i32> = match j_opt_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let y: Option<i32> = match j_opt_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    .Ok(OutputConfigure { name, enabled, mode, scale, transform, adaptive_sync, vrr, mirror, x, y })
+}
+
+priv fn check_value_depth(value: std.json.Value, depth: u64) -> Option<str> {
+    if depth > MAX_CONFIG_VALUE_DEPTH {
+        return .Some("config value nested deeper than ${MAX_CONFIG_VALUE_DEPTH} levels")
+    }
+    match value {
+        .List { items } => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                if check_value_depth(s[i], depth + 1) is .Some(msg) {
+                    return .Some(msg)
+                }
+            }
+        },
+        .Object { values, .. } => {
+            let s: [std.json.Value] = values.slice(0, values.len())
+            for i in 0..s.len() {
+                if check_value_depth(s[i], depth + 1) is .Some(msg) {
+                    return .Some(msg)
+                }
+            }
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv fn json_encoded_len(value: std.json.Value) -> u64 {
+    match value {
+        .Null => 4,
+        .Bool { value: b } => if b { 4 } else { 5 },
+        .Number { value: n } => n.text.len(),
+        .Str { value: s } => std.json.str_encoded_len(s),
+        .List { items } => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let total: u64 = 2
+            for i in 0..s.len() {
+                if i > 0 { total += 1 }
+                total += json_encoded_len(s[i])
+            }
+            total
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            let total: u64 = 2
+            for i in 0..n {
+                if i > 0 { total += 1 }
+                total += std.json.str_encoded_len(ks[i]) + 1 + json_encoded_len(vs[i])
+            }
+            total
+        },
+    }
+}
+
+/// Validates a retained config JSON value against `MAX_CONFIG_VALUE_DEPTH`
+/// and `MAX_CONFIG_VALUE_BYTES` (serialized byte length, zero-allocation).
+pub fn config_value_error(value: std.json.Value) -> Option<str> {
+    if check_value_depth(value, 0) is .Some(msg) {
+        return .Some(msg)
+    }
+    let size: u64 = json_encoded_len(value)
+    if size > MAX_CONFIG_VALUE_BYTES {
+        return .Some("config value is ${size} bytes; maximum is ${MAX_CONFIG_VALUE_BYTES} bytes")
+    }
+    .None
+}
+
+priv fn bounded_value_opt(obj: std.json.Value, field: str) -> Result<Option<std.json.Value>, str> {
+    match obj.get_view(field) {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v.is_null() { return .Ok(.None) }
+            if config_value_error(v) is .Some(msg) {
+                return .Err(msg)
+            }
+            .Ok(.Some(v.to_owned()))
+        },
+    }
+}
+
+priv fn bounded_opt_str_vec(obj: std.json.Value, field: str, noun: str, max_len: u64) -> Result<Option<Vec<str>>, str> {
+    match j_get(obj, field) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Err("explicit null is not absent: omit the ${noun} field or send an array"),
+        .Some(v) => match j_parse_str_vec(v, noun, max_len) { .Ok(list) => .Ok(.Some(list)), .Err(e) => .Err(e) },
+    }
+}
+
+priv fn bounded_opt_layout_exts(obj: std.json.Value, field: str) -> Result<Option<Vec<LayoutExtension>>, str> {
+    match j_get(obj, field) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Err("explicit null is not absent: omit the layout extensions field or send an array"),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let out: Vec<LayoutExtension> = []
+            for i in 0..s.len() {
+                if out.len() >= MAX_LAYOUT_EXTENSIONS {
+                    return .Err("more than ${MAX_LAYOUT_EXTENSIONS} layout extensions")
+                }
+                let ext: LayoutExtension = match LayoutExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                out.push(ext)
+            }
+            .Ok(.Some(out))
+        },
+        .Some(_) => .Err("invalid type: expected array for '${field}'"),
+    }
+}
+
+/// A message from the shell to the compositor (all 115 variants).
+@derive(std.Eq)
+pub enum Request {
+    ViewLayout(ViewLayout),
+    ViewVisible { id: u32, visible: bool },
+    ViewFullscreen { id: u32, fullscreen: bool },
+    ViewMaximized { id: u32, maximized: bool },
+    ViewMinimized { id: u32, minimized: bool },
+    ViewFocus { id: u32 },
+    ViewClose { id: u32 },
+    ViewOpacity { id: u32, opacity: f64 },
+    ViewOpacityRule { id: u32, opacity: f64 },
+    ViewCapture { id: u32, capture: bool },
+    ViewTearing { id: u32, tearing: bool },
+    ViewBlur { id: u32, blur: bool },
+    ViewIdleInhibit { id: u32, inhibit: bool },
+    ViewConfinePointer { id: u32, confine: bool },
+    ViewAnrResolve { id: u32, action: str },
+    ViewDecorations { id: u32, decorate: Option<bool> },
+    ViewQuery { since: Option<u64> },
+    BackgroundFocus,
+    ShellFocus,
+    ScreencastRect { x: i32, y: i32, width: i32, height: i32 },
+    ShellOverview { active: bool },
+    SessionSave { state: str },
+    SessionQuery,
+    SessionLockQuery,
+    SessionLock,
+    SessionLockDrawn { generation: u64 },
+    SessionUnlock { generation: u64, password: Secret },
+    NotificationAction { id: u32, action: Option<str> },
+    NotificationDismiss { id: u32 },
+    NotificationExpire { id: u32 },
+    NotificationList,
+    NotificationForget { id: Option<u32> },
+    TrayActivate { id: str, button: str, x: i32, y: i32 },
+    ClipboardQuery,
+    ClipboardPaste { id: u32 },
+    ClipboardForget { id: Option<u32> },
+    LauncherQuery { filter: Option<str> },
+    LauncherLaunch { id: u32, generation: u64 },
+    MprisControl { action: str },
+    AiLogin { provider: str },
+    PowerProfile { profile: str },
+    PowerAction { action: str },
+    OskKey { keysym: u32, pressed: bool },
+    NetworkScan { enabled: Option<bool> },
+    NetworkConnect { ssid: str, passphrase: Option<str> },
+    NetworkDisconnect,
+    NetworkRadio { enabled: Option<bool> },
+    BluetoothPower { enabled: Option<bool> },
+    BluetoothScan { enabled: Option<bool> },
+    BluetoothDevice { address: str, action: str },
+    TrayMenuClick { id: str, item: i32 },
+    TrayMenuClosed { id: str },
+    TrayMenuKey { id: str, key: str, item: Option<i32> },
+    TrayScroll { id: str, delta: i32, orientation: str },
+    ShellOverlay { rects: Vec<OverlayRect> },
+    WorkspaceList { workspaces: Vec<Workspace> },
+    OutputConfigure(OutputConfigure),
+    OutputHdr { name: Option<str>, enabled: Option<bool> },
+    OutputConfirm,
+    OutputRevert,
+    OutputActive { name: str },
+    GestureCapture { gestures: Vec<GestureCaptureSpec> },
+    OutputQuery,
+    OutputTestAdd,
+    OutputTestRemove { name: Option<str> },
+    BindAdd { chord: str, action: str },
+    ShellCommand { command: str, args: Vec<str> },
+    ShellExec { command: str },
+    StatusRefresh,
+    StatusVolume { target: str, delta: Option<i32>, mute: bool },
+    InputPointer { x: f64, y: f64 },
+    InputButton { button: u32, pressed: bool },
+    InputKey { keycode: u32, pressed: bool },
+    InputScroll { dx: i32, dy: i32 },
+    Quit,
+    ConfigGaps { inner: Option<i32>, outer: Option<i32>, smart: Option<bool> },
+    ConfigBorder { radius: Option<i32>, width: Option<i32>, smart: Option<bool>, animated: Option<bool> },
+    ConfigWallpaper { path: Option<str>, mode: Option<str> },
+    ConfigWallpaperOptions { options: Option<std.json.Value> },
+    ConfigDarkMode { enabled: Option<bool> },
+    ConfigGameMode { enabled: Option<bool> },
+    ConfigCursor {
+        hide_after_ms: Option<i64>,
+        hide_on_key_press: Option<bool>,
+        hide_on_touch: Option<bool>,
+        theme: Option<str>,
+        size: Option<u32>,
+        follow_mouse: Option<bool>,
+        follow_mouse_threshold: Option<f64>,
+        follow_mouse_shrink: Option<f64>,
+        no_warps: Option<bool>,
+        warp_on_change_workspace: Option<u8>,
+    },
+    ConfigMotion { enabled: Option<bool>, duration: Option<f64>, slow: Option<f64>, ease: Option<str> },
+    ConfigGroup { auto_group: Option<bool> },
+    ConfigClock { locale: Option<str>, hour12: Option<bool>, format: Option<str> },
+    ConfigBar { mode: Option<str> },
+    ConfigBarBlur { enabled: Option<bool> },
+    ConfigBarWidgets { widgets: Option<std.json.Value> },
+    ConfigBarItems { items: Option<std.json.Value> },
+    ConfigLogo { enabled: Option<bool> },
+    ConfigTutorial { enabled: Option<bool> },
+    ConfigTilingMode { mode: Option<str> },
+    ConfigLayout { layout: Option<str> },
+    ConfigLayoutExtensions { extensions: Option<Vec<LayoutExtension>> },
+    ConfigFocusCrossesOutputs { enabled: Option<bool> },
+    ConfigOsk { mode: Option<str> },
+    ConfigTray { enabled: Option<bool> },
+    ConfigClipboardHistory { limit: Option<u64> },
+    ConfigIconTheme { theme: Option<str> },
+    ConfigTheme { value: Option<std.json.Value> },
+    ConfigRules { value: Option<std.json.Value> },
+    ConfigLayerRules { rules: Option<std.json.Value> },
+    ConfigDecorations { mode: Option<str> },
+    ConfigWorkspaces { rules: Option<std.json.Value> },
+    ConfigOpacity { active: Option<f64>, inactive: Option<f64>, fullscreen: Option<f64> },
+    ConfigIdle {
+        lock_after: Option<i64>,
+        blank_after: Option<i64>,
+        lock_delay: Option<i64>,
+        lock_command: Option<str>,
+        dim_after: Option<i64>,
+        dim_floor: Option<f64>,
+    },
+    ConfigLid { action: Option<str> },
+    ConfigKeyboard {
+        layout: Option<str>,
+        variant: Option<str>,
+        options: Option<str>,
+        rules: Option<str>,
+        model: Option<str>,
+        repeat_rate: Option<i32>,
+        repeat_delay: Option<i32>,
+    },
+    ConfigInput {
+        device: Option<str>,
+        tap: Option<bool>,
+        tap_drag: Option<bool>,
+        natural_scroll: Option<bool>,
+        left_handed: Option<bool>,
+        middle_emulation: Option<bool>,
+        disable_while_typing: Option<bool>,
+        accel_speed: Option<f64>,
+        accel_profile: Option<str>,
+        click_method: Option<str>,
+        scroll_method: Option<str>,
+        scroll_factor: Option<f64>,
+        emulate_discrete_scroll: Option<bool>,
+        scroll_button: Option<u32>,
+        scroll_button_lock: Option<bool>,
+        drag_3fg: Option<bool>,
+    },
+    ConfigNotifications { sound_file: Option<str>, sound_name: Option<str>, history: Option<u64>, dnd: Option<bool> },
+    ConfigMagnify { step: Option<f64>, max: Option<f64> },
+    ConfigSave,
+    ExtensionsQuery,
+    ExtensionsReload { id: Option<str> },
+    ConfigExtensions {
+        enabled: Option<bool>,
+        hot_reload: Option<bool>,
+        enable: Option<Vec<str>>,
+        disable: Option<Vec<str>>,
+    },
+}
+
+/// Returns the wire `"type"` name for `r`.
+pub fn Request.wire_name(r: Request) -> str {
+    match r {
+        .ViewLayout(_) => "view.layout",
+        .ViewVisible { .. } => "view.visible",
+        .ViewFullscreen { .. } => "view.fullscreen",
+        .ViewMaximized { .. } => "view.maximized",
+        .ViewMinimized { .. } => "view.minimized",
+        .ViewFocus { .. } => "view.focus",
+        .ViewClose { .. } => "view.close",
+        .ViewOpacity { .. } => "view.opacity",
+        .ViewOpacityRule { .. } => "view.opacity_rule",
+        .ViewCapture { .. } => "view.capture",
+        .ViewTearing { .. } => "view.tearing",
+        .ViewBlur { .. } => "view.blur",
+        .ViewIdleInhibit { .. } => "view.idle_inhibit",
+        .ViewConfinePointer { .. } => "view.confine_pointer",
+        .ViewAnrResolve { .. } => "view.anr_resolve",
+        .ViewDecorations { .. } => "view.decorations",
+        .ViewQuery { .. } => "view.query",
+        .BackgroundFocus => "background.focus",
+        .ShellFocus => "shell.focus",
+        .ScreencastRect { .. } => "screencast.rect",
+        .ShellOverview { .. } => "shell.overview",
+        .SessionSave { .. } => "session.save",
+        .SessionQuery => "session.query",
+        .SessionLockQuery => "session.lock.query",
+        .SessionLock => "session.lock",
+        .SessionLockDrawn { .. } => "session.lock.drawn",
+        .SessionUnlock { .. } => "session.unlock",
+        .NotificationAction { .. } => "notification.action",
+        .NotificationDismiss { .. } => "notification.dismiss",
+        .NotificationExpire { .. } => "notification.expire",
+        .NotificationList => "notification.list",
+        .NotificationForget { .. } => "notification.forget",
+        .TrayActivate { .. } => "tray.activate",
+        .ClipboardQuery => "clipboard.query",
+        .ClipboardPaste { .. } => "clipboard.paste",
+        .ClipboardForget { .. } => "clipboard.forget",
+        .LauncherQuery { .. } => "launcher.query",
+        .LauncherLaunch { .. } => "launcher.launch",
+        .MprisControl { .. } => "mpris.control",
+        .AiLogin { .. } => "ai.login",
+        .PowerProfile { .. } => "power.profile",
+        .PowerAction { .. } => "power.action",
+        .OskKey { .. } => "osk.key",
+        .NetworkScan { .. } => "network.scan",
+        .NetworkConnect { .. } => "network.connect",
+        .NetworkDisconnect => "network.disconnect",
+        .NetworkRadio { .. } => "network.radio",
+        .BluetoothPower { .. } => "bluetooth.power",
+        .BluetoothScan { .. } => "bluetooth.scan",
+        .BluetoothDevice { .. } => "bluetooth.device",
+        .TrayMenuClick { .. } => "tray.menu.click",
+        .TrayMenuClosed { .. } => "tray.menu.closed",
+        .TrayMenuKey { .. } => "tray.menu.key",
+        .TrayScroll { .. } => "tray.scroll",
+        .ShellOverlay { .. } => "shell.overlay",
+        .WorkspaceList { .. } => "workspace.list",
+        .OutputConfigure(_) => "output.configure",
+        .OutputHdr { .. } => "output.hdr",
+        .OutputConfirm => "output.confirm",
+        .OutputRevert => "output.revert",
+        .OutputActive { .. } => "output.active",
+        .GestureCapture { .. } => "gesture.capture",
+        .OutputQuery => "output.query",
+        .OutputTestAdd => "output.test_add",
+        .OutputTestRemove { .. } => "output.test_remove",
+        .BindAdd { .. } => "bind.add",
+        .ShellCommand { .. } => "shell.command",
+        .ShellExec { .. } => "shell.exec",
+        .StatusRefresh => "status.refresh",
+        .StatusVolume { .. } => "status.volume",
+        .InputPointer { .. } => "input.pointer",
+        .InputButton { .. } => "input.button",
+        .InputKey { .. } => "input.key",
+        .InputScroll { .. } => "input.scroll",
+        .Quit => "quit",
+        .ConfigGaps { .. } => "config.gaps",
+        .ConfigBorder { .. } => "config.border",
+        .ConfigWallpaper { .. } => "config.wallpaper",
+        .ConfigWallpaperOptions { .. } => "config.wallpaper_options",
+        .ConfigDarkMode { .. } => "config.dark_mode",
+        .ConfigGameMode { .. } => "config.game_mode",
+        .ConfigCursor { .. } => "config.cursor",
+        .ConfigMotion { .. } => "config.motion",
+        .ConfigGroup { .. } => "config.group",
+        .ConfigClock { .. } => "config.clock",
+        .ConfigBar { .. } => "config.bar",
+        .ConfigBarBlur { .. } => "config.bar_blur",
+        .ConfigBarWidgets { .. } => "config.bar_widgets",
+        .ConfigBarItems { .. } => "config.bar_items",
+        .ConfigLogo { .. } => "config.logo",
+        .ConfigTutorial { .. } => "config.tutorial",
+        .ConfigTilingMode { .. } => "config.tiling_mode",
+        .ConfigLayout { .. } => "config.layout",
+        .ConfigLayoutExtensions { .. } => "config.layout_extensions",
+        .ConfigFocusCrossesOutputs { .. } => "config.focus_crosses_outputs",
+        .ConfigOsk { .. } => "config.osk",
+        .ConfigTray { .. } => "config.tray",
+        .ConfigClipboardHistory { .. } => "config.clipboard_history",
+        .ConfigIconTheme { .. } => "config.icon_theme",
+        .ConfigTheme { .. } => "config.theme",
+        .ConfigRules { .. } => "config.rules",
+        .ConfigLayerRules { .. } => "config.layer_rules",
+        .ConfigDecorations { .. } => "config.decorations",
+        .ConfigWorkspaces { .. } => "config.workspaces",
+        .ConfigOpacity { .. } => "config.opacity",
+        .ConfigIdle { .. } => "config.idle",
+        .ConfigLid { .. } => "config.lid",
+        .ConfigKeyboard { .. } => "config.keyboard",
+        .ConfigInput { .. } => "config.input",
+        .ConfigNotifications { .. } => "config.notifications",
+        .ConfigMagnify { .. } => "config.magnify",
+        .ConfigSave => "config.save",
+        .ExtensionsQuery => "extensions.query",
+        .ExtensionsReload { .. } => "extensions.reload",
+        .ConfigExtensions { .. } => "config.extensions",
+    }
+}
+
+/// Returns true for requests that only read compositor state.
+pub fn Request.reads_only(r: Request) -> bool {
+    match r {
+        .ViewQuery { .. }
+        | .SessionQuery
+        | .SessionLockQuery
+        | .NotificationList
+        | .ClipboardQuery
+        | .LauncherQuery { .. }
+        | .OutputQuery
+        | .ExtensionsQuery => true,
+        _ => false,
+    }
+}
+
+/// Returns true for requests that intentionally transfer keyboard focus.
+pub fn Request.moves_focus(r: Request) -> bool {
+    match r {
+        .ViewFocus { .. }
+        | .BackgroundFocus
+        | .ShellFocus
+        | .ShellOverview { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns true for requests permitted while the session lock screen is active.
+pub fn Request.acts_while_locked(r: Request) -> bool {
+    match r {
+        .SessionLock
+        | .SessionLockQuery
+        | .SessionLockDrawn { .. }
+        | .SessionUnlock { .. }
+        | .OskKey { .. }
+        | .ViewQuery { .. }
+        | .OutputQuery
+        | .SessionQuery
+        | .PowerAction { .. }
+        | .StatusRefresh
+        | .Quit => true,
+        _ => false,
+    }
+}
+
+/// Dotted CLI namespace prefix (e.g. `"view"` for `"view.focus"`, `""` for `"quit"`).
+pub fn Request.cli_group(r: Request) -> str {
+    let name: str = r.wire_name()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            return name[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Dotted CLI verb suffix (e.g. `"focus"` for `"view.focus"`, `"quit"` for `"quit"`).
+pub fn Request.cli_verb(r: Request) -> str {
+    let name: str = r.wire_name()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            return name[i + 1..name.len()].clone()
+        }
+    }
+    name
+}
+
+/// Writes `r` as a compact JSON object into `w`.
+pub fn Request.write_json(r: Request, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", r.wire_name())
+    match r {
+        .ViewLayout(l) => l.write_fields(mut w),
+        .ViewVisible { id, visible } => { w.field_u64("id", id.to_u64()); w.field_bool("visible", visible) },
+        .ViewFullscreen { id, fullscreen } => { w.field_u64("id", id.to_u64()); w.field_bool("fullscreen", fullscreen) },
+        .ViewMaximized { id, maximized } => { w.field_u64("id", id.to_u64()); w.field_bool("maximized", maximized) },
+        .ViewMinimized { id, minimized } => { w.field_u64("id", id.to_u64()); w.field_bool("minimized", minimized) },
+        .ViewFocus { id } => w.field_u64("id", id.to_u64()),
+        .ViewClose { id } => w.field_u64("id", id.to_u64()),
+        .ViewOpacity { id, opacity } => { w.field_u64("id", id.to_u64()); w.field_f64("opacity", opacity) },
+        .ViewOpacityRule { id, opacity } => { w.field_u64("id", id.to_u64()); w.field_f64("opacity", opacity) },
+        .ViewCapture { id, capture } => { w.field_u64("id", id.to_u64()); w.field_bool("capture", capture) },
+        .ViewTearing { id, tearing } => { w.field_u64("id", id.to_u64()); w.field_bool("tearing", tearing) },
+        .ViewBlur { id, blur } => { w.field_u64("id", id.to_u64()); w.field_bool("blur", blur) },
+        .ViewIdleInhibit { id, inhibit } => { w.field_u64("id", id.to_u64()); w.field_bool("inhibit", inhibit) },
+        .ViewConfinePointer { id, confine } => { w.field_u64("id", id.to_u64()); w.field_bool("confine", confine) },
+        .ViewAnrResolve { id, action } => { w.field_u64("id", id.to_u64()); w.field_str("action", action) },
+        .ViewDecorations { id, decorate } => { w.field_u64("id", id.to_u64()); j_write_opt_bool(mut w, "decorate", decorate) },
+        .ViewQuery { since } => j_write_opt_u64(mut w, "since", since),
+        .BackgroundFocus | .ShellFocus | .SessionQuery | .SessionLockQuery | .SessionLock | .NotificationList | .ClipboardQuery | .NetworkDisconnect | .OutputConfirm | .OutputRevert | .OutputQuery | .OutputTestAdd | .StatusRefresh | .Quit | .ConfigSave | .ExtensionsQuery => (),
+        .ScreencastRect { x, y, width, height } => {
+            w.field_i64("x", x.to_i64()); w.field_i64("y", y.to_i64())
+            w.field_i64("width", width.to_i64()); w.field_i64("height", height.to_i64())
+        },
+        .ShellOverview { active } => w.field_bool("active", active),
+        .SessionSave { state } => w.field_str("state", state),
+        .SessionLockDrawn { generation } => w.field_u64("generation", generation),
+        .SessionUnlock { generation, password } => {
+            w.field_u64("generation", generation)
+            w.field_str("password", password.expose())
+        },
+        .NotificationAction { id, action } => { w.field_u64("id", id.to_u64()); j_write_opt_str(mut w, "action", action) },
+        .NotificationDismiss { id } => w.field_u64("id", id.to_u64()),
+        .NotificationExpire { id } => w.field_u64("id", id.to_u64()),
+        .NotificationForget { id } => j_write_opt_u32(mut w, "id", id),
+        .TrayActivate { id, button, x, y } => {
+            w.field_str("id", id); w.field_str("button", button)
+            w.field_i64("x", x.to_i64()); w.field_i64("y", y.to_i64())
+        },
+        .ClipboardPaste { id } => w.field_u64("id", id.to_u64()),
+        .ClipboardForget { id } => j_write_opt_u32(mut w, "id", id),
+        .LauncherQuery { filter } => j_write_opt_str(mut w, "filter", filter),
+        .LauncherLaunch { id, generation } => { w.field_u64("id", id.to_u64()); w.field_u64("generation", generation) },
+        .MprisControl { action } => w.field_str("action", action),
+        .AiLogin { provider } => w.field_str("provider", provider),
+        .PowerProfile { profile } => w.field_str("profile", profile),
+        .PowerAction { action } => w.field_str("action", action),
+        .OskKey { keysym, pressed } => { w.field_u64("keysym", keysym.to_u64()); w.field_bool("pressed", pressed) },
+        .NetworkScan { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .NetworkConnect { ssid, passphrase } => { w.field_str("ssid", ssid); j_write_opt_str(mut w, "passphrase", passphrase) },
+        .NetworkRadio { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .BluetoothPower { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .BluetoothScan { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .BluetoothDevice { address, action } => { w.field_str("address", address); w.field_str("action", action) },
+        .TrayMenuClick { id, item } => { w.field_str("id", id); w.field_i64("item", item.to_i64()) },
+        .TrayMenuClosed { id } => w.field_str("id", id),
+        .TrayMenuKey { id, key, item } => {
+            w.field_str("id", id); w.field_str("key", key)
+            match item { .Some(n) => w.field_i64("item", n.to_i64()), .None => w.field_null("item") }
+        },
+        .TrayScroll { id, delta, orientation } => {
+            w.field_str("id", id); w.field_i64("delta", delta.to_i64()); w.field_str("orientation", orientation)
+        },
+        .ShellOverlay { rects } => {
+            w.key("rects"); w.begin_array()
+            for i in 0..rects.len() { rects[i].write_json(mut w) }
+            w.end_array()
+        },
+        .WorkspaceList { workspaces } => {
+            w.key("workspaces"); w.begin_array()
+            for i in 0..workspaces.len() { workspaces[i].write_json(mut w) }
+            w.end_array()
+        },
+        .OutputConfigure(cfg) => cfg.write_fields(mut w),
+        .OutputHdr { name, enabled } => { j_write_opt_str(mut w, "name", name); j_write_opt_bool(mut w, "enabled", enabled) },
+        .OutputActive { name } => w.field_str("name", name),
+        .GestureCapture { gestures } => {
+            w.key("gestures"); w.begin_array()
+            for i in 0..gestures.len() { gestures[i].write_json(mut w) }
+            w.end_array()
+        },
+        .OutputTestRemove { name } => j_write_opt_str(mut w, "name", name),
+        .BindAdd { chord, action } => { w.field_str("chord", chord); w.field_str("action", action) },
+        .ShellCommand { command, args } => { w.field_str("command", command); j_write_str_vec(mut w, "args", args) },
+        .ShellExec { command } => w.field_str("command", command),
+        .StatusVolume { target, delta, mute } => {
+            w.field_str("target", target); j_write_opt_i32(mut w, "delta", delta)
+            if mute { w.field_bool("mute", true) }
+        },
+        .InputPointer { x, y } => { w.field_f64("x", x); w.field_f64("y", y) },
+        .InputButton { button, pressed } => { w.field_u64("button", button.to_u64()); w.field_bool("pressed", pressed) },
+        .InputKey { keycode, pressed } => { w.field_u64("keycode", keycode.to_u64()); w.field_bool("pressed", pressed) },
+        .InputScroll { dx, dy } => { w.field_i64("dx", dx.to_i64()); w.field_i64("dy", dy.to_i64()) },
+        .ConfigGaps { inner, outer, smart } => {
+            j_write_opt_i32(mut w, "inner", inner); j_write_opt_i32(mut w, "outer", outer); j_write_opt_bool(mut w, "smart", smart)
+        },
+        .ConfigBorder { radius, width, smart, animated } => {
+            j_write_opt_i32(mut w, "radius", radius); j_write_opt_i32(mut w, "width", width)
+            j_write_opt_bool(mut w, "smart", smart); j_write_opt_bool(mut w, "animated", animated)
+        },
+        .ConfigWallpaper { path, mode } => { j_write_opt_str(mut w, "path", path); j_write_opt_str(mut w, "mode", mode) },
+        .ConfigWallpaperOptions { options } => j_write_opt_val(mut w, "options", options),
+        .ConfigDarkMode { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigGameMode { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigCursor { hide_after_ms, hide_on_key_press, hide_on_touch, theme, size, follow_mouse, follow_mouse_threshold, follow_mouse_shrink, no_warps, warp_on_change_workspace } => {
+            j_write_opt_i64(mut w, "hide_after_ms", hide_after_ms)
+            j_write_opt_bool(mut w, "hide_on_key_press", hide_on_key_press)
+            j_write_opt_bool(mut w, "hide_on_touch", hide_on_touch)
+            j_write_opt_str(mut w, "theme", theme)
+            j_write_opt_u32(mut w, "size", size)
+            j_write_opt_bool(mut w, "follow_mouse", follow_mouse)
+            j_write_opt_f64(mut w, "follow_mouse_threshold", follow_mouse_threshold)
+            j_write_opt_f64(mut w, "follow_mouse_shrink", follow_mouse_shrink)
+            j_write_opt_bool(mut w, "no_warps", no_warps)
+            j_write_opt_u8(mut w, "warp_on_change_workspace", warp_on_change_workspace)
+        },
+        .ConfigMotion { enabled, duration, slow, ease } => {
+            j_write_opt_bool(mut w, "enabled", enabled); j_write_opt_f64(mut w, "duration", duration)
+            j_write_opt_f64(mut w, "slow", slow); j_write_opt_str(mut w, "ease", ease)
+        },
+        .ConfigGroup { auto_group } => j_write_opt_bool(mut w, "auto_group", auto_group),
+        .ConfigClock { locale, hour12, format } => {
+            j_write_opt_str(mut w, "locale", locale); j_write_opt_bool(mut w, "hour12", hour12); j_write_opt_str(mut w, "format", format)
+        },
+        .ConfigBar { mode } => j_write_opt_str(mut w, "mode", mode),
+        .ConfigBarBlur { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigBarWidgets { widgets } => j_write_opt_val(mut w, "widgets", widgets),
+        .ConfigBarItems { items } => j_write_opt_val(mut w, "items", items),
+        .ConfigLogo { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigTutorial { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigTilingMode { mode } => j_write_opt_str(mut w, "mode", mode),
+        .ConfigLayout { layout } => j_write_opt_str(mut w, "layout", layout),
+        .ConfigLayoutExtensions { extensions } => {
+            if extensions is .Some(exts) {
+                w.key("extensions"); w.begin_array()
+                for i in 0..exts.len() { exts[i].write_json(mut w) }
+                w.end_array()
+            }
+        },
+        .ConfigFocusCrossesOutputs { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigOsk { mode } => j_write_opt_str(mut w, "mode", mode),
+        .ConfigTray { enabled } => j_write_opt_bool(mut w, "enabled", enabled),
+        .ConfigClipboardHistory { limit } => j_write_opt_u64(mut w, "limit", limit),
+        .ConfigIconTheme { theme } => j_write_opt_str(mut w, "theme", theme),
+        .ConfigTheme { value } => j_write_opt_val(mut w, "value", value),
+        .ConfigRules { value } => j_write_opt_val(mut w, "value", value),
+        .ConfigLayerRules { rules } => j_write_opt_val(mut w, "rules", rules),
+        .ConfigDecorations { mode } => j_write_opt_str(mut w, "mode", mode),
+        .ConfigWorkspaces { rules } => j_write_opt_val(mut w, "rules", rules),
+        .ConfigOpacity { active, inactive, fullscreen } => {
+            j_write_opt_f64(mut w, "active", active); j_write_opt_f64(mut w, "inactive", inactive); j_write_opt_f64(mut w, "fullscreen", fullscreen)
+        },
+        .ConfigIdle { lock_after, blank_after, lock_delay, lock_command, dim_after, dim_floor } => {
+            j_write_opt_i64(mut w, "lock_after", lock_after); j_write_opt_i64(mut w, "blank_after", blank_after)
+            j_write_opt_i64(mut w, "lock_delay", lock_delay); j_write_opt_str(mut w, "lock_command", lock_command)
+            j_write_opt_i64(mut w, "dim_after", dim_after); j_write_opt_f64(mut w, "dim_floor", dim_floor)
+        },
+        .ConfigLid { action } => j_write_opt_str(mut w, "action", action),
+        .ConfigKeyboard { layout, variant, options, rules, model, repeat_rate, repeat_delay } => {
+            j_write_opt_str(mut w, "layout", layout); j_write_opt_str(mut w, "variant", variant)
+            j_write_opt_str(mut w, "options", options); j_write_opt_str(mut w, "rules", rules)
+            j_write_opt_str(mut w, "model", model); j_write_opt_i32(mut w, "repeat_rate", repeat_rate)
+            j_write_opt_i32(mut w, "repeat_delay", repeat_delay)
+        },
+        .ConfigInput { device, tap, tap_drag, natural_scroll, left_handed, middle_emulation, disable_while_typing, accel_speed, accel_profile, click_method, scroll_method, scroll_factor, emulate_discrete_scroll, scroll_button, scroll_button_lock, drag_3fg } => {
+            j_write_opt_str(mut w, "device", device); j_write_opt_bool(mut w, "tap", tap)
+            j_write_opt_bool(mut w, "tap_drag", tap_drag); j_write_opt_bool(mut w, "natural_scroll", natural_scroll)
+            j_write_opt_bool(mut w, "left_handed", left_handed); j_write_opt_bool(mut w, "middle_emulation", middle_emulation)
+            j_write_opt_bool(mut w, "disable_while_typing", disable_while_typing); j_write_opt_f64(mut w, "accel_speed", accel_speed)
+            j_write_opt_str(mut w, "accel_profile", accel_profile); j_write_opt_str(mut w, "click_method", click_method)
+            j_write_opt_str(mut w, "scroll_method", scroll_method); j_write_opt_f64(mut w, "scroll_factor", scroll_factor)
+            j_write_opt_bool(mut w, "emulate_discrete_scroll", emulate_discrete_scroll)
+            j_write_opt_u32(mut w, "scroll_button", scroll_button); j_write_opt_bool(mut w, "scroll_button_lock", scroll_button_lock)
+            j_write_opt_bool(mut w, "drag_3fg", drag_3fg)
+        },
+        .ConfigNotifications { sound_file, sound_name, history, dnd } => {
+            j_write_opt_str(mut w, "sound_file", sound_file); j_write_opt_str(mut w, "sound_name", sound_name)
+            j_write_opt_u64(mut w, "history", history); j_write_opt_bool(mut w, "dnd", dnd)
+        },
+        .ConfigMagnify { step, max } => { j_write_opt_f64(mut w, "step", step); j_write_opt_f64(mut w, "max", max) },
+        .ExtensionsReload { id } => j_write_opt_str(mut w, "id", id),
+        .ConfigExtensions { enabled, hot_reload, enable, disable } => {
+            j_write_opt_bool(mut w, "enabled", enabled); j_write_opt_bool(mut w, "hot_reload", hot_reload)
+            if enable is .Some(list) { j_write_str_vec(mut w, "enable", list) }
+            if disable is .Some(list) { j_write_str_vec(mut w, "disable", list) }
+        },
+    }
+    w.end_object()
+}
+
+/// Serializes `r` to a single-line JSON string.
+pub fn Request.to_json_line(r: Request) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    r.write_json(mut w)
+    w.finish()
+}
+
+/// Serializes `r` to a log-safe string redacting `password`, `passphrase`,
+/// `session.save.state`, and `shell.exec.command`.
+pub fn Request.redacted_debug(r: Request) -> str {
+    let raw: str = r.to_json_line()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => {
+            if r is .SessionSave { .. } {
+                let s: [str; 3] = ["state", "password", "passphrase"]
+                std.json.Value.encode(redact_secrets_value(v, s))
+            } else if r is .ShellExec { .. } {
+                let s: [str; 3] = ["command", "password", "passphrase"]
+                std.json.Value.encode(redact_secrets_value(v, s))
+            } else {
+                let s: [str; 2] = ["password", "passphrase"]
+                std.json.Value.encode(redact_secrets_value(v, s))
+            }
+        },
+        .None => "<request>",
+    }
+}
+
+impl std.Show for Request {
+    fn show(x: Self, mut s: str) {
+        s.push(x.redacted_debug())
+    }
+}
+
+/// Decodes a `Request` from a parsed JSON object (assumes `type` is valid string).
+pub fn Request.from_json_value(v: std.json.Value) -> Result<Request, str> {
+    if !v.is_object() { return .Err("JSON root is not an object") }
+    let tag: str = match j_req_str(v, "type") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if tag == "view.layout" {
+        return match ViewLayout.from_json_value(v) { .Ok(l) => .Ok(.ViewLayout(l)), .Err(e) => .Err(e) }
+    }
+    if tag == "view.visible" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let visible: bool = match j_def_bool(v, "visible", true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewVisible { id, visible })
+    }
+    if tag == "view.fullscreen" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let fullscreen: bool = match j_def_bool(v, "fullscreen", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewFullscreen { id, fullscreen })
+    }
+    if tag == "view.maximized" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let maximized: bool = match j_def_bool(v, "maximized", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewMaximized { id, maximized })
+    }
+    if tag == "view.minimized" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let minimized: bool = match j_def_bool(v, "minimized", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewMinimized { id, minimized })
+    }
+    if tag == "view.focus" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewFocus { id })
+    }
+    if tag == "view.close" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewClose { id })
+    }
+    if tag == "view.opacity" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let opacity: f64 = match j_def_f64(v, "opacity", 1.0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewOpacity { id, opacity })
+    }
+    if tag == "view.opacity_rule" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let opacity: f64 = match j_def_f64(v, "opacity", 1.0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewOpacityRule { id, opacity })
+    }
+    if tag == "view.capture" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let capture: bool = match j_req_bool(v, "capture") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewCapture { id, capture })
+    }
+    if tag == "view.tearing" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let tearing: bool = match j_req_bool(v, "tearing") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewTearing { id, tearing })
+    }
+    if tag == "view.blur" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let blur: bool = match j_req_bool(v, "blur") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewBlur { id, blur })
+    }
+    if tag == "view.idle_inhibit" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let inhibit: bool = match j_req_bool(v, "inhibit") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewIdleInhibit { id, inhibit })
+    }
+    if tag == "view.confine_pointer" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let confine: bool = match j_req_bool(v, "confine") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewConfinePointer { id, confine })
+    }
+    if tag == "view.anr_resolve" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewAnrResolve { id, action })
+    }
+    if tag == "view.decorations" {
+        let id: u32 = match j_req_view_id(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let decorate: Option<bool> = match j_opt_bool(v, "decorate") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewDecorations { id, decorate })
+    }
+    if tag == "view.query" {
+        let since: Option<u64> = match j_opt_u64(v, "since") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewQuery { since })
+    }
+    if tag == "background.focus" { return .Ok(.BackgroundFocus) }
+    if tag == "shell.focus" { return .Ok(.ShellFocus) }
+    if tag == "screencast.rect" {
+        let x: i32 = match j_req_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let y: i32 = match j_req_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let width: i32 = match j_req_i32(v, "width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let height: i32 = match j_req_i32(v, "height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.ScreencastRect { x, y, width, height })
+    }
+    if tag == "shell.overview" {
+        let active: bool = match j_def_bool(v, "active", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ShellOverview { active })
+    }
+    if tag == "session.save" {
+        let state: str = match j_req_str(v, "state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionSave { state })
+    }
+    if tag == "session.query" { return .Ok(.SessionQuery) }
+    if tag == "session.lock.query" { return .Ok(.SessionLockQuery) }
+    if tag == "session.lock" { return .Ok(.SessionLock) }
+    if tag == "session.lock.drawn" {
+        let generation: u64 = match j_req_u64(v, "generation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionLockDrawn { generation })
+    }
+    if tag == "session.unlock" {
+        let generation: u64 = match j_req_u64(v, "generation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let pw: str = match j_req_str(v, "password") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionUnlock { generation, password: Secret.new(pw) })
+    }
+    if tag == "notification.action" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let action: Option<str> = match j_opt_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NotificationAction { id, action })
+    }
+    if tag == "notification.dismiss" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NotificationDismiss { id })
+    }
+    if tag == "notification.expire" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NotificationExpire { id })
+    }
+    if tag == "notification.list" { return .Ok(.NotificationList) }
+    if tag == "notification.forget" {
+        let id: Option<u32> = match j_opt_u32_no_null(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NotificationForget { id })
+    }
+    if tag == "tray.activate" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let button: str = match j_def_str(v, "button", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let x: i32 = match j_def_i32(v, "x", 0) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let y: i32 = match j_def_i32(v, "y", 0) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.TrayActivate { id, button, x, y })
+    }
+    if tag == "clipboard.query" { return .Ok(.ClipboardQuery) }
+    if tag == "clipboard.paste" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ClipboardPaste { id })
+    }
+    if tag == "clipboard.forget" {
+        let id: Option<u32> = match j_opt_u32_no_null(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ClipboardForget { id })
+    }
+    if tag == "launcher.query" {
+        let filter: Option<str> = match j_opt_str(v, "filter") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.LauncherQuery { filter })
+    }
+    if tag == "launcher.launch" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let generation: u64 = match j_req_u64(v, "generation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.LauncherLaunch { id, generation })
+    }
+    if tag == "mpris.control" {
+        let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.MprisControl { action })
+    }
+    if tag == "ai.login" {
+        let provider: str = match j_req_str(v, "provider") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.AiLogin { provider })
+    }
+    if tag == "power.profile" {
+        let profile: str = match j_req_str(v, "profile") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.PowerProfile { profile })
+    }
+    if tag == "power.action" {
+        let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.PowerAction { action })
+    }
+    if tag == "osk.key" {
+        let keysym: u32 = match j_req_u32(v, "keysym") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let pressed: bool = match j_req_bool(v, "pressed") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.OskKey { keysym, pressed })
+    }
+    if tag == "network.scan" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NetworkScan { enabled })
+    }
+    if tag == "network.connect" {
+        let ssid: str = match j_req_str(v, "ssid") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let passphrase: Option<str> = match j_opt_str(v, "passphrase") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NetworkConnect { ssid, passphrase })
+    }
+    if tag == "network.disconnect" { return .Ok(.NetworkDisconnect) }
+    if tag == "network.radio" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NetworkRadio { enabled })
+    }
+    if tag == "bluetooth.power" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.BluetoothPower { enabled })
+    }
+    if tag == "bluetooth.scan" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.BluetoothScan { enabled })
+    }
+    if tag == "bluetooth.device" {
+        let address: str = match j_req_str(v, "address") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.BluetoothDevice { address, action })
+    }
+    if tag == "tray.menu.click" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let item: i32 = match j_req_i32(v, "item") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.TrayMenuClick { id, item })
+    }
+    if tag == "tray.menu.closed" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.TrayMenuClosed { id })
+    }
+    if tag == "tray.menu.key" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let key: str = match j_req_str(v, "key") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let item: Option<i32> = match j_opt_i32(v, "item") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.TrayMenuKey { id, key, item })
+    }
+    if tag == "tray.scroll" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        if !j_has(v, "delta") { return .Err("missing field `delta`") }
+        let delta: i32 = match j_wheel_notches(v, "delta", MAX_WHEEL_NOTCHES) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let orientation: str = match j_def_str(v, "orientation", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.TrayScroll { id, delta, orientation })
+    }
+    if tag == "shell.overlay" {
+        let rects: Vec<OverlayRect> = []
+        match j_get(v, "rects") {
+            .None => (),
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    if rects.len() >= MAX_OVERLAY_RECTS {
+                        return .Err("more than ${MAX_OVERLAY_RECTS} rectangles")
+                    }
+                    let r: OverlayRect = match OverlayRect.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    rects.push(r)
+                }
+            },
+            _ => return .Err("invalid type: expected array for 'rects'"),
+        }
+        return .Ok(.ShellOverlay { rects })
+    }
+    if tag == "workspace.list" {
+        let workspaces: Vec<Workspace> = []
+        match j_get(v, "workspaces") {
+            .None => (),
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    if workspaces.len() >= MAX_WORKSPACES {
+                        return .Err("more than ${MAX_WORKSPACES} workspaces")
+                    }
+                    let ws: Workspace = match Workspace.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    workspaces.push(ws)
+                }
+            },
+            _ => return .Err("invalid type: expected array for 'workspaces'"),
+        }
+        return .Ok(.WorkspaceList { workspaces })
+    }
+    if tag == "output.configure" {
+        return match OutputConfigure.from_json_value(v) { .Ok(c) => .Ok(.OutputConfigure(c)), .Err(e) => .Err(e) }
+    }
+    if tag == "output.hdr" {
+        let name: Option<str> = match j_opt_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.OutputHdr { name, enabled })
+    }
+    if tag == "output.confirm" { return .Ok(.OutputConfirm) }
+    if tag == "output.revert" { return .Ok(.OutputRevert) }
+    if tag == "output.active" {
+        let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.OutputActive { name })
+    }
+    if tag == "gesture.capture" {
+        let gestures: Vec<GestureCaptureSpec> = []
+        match j_get(v, "gestures") {
+            .None => (),
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    if gestures.len() >= MAX_GESTURE_CAPTURES {
+                        return .Err("more than ${MAX_GESTURE_CAPTURES} gesture captures")
+                    }
+                    let gs: GestureCaptureSpec = match GestureCaptureSpec.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    gestures.push(gs)
+                }
+            },
+            _ => return .Err("invalid type: expected array for 'gestures'"),
+        }
+        return .Ok(.GestureCapture { gestures })
+    }
+    if tag == "output.query" { return .Ok(.OutputQuery) }
+    if tag == "output.test_add" { return .Ok(.OutputTestAdd) }
+    if tag == "output.test_remove" {
+        let name: Option<str> = match j_opt_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.OutputTestRemove { name })
+    }
+    if tag == "bind.add" {
+        let chord: str = match j_req_str(v, "chord") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.BindAdd { chord, action })
+    }
+    if tag == "shell.command" {
+        let command: str = match j_req_str(v, "command") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let args: Vec<str> = match j_get(v, "args") {
+            .None => [],
+            .Some(av) => match j_parse_str_vec(av, "arguments", MAX_SHELL_COMMAND_ARGS) { .Ok(x) => x, .Err(e) => return .Err(e) },
+        }
+        return .Ok(.ShellCommand { command, args })
+    }
+    if tag == "shell.exec" {
+        let command: str = match j_req_str(v, "command") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ShellExec { command })
+    }
+    if tag == "status.refresh" { return .Ok(.StatusRefresh) }
+    if tag == "status.volume" {
+        let target: str = match j_req_str(v, "target") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let delta: Option<i32> = match j_opt_i32(v, "delta") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let mute: bool = match j_def_bool(v, "mute", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.StatusVolume { target, delta, mute })
+    }
+    if tag == "input.pointer" {
+        let x: f64 = match j_req_f64(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let y: f64 = match j_req_f64(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        return .Ok(.InputPointer { x, y })
+    }
+    if tag == "input.button" {
+        let button: u32 = match j_req_u32(v, "button") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let pressed: bool = match j_def_bool(v, "pressed", true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.InputButton { button, pressed })
+    }
+    if tag == "input.key" {
+        let keycode: u32 = match j_req_u32(v, "keycode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let pressed: bool = match j_def_bool(v, "pressed", true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.InputKey { keycode, pressed })
+    }
+    if tag == "input.scroll" {
+        let dx: i32 = match j_wheel_notches(v, "dx", MAX_WHEEL_NOTCHES) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let dy: i32 = match j_wheel_notches(v, "dy", MAX_WHEEL_NOTCHES) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.InputScroll { dx, dy })
+    }
+    if tag == "quit" { return .Ok(.Quit) }
+    if tag == "config.gaps" {
+        let inner: Option<i32> = match j_opt_i32(v, "inner") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let outer: Option<i32> = match j_opt_i32(v, "outer") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let smart: Option<bool> = match j_opt_bool(v, "smart") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigGaps { inner, outer, smart })
+    }
+    if tag == "config.border" {
+        let radius: Option<i32> = match j_opt_i32(v, "radius") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let width: Option<i32> = match j_opt_i32(v, "width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let smart: Option<bool> = match j_opt_bool(v, "smart") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let animated: Option<bool> = match j_opt_bool(v, "animated") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigBorder { radius, width, smart, animated })
+    }
+    if tag == "config.wallpaper" {
+        let path: Option<str> = match j_opt_str(v, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let mode: Option<str> = match j_opt_str(v, "mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigWallpaper { path, mode })
+    }
+    if tag == "config.wallpaper_options" {
+        let options: Option<std.json.Value> = match bounded_value_opt(v, "options") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigWallpaperOptions { options })
+    }
+    if tag == "config.dark_mode" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigDarkMode { enabled })
+    }
+    if tag == "config.game_mode" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigGameMode { enabled })
+    }
+    if tag == "config.cursor" {
+        let hide_after_ms: Option<i64> = match j_opt_i64(v, "hide_after_ms") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let hide_on_key_press: Option<bool> = match j_opt_bool(v, "hide_on_key_press") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let hide_on_touch: Option<bool> = match j_opt_bool(v, "hide_on_touch") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let theme: Option<str> = match j_opt_str(v, "theme") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let size: Option<u32> = match j_opt_u32(v, "size") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let follow_mouse: Option<bool> = match j_opt_bool(v, "follow_mouse") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let follow_mouse_threshold: Option<f64> = match j_opt_f64(v, "follow_mouse_threshold") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let follow_mouse_shrink: Option<f64> = match j_opt_f64(v, "follow_mouse_shrink") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let no_warps: Option<bool> = match j_opt_bool(v, "no_warps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let warp_on_change_workspace: Option<u8> = match j_opt_u8(v, "warp_on_change_workspace") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigCursor { hide_after_ms, hide_on_key_press, hide_on_touch, theme, size, follow_mouse, follow_mouse_threshold, follow_mouse_shrink, no_warps, warp_on_change_workspace })
+    }
+    if tag == "config.motion" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let duration: Option<f64> = match j_opt_f64(v, "duration") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let slow: Option<f64> = match j_opt_f64(v, "slow") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let ease: Option<str> = match j_opt_str(v, "ease") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigMotion { enabled, duration, slow, ease })
+    }
+    if tag == "config.group" {
+        let auto_group: Option<bool> = match j_opt_bool(v, "auto_group") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigGroup { auto_group })
+    }
+    if tag == "config.clock" {
+        let locale: Option<str> = match j_opt_str(v, "locale") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let hour12: Option<bool> = match j_opt_bool(v, "hour12") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let format: Option<str> = match j_opt_str(v, "format") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigClock { locale, hour12, format })
+    }
+    if tag == "config.bar" {
+        let mode: Option<str> = match j_opt_str(v, "mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigBar { mode })
+    }
+    if tag == "config.bar_blur" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigBarBlur { enabled })
+    }
+    if tag == "config.bar_widgets" {
+        let widgets: Option<std.json.Value> = match bounded_value_opt(v, "widgets") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigBarWidgets { widgets })
+    }
+    if tag == "config.bar_items" {
+        let items: Option<std.json.Value> = match bounded_value_opt(v, "items") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigBarItems { items })
+    }
+    if tag == "config.logo" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigLogo { enabled })
+    }
+    if tag == "config.tutorial" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigTutorial { enabled })
+    }
+    if tag == "config.tiling_mode" {
+        let mode: Option<str> = match j_opt_str(v, "mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigTilingMode { mode })
+    }
+    if tag == "config.layout" {
+        let layout: Option<str> = match j_opt_str(v, "layout") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigLayout { layout })
+    }
+    if tag == "config.layout_extensions" {
+        let extensions: Option<Vec<LayoutExtension>> = match bounded_opt_layout_exts(v, "extensions") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigLayoutExtensions { extensions })
+    }
+    if tag == "config.focus_crosses_outputs" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigFocusCrossesOutputs { enabled })
+    }
+    if tag == "config.osk" {
+        let mode: Option<str> = match j_opt_str(v, "mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigOsk { mode })
+    }
+    if tag == "config.tray" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigTray { enabled })
+    }
+    if tag == "config.clipboard_history" {
+        let limit: Option<u64> = match j_opt_u64(v, "limit") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigClipboardHistory { limit })
+    }
+    if tag == "config.icon_theme" {
+        let theme: Option<str> = match j_opt_str(v, "theme") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigIconTheme { theme })
+    }
+    if tag == "config.theme" {
+        let value: Option<std.json.Value> = match bounded_value_opt(v, "value") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigTheme { value })
+    }
+    if tag == "config.rules" {
+        let value: Option<std.json.Value> = match bounded_value_opt(v, "value") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigRules { value })
+    }
+    if tag == "config.layer_rules" {
+        let rules: Option<std.json.Value> = match bounded_value_opt(v, "rules") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigLayerRules { rules })
+    }
+    if tag == "config.decorations" {
+        let mode: Option<str> = match j_opt_str(v, "mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigDecorations { mode })
+    }
+    if tag == "config.workspaces" {
+        let rules: Option<std.json.Value> = match bounded_value_opt(v, "rules") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigWorkspaces { rules })
+    }
+    if tag == "config.opacity" {
+        let active: Option<f64> = match j_opt_f64(v, "active") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let inactive: Option<f64> = match j_opt_f64(v, "inactive") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let fullscreen: Option<f64> = match j_opt_f64(v, "fullscreen") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigOpacity { active, inactive, fullscreen })
+    }
+    if tag == "config.idle" {
+        let lock_after: Option<i64> = match j_opt_i64(v, "lock_after") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let blank_after: Option<i64> = match j_opt_i64(v, "blank_after") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let lock_delay: Option<i64> = match j_opt_i64(v, "lock_delay") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let lock_command: Option<str> = match j_opt_str(v, "lock_command") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let dim_after: Option<i64> = match j_opt_i64(v, "dim_after") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let dim_floor: Option<f64> = match j_opt_f64(v, "dim_floor") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigIdle { lock_after, blank_after, lock_delay, lock_command, dim_after, dim_floor })
+    }
+    if tag == "config.lid" {
+        let action: Option<str> = match j_opt_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigLid { action })
+    }
+    if tag == "config.keyboard" {
+        let layout: Option<str> = match j_opt_str(v, "layout") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let variant: Option<str> = match j_opt_str(v, "variant") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let options: Option<str> = match j_opt_str(v, "options") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let rules: Option<str> = match j_opt_str(v, "rules") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let model: Option<str> = match j_opt_str(v, "model") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let repeat_rate: Option<i32> = match j_opt_i32(v, "repeat_rate") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let repeat_delay: Option<i32> = match j_opt_i32(v, "repeat_delay") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigKeyboard { layout, variant, options, rules, model, repeat_rate, repeat_delay })
+    }
+    if tag == "config.input" {
+        let device: Option<str> = match j_opt_str(v, "device") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let tap: Option<bool> = match j_opt_bool(v, "tap") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let tap_drag: Option<bool> = match j_opt_bool(v, "tap_drag") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let natural_scroll: Option<bool> = match j_opt_bool(v, "natural_scroll") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let left_handed: Option<bool> = match j_opt_bool(v, "left_handed") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let middle_emulation: Option<bool> = match j_opt_bool(v, "middle_emulation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let disable_while_typing: Option<bool> = match j_opt_bool(v, "disable_while_typing") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let accel_speed: Option<f64> = match j_opt_f64(v, "accel_speed") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let accel_profile: Option<str> = match j_opt_str(v, "accel_profile") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let click_method: Option<str> = match j_opt_str(v, "click_method") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let scroll_method: Option<str> = match j_opt_str(v, "scroll_method") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let scroll_factor: Option<f64> = match j_opt_f64(v, "scroll_factor") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let emulate_discrete_scroll: Option<bool> = match j_opt_bool(v, "emulate_discrete_scroll") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let scroll_button: Option<u32> = match j_opt_u32(v, "scroll_button") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let scroll_button_lock: Option<bool> = match j_opt_bool(v, "scroll_button_lock") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let drag_3fg: Option<bool> = match j_opt_bool(v, "drag_3fg") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigInput { device, tap, tap_drag, natural_scroll, left_handed, middle_emulation, disable_while_typing, accel_speed, accel_profile, click_method, scroll_method, scroll_factor, emulate_discrete_scroll, scroll_button, scroll_button_lock, drag_3fg })
+    }
+    if tag == "config.notifications" {
+        let sound_file: Option<str> = match j_opt_str(v, "sound_file") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let sound_name: Option<str> = match j_opt_str(v, "sound_name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let history: Option<u64> = match j_opt_u64(v, "history") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let dnd: Option<bool> = match j_opt_bool(v, "dnd") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigNotifications { sound_file, sound_name, history, dnd })
+    }
+    if tag == "config.magnify" {
+        let step: Option<f64> = match j_opt_f64(v, "step") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let max: Option<f64> = match j_opt_f64(v, "max") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigMagnify { step, max })
+    }
+    if tag == "config.save" { return .Ok(.ConfigSave) }
+    if tag == "extensions.query" { return .Ok(.ExtensionsQuery) }
+    if tag == "extensions.reload" {
+        let id: Option<str> = match j_opt_str_no_null(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ExtensionsReload { id })
+    }
+    if tag == "config.extensions" {
+        let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let hot_reload: Option<bool> = match j_opt_bool(v, "hot_reload") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let enable: Option<Vec<str>> = match bounded_opt_str_vec(v, "enable", "extension names", MAX_EXTENSION_NAMES) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let disable: Option<Vec<str>> = match bounded_opt_str_vec(v, "disable", "extension names", MAX_EXTENSION_NAMES) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigExtensions { enabled, hot_reload, enable, disable })
+    }
+    .Err("unknown IPC message type '${tag}'")
+}

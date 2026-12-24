@@ -1,0 +1,609 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.msg
+
+const DEFAULT_TIMEOUT_MS: i32 = 2000
+const IDLE_MS: u64 = 250
+const BARRIER_JSON: str = "{\"type\":\"artery.msg.barrier\"}\n"
+const BARRIER_CONTEXT_ARTERY: str = "artery.msg.barrier"
+const BARRIER_CONTEXT_VIEWPORT: str = "viewport.msg.barrier"
+const SNAPSHOT_COMPLETE_ARTERY: str = "artery.snapshot.complete"
+const SNAPSHOT_COMPLETE_VIEWPORT: str = "viewport.snapshot.complete"
+pub enum ReplyMode {
+    /// No reply expected; send barrier probe to distinguish accept from error.
+    None
+    /// Stop after first event matching `event_type`.
+    First(str)
+    /// Collect snapshot events until snapshot.complete or IDLE_MS silence.
+    UntilSnapshot
+    /// Stream events indefinitely (`subscribe`).
+    Stream
+}
+pub struct FieldPair {
+    pub key: str
+    pub raw_value: Option<str>
+}
+pub struct Invocation {
+    pub message: Option<str>
+    pub watching: Vec<str>
+    pub reply: ReplyMode
+    pub socket: Option<str>
+    pub timeout_ms: i32
+    pub pretty: bool
+    pub json_out: bool
+    pub sent: str
+}
+
+/// Reply mode matching `crates/viewport/src/msg.rs::reply_for`.
+pub fn reply_for(kind: str) -> ReplyMode {
+    match kind {
+        "output.query" => .First("output.layout")
+        "config.save" => .First("config.saved")
+        "config.query" => .First("config")
+        "session.query" => .First("session.restore")
+        "session.lock.query" => .First("session.lock.state")
+        "view.query" => .UntilSnapshot
+        "launcher.query" => .First("launcher.list")
+        "clipboard.query" => .First("clipboard.history")
+        "notification.list" => .First("notification.history")
+        "extensions.query" => .First("extensions.list")
+        "extensions.reload" => .First("extensions.changed")
+        "subscribe" => .Stream
+        _ => .None
+    }
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' {
+            b.push_str("\\\"")
+        } else if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else if ch == '\t' {
+            b.push_str("\\t")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+priv fn looks_like_json_literal(s: str) -> bool {
+    if s == "true" || s == "false" || s == "null" {
+        return true
+    }
+    if s.starts_with("{") || s.starts_with("[") || s.starts_with("\"") {
+        return true
+    }
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if first == '-' || (first >= '0' && first <= '9') {
+        let parsed = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => return false
+        }
+        return !parsed.is_nan()
+    }
+    false
+}
+
+priv fn leaf_of(key: str) -> view str {
+    let idx = key.find(".") catch { NotFound => return key }
+    key[idx + 1..]
+}
+
+priv fn format_field_value(spec: Option<artery.msg.table.MsgTypeSpec>, key: str, raw: Option<str>) -> str {
+    let leaf = leaf_of(key)
+    let val = match raw {
+        .None => return "true"
+        .Some(v) => v
+    }
+    let as_str = artery.msg.table.field_is_string(spec, leaf)
+    let encoded = if as_str || !looks_like_json_literal(val) {
+        escape_json_str(val)
+    } else {
+        val.clone()
+    }
+    if artery.msg.table.field_is_array(leaf) && !encoded.starts_with("[") {
+        "[$encoded]"
+    } else {
+        encoded
+    }
+}
+
+priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str> {
+    let spec = artery.msg.table.find_spec(kind)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    out.push_str(escape_json_str(kind))
+    let nested_map: Map<str, Vec<(str, str)>> = Map.new()
+    for i in 0..fields.len() {
+        let pair = fields[i]
+        if spec is .Some(s) {
+            if !artery.msg.table.field_allowed(s, pair.key) {
+                return .Err("unknown field --${pair.key} for $kind")
+            }
+        }
+        let val_json = format_field_value(spec, pair.key, pair.raw_value)
+        let dot = pair.key.find(".") catch { NotFound => pair.key.len() }
+        if dot < pair.key.len() {
+            let parent = pair.key[0..dot].clone()
+            let child = pair.key[dot + 1..].clone()
+            let list = nested_map.get_cloned(parent) ?? []
+            list.push((child, val_json))
+            nested_map.insert(parent, move list)
+        } else {
+            out.push_byte(',')
+            out.push_str(escape_json_str(pair.key))
+            out.push_byte(':')
+            out.push_str(val_json)
+        }
+    }
+    let keys = nested_map.keys_view()
+    for i in 0..keys.len() {
+        let parent = keys[i]
+        out.push_byte(',')
+        out.push_str(escape_json_str(parent))
+        out.push_str(":{")
+        if nested_map.get_view(parent) is .Some(entries) {
+            for j in 0..entries.len() {
+                if j > 0 {
+                    out.push_byte(',')
+                }
+                let e = entries[j]
+                out.push_str(escape_json_str(e.0))
+                out.push_byte(':')
+                out.push_str(e.1)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}\n")
+    .Ok(out.to_str() ?? "{\"type\":\"\"}\n")
+}
+
+pub fn print_help() needs { std.sys.Stdio } {
+    let text = """
+    usage: artery msg [options] -t TYPE [--field value]...
+           artery msg [options] -t subscribe [event]...
+
+    Options:
+      -t, --type TYPE     message type, or `subscribe` to stream events
+          --socket PATH   control socket path ($$ARTERY_SOCKET -> $$VIEWPORT_SOCKET -> XDG_RUNTIME_DIR)
+          --timeout SECS  reply timeout in seconds (default 2; 0 waits indefinitely)
+          --pretty        indent returned JSON
+          --json          wrap reply as {"type":"reply"|"error","sent":...,"events":[...]}
+          --raw JSON      send raw JSON object verbatim
+      -h, --help          show this help
+    """
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of())
+}
+
+pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sys.Stdio } {
+    let kind: Option<str> = .None
+    let raw: Option<str> = .None
+    let socket: Option<str> = .None
+    let timeout_ms: i32 = DEFAULT_TIMEOUT_MS
+    let pretty: bool = false
+    let json_out: bool = false
+    let fields: Vec<FieldPair> = []
+    let positional: Vec<str> = []
+
+    loop (at: u64 = 0) {
+        if at >= args.len() {
+            break
+        }
+        let arg = args[at]
+        let next_at = at + 1
+        if arg == "-h" || arg == "--help" {
+            print_help()
+            return .Ok(.None)
+        }
+        let eq = arg.find("=") catch { NotFound => arg.len() }
+        let name: view str = if eq < arg.len() { arg[0..eq] } else { arg }
+        let joined: Option<str> = if eq < arg.len() { .Some(arg[eq + 1..].clone()) } else { .None }
+
+        let take_val: Option<str> = .None
+        let consumed: u64 = next_at
+        if joined is .Some(jv) {
+            take_val = .Some(jv)
+        } else if next_at < args.len() && !args[next_at].starts_with("--") {
+            take_val = .Some(args[next_at].clone())
+            consumed = next_at + 1
+        }
+
+        if name == "-t" || name == "--type" {
+            let v = match take_val {
+                .Some(s) => s
+                .None => return .Err("-t needs a message type")
+            }
+            if kind.is_some() {
+                return .Err("-t was given twice")
+            }
+            kind = .Some(v)
+            continue(consumed)
+        } else if name == "--socket" {
+            let v = match take_val {
+                .Some(s) => s
+                .None => return .Err("--socket needs a path")
+            }
+            socket = .Some(v)
+            continue(consumed)
+        } else if name == "--timeout" {
+            let v = match take_val {
+                .Some(s) => s
+                .None => return .Err("--timeout needs a number of seconds")
+            }
+            let secs = std.num.parse_f64(v) catch {
+                std.Malformed { .. } => return .Err("--timeout is not a number: $v")
+            }
+            if secs < 0.0 || secs.is_nan() {
+                return .Err("--timeout must be non-negative: $v")
+            }
+            let ms = (secs * 1000.0).to_i64()
+            timeout_ms = if ms <= 0 { 0 } else if ms > 2_000_000_000 { 2_000_000_000 } else { ms.to_i32() }
+            continue(consumed)
+        } else if name == "--pretty" {
+            pretty = true
+            continue(next_at)
+        } else if name == "--json" {
+            json_out = true
+            continue(next_at)
+        } else if name == "--raw" {
+            let v = match take_val {
+                .Some(s) => s
+                .None => return .Err("--raw needs a JSON object")
+            }
+            raw = .Some(v)
+            continue(consumed)
+        } else if name.starts_with("--") {
+            let field_name = name[2..].clone()
+            if field_name.is_empty() {
+                return .Err("`--` is not a field")
+            }
+            fields.push(FieldPair { key: field_name, raw_value: take_val })
+            continue(consumed)
+        } else if name.starts_with("-") && name.len() > 1 {
+            return .Err("unknown option $name")
+        } else {
+            positional.push(arg.clone())
+            continue(next_at)
+        }
+    }
+
+    if raw is .Some(raw_json) {
+        if kind.is_some() {
+            return .Err("cannot combine --raw with -t")
+        }
+        let msg_type = extract_json_type(raw_json) ?? "raw"
+        let trimmed = raw_json.trim()
+        let line = if trimmed.ends_with("\n") { trimmed } else { "$trimmed\n" }
+        return .Ok(.Some(Invocation {
+            message: .Some(line),
+            watching: [],
+            reply: reply_for(msg_type),
+            socket,
+            timeout_ms,
+            pretty,
+            json_out,
+            sent: msg_type,
+        }))
+    }
+
+    let chosen = match kind {
+        .Some(k) => k
+        .None => return .Err("missing -t TYPE (or --raw JSON)")
+    }
+    if chosen == "subscribe" {
+        return .Ok(.Some(Invocation {
+            message: .None,
+            watching: positional,
+            reply: .Stream,
+            socket,
+            timeout_ms,
+            pretty,
+            json_out,
+            sent: "subscribe",
+        }))
+    }
+    if !positional.is_empty() {
+        return .Err("unexpected positional argument: ${positional[0]}")
+    }
+    let msg = match build_message_json(chosen, fields) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    .Ok(.Some(Invocation {
+        message: .Some(msg),
+        watching: [],
+        reply: reply_for(chosen),
+        socket,
+        timeout_ms,
+        pretty,
+        json_out,
+        sent: chosen,
+    }))
+}
+
+priv fn extract_json_type(line: str) -> Option<str> {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let f = cur.field("type") catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn extract_json_context(line: str) -> Option<str> {
+    let raw = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let f = cur.field("context") catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn write_all(fd: i32, data: str) -> Result<(), str> needs { artery.sys.ArterySys } {
+    let raw = std.bytes.of_str(data)
+    let bytes = raw.view_of()
+    loop (off: u64 = 0) {
+        if off >= bytes.len() {
+            return .Ok(())
+        }
+        let n = artery.sys.ArterySys.fd_write(fd, bytes[off..], bytes.len() - off)
+        if n < 0 {
+            let err = 0 - n
+            if err == 11 {
+                let _ = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_OUT, 1000)
+                continue(off)
+            }
+            return .Err("write failed (errno $err)")
+        }
+        continue(off + n.to_u64())
+    }
+}
+
+priv fn format_line(line: str, pretty: bool) -> str {
+    if !pretty {
+        return line.clone()
+    }
+    std.json.format_pretty(line) catch {
+        std.json.Bad { .. } => line.clone()
+    }
+}
+
+priv fn print_line(line: str, pretty: bool) needs { std.sys.Stdio } {
+    let formatted = format_line(line, pretty)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$formatted\n").view_of())
+}
+
+priv fn watching_matches(watching: [str], ev_type: str) -> bool {
+    if watching.is_empty() {
+        return true
+    }
+    for i in 0..watching.len() {
+        if watching[i] == ev_type {
+            return true
+        }
+    }
+    false
+}
+
+/// Entrypoint for `artery msg` (dispatched early before Wayland/seat init).
+pub fn run_main(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
+    let inv = match parse_args(args) {
+        .Ok(.Some(i)) => i
+        .Ok(.None) => return 0
+        .Err(complaint) => {
+            std.sys.Stdio.eprintln("artery msg: $complaint")
+            std.sys.Stdio.eprintln("try `artery msg --help`")
+            return 2
+        }
+    }
+
+    let (sock_path, is_newest) = match inv.socket {
+        .Some(p) => {
+            if artery.msg.socket.validate_socket(p) is .Err(detail) {
+                std.sys.Stdio.eprintln("artery msg: unusable socket $p: $detail")
+                return 1
+            }
+            (p, false)
+        }
+        .None => match artery.msg.socket.discover() {
+            .Ok(.Named(p)) => (p, false)
+            .Ok(.Newest(p)) => (p, true)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("artery msg: $e")
+                return 1
+            }
+        }
+    }
+
+    let fd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(sock_path) catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("artery msg: socket path contains NUL"); return 1 } }; artery.sys.ArterySys.unix_connect(cp, 0) }
+    if fd < 0 {
+        std.sys.Stdio.eprintln("artery msg: connect($sock_path) failed (errno ${0 - fd})")
+        return 1
+    }
+    defer artery.sys.ArterySys.fd_close(fd)
+
+    if is_newest {
+        if artery.msg.socket.authenticate_peer(fd) is .Err(e) {
+            std.sys.Stdio.eprintln("artery msg: $e")
+            return 1
+        }
+    }
+
+    if inv.message is .Some(payload) {
+        if write_all(fd, payload) is .Err(e) {
+            std.sys.Stdio.eprintln("artery msg: $e")
+            return 1
+        }
+        if inv.reply is .None {
+            if write_all(fd, BARRIER_JSON) is .Err(e) {
+                std.sys.Stdio.eprintln("artery msg: $e")
+                return 1
+            }
+        }
+    }
+
+    let events: Vec<str> = []
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: [u8; 4096] = [0; 4096]
+    let start_ms: u64 = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    let last_rx_ms: u64 = start_ms
+    let seen_any: bool = false
+    let failed_msg: Option<str> = .None
+
+    loop {
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+        let poll_ms: i32 = if inv.timeout_ms == 0 {
+            if inv.reply is .UntilSnapshot && seen_any {
+                IDLE_MS.to_i32()
+            } else {
+                -1
+            }
+        } else {
+            let elapsed = now_ms - start_ms
+            if elapsed >= inv.timeout_ms.to_u64() {
+                failed_msg = .Some("timed out waiting for reply to ${inv.sent}")
+                break
+            }
+            let rem = (inv.timeout_ms.to_u64() - elapsed).to_i32()
+            if inv.reply is .UntilSnapshot && seen_any && rem.to_u64() > IDLE_MS {
+                IDLE_MS.to_i32()
+            } else {
+                rem
+            }
+        }
+
+        let ready = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_IN, poll_ms)
+        if ready == 0 {
+            if inv.reply is .UntilSnapshot && seen_any {
+                break
+            }
+            if inv.reply is .Stream {
+                continue
+            }
+            failed_msg = .Some("timed out waiting for reply to ${inv.sent}")
+            break
+        }
+        if ready < 0 {
+            failed_msg = .Some("poll failed (errno ${0 - ready})")
+            break
+        }
+
+        let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 4096)
+        if n <= 0 {
+            if inv.reply is .Stream {
+                break
+            }
+            if inv.reply is .UntilSnapshot && seen_any {
+                break
+            }
+            failed_msg = .Some("compositor closed connection")
+            break
+        }
+        buf.push_bytes(scratch[0..n.to_u64()])
+        last_rx_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+
+        let done: bool = false
+        loop {
+            let view_b = buf.view_of()
+            let nl = loop (i: u64 = 0) {
+                if i >= view_b.len() { break view_b.len() }
+                if view_b[i] == '\n' { break i }
+                continue(i + 1)
+            }
+            if nl >= view_b.len() {
+                break
+            }
+            let line = std.text.from_utf8_lossy(view_b[0..nl])
+            let tail = view_b[nl + 1..].to_vec()
+            buf = std.bytes.Bytes.from_vec(move tail)
+            if line.is_empty() {
+                continue
+            }
+            let ev_type = extract_json_type(line) ?? ""
+            match inv.reply {
+                .None => {
+                    if ev_type == "error" {
+                        let ctx = extract_json_context(line) ?? ""
+                        if ctx == BARRIER_CONTEXT_ARTERY || ctx == BARRIER_CONTEXT_VIEWPORT {
+                            done = true
+                            break
+                        }
+                        failed_msg = .Some(line)
+                        done = true
+                        break
+                    }
+                }
+                .First(want) => {
+                    if ev_type == "error" {
+                        failed_msg = .Some(line)
+                        done = true
+                        break
+                    }
+                    if ev_type == want {
+                        if inv.json_out { events.push(line) } else { print_line(line, inv.pretty) }
+                        done = true
+                        break
+                    }
+                }
+                .UntilSnapshot => {
+                    if ev_type == "error" {
+                        failed_msg = .Some(line)
+                        done = true
+                        break
+                    }
+                    if ev_type == SNAPSHOT_COMPLETE_ARTERY || ev_type == SNAPSHOT_COMPLETE_VIEWPORT {
+                        done = true
+                        break
+                    }
+                    seen_any = true
+                    if inv.json_out { events.push(line) } else { print_line(line, inv.pretty) }
+                }
+                .Stream => {
+                    if watching_matches(inv.watching.view_of(), ev_type) {
+                        if inv.json_out { events.push(line) } else { print_line(line, inv.pretty) }
+                    }
+                }
+            }
+        }
+        let _ = last_rx_ms
+        if done {
+            break
+        }
+    }
+
+    if inv.json_out {
+        let out = std.bytes.Bytes.new()
+        let kind_str = if failed_msg.is_some() { "error" } else { "reply" }
+        out.push_str("{\"type\":\"$kind_str\",\"sent\":")
+        out.push_str(escape_json_str(inv.sent))
+        if failed_msg is .Some(err) {
+            out.push_str(",\"message\":")
+            out.push_str(escape_json_str(err))
+        }
+        out.push_str(",\"events\":[")
+        for i in 0..events.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(events[i])
+        }
+        out.push_str("]}")
+        let rendered = out.to_str() ?? "{\"type\":\"error\"}"
+        print_line(rendered, inv.pretty)
+        return if failed_msg.is_some() { 1 } else { 0 }
+    }
+
+    if failed_msg is .Some(err) {
+        std.sys.Stdio.eprintln("artery msg: $err")
+        return 1
+    }
+    0
+}

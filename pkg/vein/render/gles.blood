@@ -1,0 +1,237 @@
+namespace vein.render
+
+pub struct GlesDmabufExport {
+    pub fd: i32
+    pub stride: u32
+    pub fourcc: u32
+    pub modifier: u64
+}
+
+pub struct GlesRenderer {
+    pub handle: u64
+}
+
+pub fn GlesRenderer.create_surfaceless() -> GlesRenderer needs { VeinRenderSys } fails { RenderError } {
+    let h = VeinRenderSys.gles_create_surfaceless()
+    if h == 0u64 {
+        fail RenderError.InitFailed { msg: "EGL_MESA_platform_surfaceless GLES3 unavailable" }
+    }
+    GlesRenderer { handle: h }
+}
+
+pub fn GlesRenderer.create_gbm(drm_fd: i32) -> GlesRenderer needs { VeinRenderSys } fails { RenderError } {
+    let h = VeinRenderSys.gles_create_gbm(drm_fd)
+    if h == 0u64 {
+        fail RenderError.InitFailed { msg: "EGL_MESA_platform_gbm GLES3 unavailable" }
+    }
+    GlesRenderer { handle: h }
+}
+
+pub fn GlesRenderer.destroy(move r: GlesRenderer) needs { VeinRenderSys } {
+    VeinRenderSys.gles_destroy(r.handle)
+}
+
+pub fn GlesRenderer.is_gles3(r: GlesRenderer) -> bool needs { VeinRenderSys } {
+    VeinRenderSys.gles_is_gles3(r.handle) != 0i32
+}
+
+pub fn GlesRenderer.background_effects_available(r: GlesRenderer) -> bool needs { VeinRenderSys } {
+    VeinRenderSys.gles_background_effects_available(r.handle) != 0i32
+}
+
+pub fn GlesRenderer.create_fbo(r: GlesRenderer, width: i32, height: i32, fourcc: u32) -> u64 needs { VeinRenderSys } fails { RenderError } {
+    let fbo = VeinRenderSys.gles_create_fbo(r.handle, width, height, fourcc)
+    if fbo == 0u64 {
+        fail RenderError.TargetFailed { msg: "vein_gles_create_fbo failed" }
+    }
+    fbo
+}
+
+pub fn GlesRenderer.destroy_fbo(r: GlesRenderer, fbo_id: u64) needs { VeinRenderSys } {
+    VeinRenderSys.gles_destroy_fbo(r.handle, fbo_id)
+}
+
+pub fn GlesRenderer.upload_shm(r: GlesRenderer, pixels: [u8], width: u32, height: u32, stride: u32, fourcc: u32) -> TextureId needs { VeinRenderSys } fails { RenderError } {
+    let tid = VeinRenderSys.gles_upload_shm(r.handle, pixels, width, height, stride, fourcc)
+    if tid == 0u64 {
+        fail RenderError.TextureFailed { msg: "vein_gles_upload_shm failed" }
+    }
+    TextureId.new(tid)
+}
+
+pub fn GlesRenderer.import_dmabuf(r: GlesRenderer, desc: DmabufDesc) -> TextureId needs { VeinRenderSys } fails { RenderError } {
+    let n = std.num.min(desc.fds.len(), 4u64)
+    if n == 0u64 {
+        fail RenderError.TextureFailed { msg: "empty dmabuf plane list" }
+    }
+    let raw = RawGlesDmabuf {
+        width: desc.width,
+        height: desc.height,
+        fourcc: desc.fourcc,
+        num_planes: n.to_u32(),
+        flags: 0u32,
+        _pad: 0u32,
+        fds: [-1i32; 4],
+        offsets: [0u32; 4],
+        strides: [0u32; 4],
+        modifiers: [DRM_MOD_INVALID; 4],
+    }
+    for i in 0..n {
+        raw.fds[i] = desc.fds[i]
+        if i < desc.offsets.len() { raw.offsets[i] = desc.offsets[i] }
+        if i < desc.strides.len() { raw.strides[i] = desc.strides[i] }
+        if i < desc.modifiers.len() { raw.modifiers[i] = desc.modifiers[i] }
+    }
+    let tid = VeinRenderSys.gles_import_dmabuf(r.handle, raw)
+    if tid == 0u64 {
+        fail RenderError.TextureFailed { msg: "vein_gles_import_dmabuf failed" }
+    }
+    TextureId.new(tid)
+}
+
+pub fn GlesRenderer.destroy_texture(r: GlesRenderer, tex: TextureId) needs { VeinRenderSys } {
+    if tex.raw != 0u64 {
+        VeinRenderSys.gles_destroy_texture(r.handle, tex.raw)
+    }
+}
+
+priv fn gles_draw_element(
+    r: GlesRenderer,
+    fbo_id: u64,
+    fb_w: i32,
+    fb_h: i32,
+    elem: RenderElement,
+    dx: i32,
+    dy: i32,
+    sx: f32,
+    sy: f32,
+    radii_override: Option<CornerRadii>,
+) needs { VeinRenderSys } fails { RenderError } {
+    match elem {
+        .Solid { rect, color, radii, alpha } => {
+            let rad = radii_override ?? radii
+            let rc = VeinRenderSys.gles_draw_solid(
+                r.handle,
+                (rect.x + dx).to_f32(),
+                (rect.y + dy).to_f32(),
+                rect.width.to_f32() * sx,
+                rect.height.to_f32() * sy,
+                color.r, color.g, color.b, color.a,
+                rad.tl, rad.tr, rad.br, rad.bl,
+                alpha,
+                fb_w, fb_h,
+            )
+            if rc != 0i32 { fail RenderError.DrawFailed { msg: "gles_draw_solid failed" } }
+        }
+        .Texture { tex, dst, src_x, src_y, src_w, src_h, radii, alpha, transform, opaque, .. } => {
+            let rad = radii_override ?? radii
+            let opq = if opaque { 1u32 } else { 0u32 }
+            let rc = VeinRenderSys.gles_draw_texture(
+                r.handle,
+                tex.raw,
+                (dst.x + dx).to_f32(),
+                (dst.y + dy).to_f32(),
+                dst.width.to_f32() * sx,
+                dst.height.to_f32() * sy,
+                src_x, src_y, src_w, src_h,
+                rad.tl, rad.tr, rad.br, rad.bl,
+                alpha,
+                transform,
+                opq,
+                fb_w, fb_h,
+            )
+            if rc != 0i32 { fail RenderError.DrawFailed { msg: "gles_draw_texture failed" } }
+        }
+        .Blur { rect, radii, alpha, radius } => {
+            if r.background_effects_available() {
+                let rad = radii_override ?? radii
+                let rc = VeinRenderSys.gles_blur_region(
+                    r.handle,
+                    fbo_id,
+                    (rect.x + dx).to_f32(),
+                    (rect.y + dy).to_f32(),
+                    rect.width.to_f32() * sx,
+                    rect.height.to_f32() * sy,
+                    rad.tl, rad.tr, rad.br, rad.bl,
+                    alpha,
+                    radius,
+                    fb_w, fb_h,
+                )
+                if rc != 0i32 { fail RenderError.DrawFailed { msg: "gles_blur_region failed" } }
+            }
+        }
+        .Memory { pixels, width, height, stride, fourcc, dst, alpha } => {
+            let tex = r.upload_shm(pixels.view_of(), width, height, stride, fourcc)?
+            let rad = radii_override ?? CornerRadii.zero()
+            let opq = if fourcc_is_opaque(fourcc) { 1u32 } else { 0u32 }
+            let rc = VeinRenderSys.gles_draw_texture(
+                r.handle,
+                tex.raw,
+                (dst.x + dx).to_f32(),
+                (dst.y + dy).to_f32(),
+                dst.width.to_f32() * sx,
+                dst.height.to_f32() * sy,
+                0.0f32, 0.0f32, 1.0f32, 1.0f32,
+                rad.tl, rad.tr, rad.br, rad.bl,
+                alpha,
+                0u32,
+                opq,
+                fb_w, fb_h,
+            )
+            r.destroy_texture(tex)
+            if rc != 0i32 { fail RenderError.DrawFailed { msg: "gles memory draw failed" } }
+        }
+        .Crop { clip, inner } => {
+            VeinRenderSys.gles_set_scissor(r.handle, clip.x + dx, clip.y + dy, clip.width, clip.height, fb_h)
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx, sy, radii_override)?
+            VeinRenderSys.gles_disable_scissor(r.handle)
+        }
+        .Rounded { radii, inner } => {
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx, sy, .Some(radii))?
+        }
+        .Rescale { scale_x, scale_y, inner } => {
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx, dy, sx * scale_x, sy * scale_y, radii_override)?
+        }
+        .Relocate { dx: ox, dy: oy, inner } => {
+            gles_draw_element(r, fbo_id, fb_w, fb_h, inner, dx + ox, dy + oy, sx, sy, radii_override)?
+        }
+    }
+}
+
+pub fn GlesRenderer.render_frame(r: GlesRenderer, fbo_id: u64, frame: OutputFrame) needs { VeinRenderSys } fails { RenderError } {
+    let w = frame.ctx.width
+    let h = frame.ctx.height
+    if VeinRenderSys.gles_bind_fbo(r.handle, fbo_id, w, h) != 0i32 {
+        fail RenderError.TargetFailed { msg: "gles_bind_fbo failed" }
+    }
+    VeinRenderSys.gles_disable_scissor(r.handle)
+    let cc = frame.ctx.clear_color
+    VeinRenderSys.gles_clear(r.handle, cc.r, cc.g, cc.b, cc.a)
+    for elem in frame.elements {
+        gles_draw_element(r, fbo_id, w, h, elem, 0i32, 0i32, 1.0f32, 1.0f32, .None)?
+    }
+}
+
+pub fn GlesRenderer.read_pixels(r: GlesRenderer, fbo_id: u64, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> needs { VeinRenderSys } fails { RenderError } {
+    if w <= 0i32 || h <= 0i32 {
+        fail RenderError.ReadbackFailed { msg: "invalid readback dimensions" }
+    }
+    let cap = w.to_u64() * h.to_u64() * 4u64
+    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let n = VeinRenderSys.gles_read_pixels(r.handle, fbo_id, x, y, w, h, mut buf.slice_mut(0u64, cap), std.ffi.CSize.from_u64(cap))
+    if n < 0i32 {
+        fail RenderError.ReadbackFailed { msg: "vein_gles_read_pixels failed" }
+    }
+    buf
+}
+
+pub fn GlesRenderer.export_dmabuf(r: GlesRenderer, fbo_id: u64) -> GlesDmabufExport needs { VeinRenderSys } fails { RenderError } {
+    let fd: i32 = -1i32
+    let stride: u32 = 0u32
+    let fourcc: u32 = 0u32
+    let modifier: u64 = DRM_MOD_INVALID
+    if VeinRenderSys.gles_export_dmabuf(r.handle, fbo_id, mut fd, mut stride, mut fourcc, mut modifier) != 0i32 {
+        fail RenderError.Unsupported { msg: "EGL_MESA_image_dma_buf_export unavailable or failed" }
+    }
+    GlesDmabufExport { fd, stride, fourcc, modifier }
+}

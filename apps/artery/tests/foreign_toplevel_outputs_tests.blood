@@ -1,0 +1,69 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/foreign_toplevel_outputs.rs`.
+/// Covers the invariant that a minimized or hidden window keeps its assigned output name
+/// and triggers auto-HDR transitions across foreign-toplevel and hotplug events.
+namespace artery.tests
+
+test "minimized and hidden windows preserve output assignment across hotplug" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 100, y: 100, width: 800, height: 600 }
+        let vid = add_placed_view(mut state, 300, "foot", "Work", rect, false)
+
+        // Minimize window via control socket: stays registered with output_name intact.
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":true}")
+        assert state.auto_hdr_pending
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].minimized
+            assert state.views.items[idx].output_name == "HEADLESS-1"
+            assert state.views.items[idx].mapped
+        }
+
+        // Hide window (workspace switch): still retains output_name and mapped flag.
+        dispatch_json(mut state, shell, "{\"type\":\"view.visible\",\"id\":$vid,\"visible\":false}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert !state.views.items[idx].visible
+            assert state.views.items[idx].output_name == "HEADLESS-1"
+        }
+
+        // Plug in a second monitor: output_name on existing minimized/hidden window is untouched.
+        artery.handlers.policy.on_output_hotplug(
+            mut state,
+            .Some(artery.state.outputs.OutputInfo { name: "DP-2", width: 2560, height: 1440, x: 1920, y: 0 }),
+            .None,
+        )
+        assert state.outputs.list.len() == 2
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].output_name == "HEADLESS-1"
+        }
+
+        // Foreign-toplevel restore brings window back cleanly.
+        artery.handlers.policy.on_foreign_toplevel_state(mut state, vid, .Some(true), .Some(false))
+        if state.views.find_index(vid) is .Some(idx) {
+            assert !state.views.items[idx].minimized
+            assert state.views.items[idx].fullscreen
+            assert state.views.items[idx].acked_fullscreen
+        }
+    }
+}
+
+test "minimized and hidden views are excluded from rendered frames and hit-testing" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 100, y: 100, width: 600, height: 400 }
+    let vid = add_placed_view(mut state, 310, "foot", "Hidden", rect, false)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].minimized = true
+    }
+
+    let frames = state.compose_outputs(1000)
+    assert frames.len() == 1
+    assert !frame_has_band(frames[0], .WindowSurface)
+
+    let hit = artery.state.capture.surface_under(
+        200.0, 200.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit.kind == .ShellBackdrop
+}

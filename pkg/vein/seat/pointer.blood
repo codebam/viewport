@@ -1,0 +1,222 @@
+namespace vein.seat
+
+@derive(Copy, Eq, Show)
+pub enum PointerGrabKind {
+    Click
+    Move
+    Resize
+    Dnd
+    Popup
+}
+
+@derive(Copy, Show)
+pub struct PointerGrab {
+    pub kind: PointerGrabKind
+    pub target: FocusTarget
+    pub serial: u32
+    pub button: u32
+    pub start_x: f64
+    pub start_y: f64
+    pub active: bool
+}
+
+/// Commands queued during a pointer grab step so grab callbacks never re-enter
+/// PointerHandle mutably. Flushed sequentially by PointerHandle.flush_pending().
+@derive(Copy, Show)
+pub enum SeatCommand {
+    RefreshFocus
+    Motion { x: f64, y: f64, time_msec: u32 }
+    SendEnter { target: FocusTarget, x: f64, y: f64, serial: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PointerEventLog {
+    pub kind: u32
+    pub surface_id: u64
+    pub serial: u32
+    pub button: u32
+    pub state: u32
+}
+
+pub const PTR_LOG_ENTER: u32 = 1u32
+pub const PTR_LOG_LEAVE: u32 = 2u32
+pub const PTR_LOG_MOTION: u32 = 3u32
+pub const PTR_LOG_BUTTON: u32 = 4u32
+pub const PTR_LOG_REFRESH: u32 = 5u32
+
+pub struct PointerHandle {
+    pub focus: FocusTarget
+    pub x: f64
+    pub y: f64
+    pub grab: Option<PointerGrab>
+    pub pending_cmds: Vec<SeatCommand>
+    pub wl_pointers: Vec<u64>
+    pub pressed_buttons: Vec<u32>
+    pub event_log: Vec<PointerEventLog>
+    pub refresh_count: u32
+    pub flushing: bool
+}
+
+pub fn PointerHandle.new() -> PointerHandle {
+    PointerHandle {
+        focus: .None,
+        x: 0.0,
+        y: 0.0,
+        grab: .None,
+        pending_cmds: [],
+        wl_pointers: [],
+        pressed_buttons: [],
+        event_log: [],
+        refresh_count: 0u32,
+        flushing: false,
+    }
+}
+
+pub fn PointerHandle.queue_command(mut p: PointerHandle, cmd: SeatCommand) {
+    p.pending_cmds.push(cmd)
+}
+
+pub fn PointerHandle.set_grab(mut p: PointerHandle, grab: PointerGrab) {
+    p.grab = .Some(grab)
+}
+
+pub fn PointerHandle.is_grabbed(p: PointerHandle) -> bool {
+    match p.grab {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Releases the current grab non-reentrantly and queues RefreshFocus.
+/// Caller invokes flush_pending() after the grab step returns.
+pub fn PointerHandle.release_grab(mut p: PointerHandle) -> Option<PointerGrab> {
+    if std.mem.take(mut p.grab) is .Some(g) {
+        p.pending_cmds.push(.RefreshFocus)
+        .Some(g)
+    } else {
+        .None
+    }
+}
+
+/// Steps a button event through the active grab (if any) without re-entering
+/// PointerHandle mutably; queues RefreshFocus on grab-button release.
+pub fn PointerHandle.button_step(mut p: PointerHandle, button: u32, pressed: bool, serial: u32) {
+    if pressed {
+        let already = false
+        for b in p.pressed_buttons {
+            if b == button { already = true }
+        }
+        if !already { p.pressed_buttons.push(button) }
+    } else {
+        p.pressed_buttons.retain { b => b != button }
+    }
+
+    let release_now = false
+    if p.grab is .Some(g) {
+        if !pressed && (button == g.button || p.pressed_buttons.len() == 0u64) {
+            release_now = true
+        }
+    }
+    if release_now {
+        let _ = p.release_grab()
+    }
+    p.event_log.push(PointerEventLog {
+        kind: PTR_LOG_BUTTON,
+        surface_id: p.focus.surface_id(),
+        serial,
+        button,
+        state: if pressed { 1u32 } else { 0u32 },
+    })
+}
+
+/// Moves the pointer and records Motion without re-entering grab handlers.
+pub fn PointerHandle.motion_step(mut p: PointerHandle, x: f64, y: f64, time_msec: u32) {
+    p.x = x
+    p.y = y
+    if p.is_grabbed() {
+        p.pending_cmds.push(SeatCommand.Motion { x, y, time_msec })
+    } else {
+        p.event_log.push(PointerEventLog {
+            kind: PTR_LOG_MOTION,
+            surface_id: p.focus.surface_id(),
+            serial: time_msec,
+            button: 0u32,
+            state: 0u32,
+        })
+    }
+}
+
+pub fn PointerHandle.set_focus(mut p: PointerHandle, target: FocusTarget, serial: u32) {
+    let old = p.focus
+    if old.surface_id() != target.surface_id() {
+        if old.is_some() {
+            p.event_log.push(PointerEventLog {
+                kind: PTR_LOG_LEAVE,
+                surface_id: old.surface_id(),
+                serial,
+                button: 0u32,
+                state: 0u32,
+            })
+        }
+        p.focus = target
+        if target.is_some() {
+            p.event_log.push(PointerEventLog {
+                kind: PTR_LOG_ENTER,
+                surface_id: target.surface_id(),
+                serial,
+                button: 0u32,
+                state: 0u32,
+            })
+        }
+    } else {
+        p.focus = target
+    }
+}
+
+/// Drains queued SeatCommands sequentially with a re-entrancy guard (no recursion/deadlock).
+pub fn PointerHandle.flush_pending(mut p: PointerHandle, fallback_target: FocusTarget, serial: u32) -> u32 {
+    if p.flushing { return 0u32 }
+    p.flushing = true
+    let processed: u32 = 0u32
+    let limit: u32 = 1024u32
+
+    while p.pending_cmds.len() > 0u64 && processed < limit {
+        let batch = move p.pending_cmds
+        p.pending_cmds = []
+        for cmd in batch {
+            processed += 1u32
+            match cmd {
+                .RefreshFocus => {
+                    p.refresh_count += 1u32
+                    p.set_focus(fallback_target, serial)
+                    p.event_log.push(PointerEventLog {
+                        kind: PTR_LOG_REFRESH,
+                        surface_id: fallback_target.surface_id(),
+                        serial,
+                        button: 0u32,
+                        state: 0u32,
+                    })
+                },
+                .Motion { x, y, time_msec } => {
+                    p.x = x
+                    p.y = y
+                    p.event_log.push(PointerEventLog {
+                        kind: PTR_LOG_MOTION,
+                        surface_id: p.focus.surface_id(),
+                        serial: time_msec,
+                        button: 0u32,
+                        state: 0u32,
+                    })
+                },
+                .SendEnter { target, x, y, serial: s } => {
+                    p.x = x
+                    p.y = y
+                    p.set_focus(target, s)
+                },
+            }
+        }
+    }
+
+    p.flushing = false
+    processed
+}

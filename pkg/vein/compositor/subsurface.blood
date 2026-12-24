@@ -1,0 +1,233 @@
+namespace vein.compositor
+
+@derive(Copy, Eq, Show)
+pub enum SubsurfaceMode {
+    Sync
+    Desync
+}
+
+pub struct SubsurfaceNode {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub parent_id: u64
+    pub pos_x: i32
+    pub pos_y: i32
+    pub pending_x: i32
+    pub pending_y: i32
+    pub has_pending_pos: bool
+    pub mode: SubsurfaceMode
+    /// Z-ordered child subsurface surface_ids (index 0 = bottom, last = top).
+    pub children: Vec<u64>
+    pub pending_children: Vec<u64>
+    pub has_pending_order: bool
+}
+
+pub fn SubsurfaceNode.new(obj_id: u64, surface_id: u64, parent_id: u64) -> SubsurfaceNode {
+    SubsurfaceNode {
+        obj_id,
+        surface_id,
+        parent_id,
+        pos_x: 0i32,
+        pos_y: 0i32,
+        pending_x: 0i32,
+        pending_y: 0i32,
+        has_pending_pos: false,
+        mode: .Sync,
+        children: [],
+        pending_children: [],
+        has_pending_order: false,
+    }
+}
+
+pub struct SubcompositorState {
+    /// Maps child surface_id -> SubsurfaceNode.
+    pub nodes: Map<u64, SubsurfaceNode>
+    /// Maps wl_subsurface obj_id -> child surface_id.
+    pub obj_to_surface: Map<u64, u64>
+    /// Maps parent surface_id -> z-ordered child surface_ids.
+    pub children_of: Map<u64, Vec<u64>>
+}
+
+pub fn SubcompositorState.new() -> SubcompositorState {
+    SubcompositorState {
+        nodes: Map.new(),
+        obj_to_surface: Map.new(),
+        children_of: Map.new(),
+    }
+}
+
+pub fn SubcompositorState.is_subsurface(sc: SubcompositorState, surface_id: u64) -> bool {
+    sc.nodes.contains(surface_id)
+}
+
+/// Effective synchronization rule per Wayland spec: a subsurface is effectively
+/// synchronized if its own mode is Sync OR any ancestor is effectively Sync.
+pub fn SubcompositorState.is_effectively_sync(sc: SubcompositorState, surface_id: u64) -> bool {
+    let cur = surface_id
+    let depth: u64 = 0u64
+    loop {
+        if depth > 64u64 { return false }
+        let .Some(node) = sc.nodes.get_view(cur) else {
+            return false
+        }
+        if node.mode is .Sync {
+            return true
+        }
+        cur = node.parent_id
+        depth += 1u64
+    }
+}
+
+pub fn SubcompositorState.would_create_cycle(sc: SubcompositorState, child_id: u64, parent_id: u64) -> bool {
+    if child_id == parent_id { return true }
+    let cur = parent_id
+    let depth: u64 = 0u64
+    loop {
+        if depth >= 64u64 { return true }
+        if cur == child_id { return true }
+        let .Some(node) = sc.nodes.get_view(cur) else {
+            return false
+        }
+        cur = node.parent_id
+        depth += 1u64
+    }
+}
+
+pub fn SubcompositorState.add_subsurface(
+    mut sc: SubcompositorState,
+    obj_id: u64,
+    surface_id: u64,
+    parent_id: u64,
+) -> bool {
+    if sc.nodes.contains(surface_id) || sc.would_create_cycle(surface_id, parent_id) {
+        return false
+    }
+    sc.nodes.insert(surface_id, SubsurfaceNode.new(obj_id, surface_id, parent_id))
+    sc.obj_to_surface.insert(obj_id, surface_id)
+    let list = sc.children_of.remove(parent_id) ?? []
+    list.push(surface_id)
+    sc.children_of.insert(parent_id, move list)
+    true
+}
+
+pub fn SubcompositorState.remove_subsurface_obj(mut sc: SubcompositorState, obj_id: u64) {
+    let .Some(surface_id) = sc.obj_to_surface.remove(obj_id) else { return }
+    let .Some(node) = sc.nodes.remove(surface_id) else { return }
+    if sc.children_of.remove(node.parent_id) is .Some(siblings) {
+        siblings.retain { id => id != surface_id }
+        sc.children_of.insert(node.parent_id, move siblings)
+    }
+}
+
+pub fn SubcompositorState.set_position(mut sc: SubcompositorState, obj_id: u64, x: i32, y: i32) {
+    let .Some(surface_id) = sc.obj_to_surface.get_cloned(obj_id) else { return }
+    if sc.nodes.remove(surface_id) is .Some(node) {
+        node.pending_x = x
+        node.pending_y = y
+        node.has_pending_pos = true
+        sc.nodes.insert(surface_id, move node)
+    }
+}
+
+pub fn SubcompositorState.set_mode(mut sc: SubcompositorState, obj_id: u64, mode: SubsurfaceMode) {
+    let .Some(surface_id) = sc.obj_to_surface.get_cloned(obj_id) else { return }
+    if sc.nodes.remove(surface_id) is .Some(node) {
+        node.mode = mode
+        sc.nodes.insert(surface_id, move node)
+    }
+}
+
+pub fn SubcompositorState.place_above(mut sc: SubcompositorState, obj_id: u64, sibling_id: u64) -> bool {
+    let .Some(surface_id) = sc.obj_to_surface.get_cloned(obj_id) else { return false }
+    let .Some(node) = sc.nodes.get_view(surface_id) else { return false }
+    let parent_id = node.parent_id
+    let .Some(list) = sc.children_of.remove(parent_id) else { return false }
+
+    let ok = false
+    if sibling_id == parent_id {
+        list.retain { id => id != surface_id }
+        list.push(surface_id)
+        ok = true
+    } else {
+        list.retain { id => id != surface_id }
+        let out: Vec<u64> = []
+        for id in list {
+            out.push(id)
+            if id == sibling_id {
+                out.push(surface_id)
+                ok = true
+            }
+        }
+        list = move out
+    }
+    sc.children_of.insert(parent_id, move list)
+    ok
+}
+
+pub fn SubcompositorState.place_below(mut sc: SubcompositorState, obj_id: u64, sibling_id: u64) -> bool {
+    let .Some(surface_id) = sc.obj_to_surface.get_cloned(obj_id) else { return false }
+    let .Some(node) = sc.nodes.get_view(surface_id) else { return false }
+    let parent_id = node.parent_id
+    let .Some(list) = sc.children_of.remove(parent_id) else { return false }
+
+    let ok = false
+    if sibling_id == parent_id {
+        let out: Vec<u64> = [surface_id]
+        for id in list {
+            if id != surface_id {
+                out.push(id)
+            }
+        }
+        list = move out
+        ok = true
+    } else {
+        list.retain { id => id != surface_id }
+        let out: Vec<u64> = []
+        for id in list {
+            if id == sibling_id {
+                out.push(surface_id)
+                ok = true
+            }
+            out.push(id)
+        }
+        list = move out
+    }
+    sc.children_of.insert(parent_id, move list)
+    ok
+}
+
+pub fn SubcompositorState.children_z_order(sc: SubcompositorState, parent_id: u64) -> Vec<u64> {
+    sc.children_of.get_cloned(parent_id) ?? []
+}
+
+/// Apply pending positions for all direct child subsurfaces and return child surface_ids
+/// whose synchronized cached state should be promoted on parent commit (breadth-first).
+pub fn SubcompositorState.apply_parent_commit(
+    mut sc: SubcompositorState,
+    parent_id: u64,
+) -> Vec<u64> {
+    let to_promote: Vec<u64> = []
+    let queue: Vec<u64> = [parent_id]
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur_parent = queue[head]
+        head += 1u64
+        let kids = sc.children_of.get_cloned(cur_parent) ?? []
+        for child_id in kids {
+            if sc.nodes.remove(child_id) is .Some(node) {
+                if node.has_pending_pos {
+                    node.pos_x = node.pending_x
+                    node.pos_y = node.pending_y
+                    node.has_pending_pos = false
+                }
+                let is_sync = node.mode is .Sync
+                sc.nodes.insert(child_id, move node)
+                if is_sync {
+                    to_promote.push(child_id)
+                    queue.push(child_id)
+                }
+            }
+        }
+    }
+    to_promote
+}

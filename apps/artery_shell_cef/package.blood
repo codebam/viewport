@@ -1,0 +1,35 @@
+/// SPDX-License-Identifier: MIT
+///
+/// `artery_shell_cef`: out-of-process Chromium shell embedding CEF through its pure C11 CAPI
+/// (`#if __has_include("include/capi/cef_app_capi.h")`) with Views Wayland window,
+/// DevTools observer, and clean stub fallback when `CEF_PATH` is unset.
+Package {
+    name: "artery_shell_cef"
+    src: "."
+    entry: "artery.shell.cef.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "artery_ipc" }
+        Dep { name: "artery_shell_bridge", caps: [.Fs, .Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "artery_cef_*",
+        ]
+        linux: Link {
+            c_sources: ["c/artery_cef_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+        macos: Link {
+            c_sources: ["c/artery_cef_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+    }
+    batches: [
+        Batch { name: "artery_shell_cef", include: ["apps/artery_shell_cef/*.blood"], exclude: ["apps/artery_shell_cef/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/artery_shell_cef/*_tests.blood"] }
+    ]
+}

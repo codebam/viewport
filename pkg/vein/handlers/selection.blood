@@ -1,0 +1,275 @@
+namespace vein.handlers
+
+// wl_data_device_manager (clipboard + DnD)
+// zwp_primary_selection_device_manager_v1 + gtk_primary_selection_device_manager
+// zwlr_data_control_manager_v1 + ext_data_control_manager_v1
+
+pub struct DataSourceRecord {
+    pub obj_id: u64
+    pub mimes: Vec<str>
+    pub dnd_actions: u32
+    pub used: bool
+}
+
+pub struct SelectionState {
+    pub last_input_serial: u32
+    pub clipboard_source: u64
+    pub primary_source: u64
+    pub active_dnd_source: u64
+    pub active_dnd_origin: u64
+    pub sources: Vec<DataSourceRecord>
+    pub wl_devices: Vec<u64>
+    pub zwp_primary_devices: Vec<u64>
+    pub gtk_primary_devices: Vec<u64>
+    pub wlr_control_devices: Vec<u64>
+    pub ext_control_devices: Vec<u64>
+}
+
+pub fn SelectionState.new() -> SelectionState {
+    SelectionState {
+        last_input_serial: 0u32,
+        clipboard_source: 0u64,
+        primary_source: 0u64,
+        active_dnd_source: 0u64,
+        active_dnd_origin: 0u64,
+        sources: [],
+        wl_devices: [],
+        zwp_primary_devices: [],
+        gtk_primary_devices: [],
+        wlr_control_devices: [],
+        ext_control_devices: [],
+    }
+}
+
+priv fn sel_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+priv fn SelectionState.add_mime(mut s: SelectionState, src_obj: u64, mime: str) {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_obj {
+            s.sources[i].mimes.push(mime.clone())
+            return
+        }
+    }
+    s.sources.push(DataSourceRecord { obj_id: src_obj, mimes: [mime.clone()], dnd_actions: 0u32, used: false })
+}
+
+pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    // wl_data_device_manager
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE_MANAGER {
+        if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE {
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+        } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE {
+            s.wl_devices.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_RELEASE {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_SOURCE {
+        if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_OFFER {
+            s.add_mime(r.obj_id, ev.arg_str(0u64))
+        } else if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS {
+            for i in 0..s.sources.len() {
+                if s.sources[i].obj_id == r.obj_id {
+                    s.sources[i].dnd_actions = r.args[0].u
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_DESTROY {
+            if s.clipboard_source == r.obj_id { s.clipboard_source = 0u64 }
+            s.sources.retain { src => src.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE {
+        if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION {
+            let src = r.args[0].obj_id
+            let serial = r.args[1].u
+            if s.last_input_serial == 0u32 || serial >= s.last_input_serial {
+                s.last_input_serial = serial
+                if s.clipboard_source != 0u64 && s.clipboard_source != src {
+                    vein.wl.post_event(s.clipboard_source, vein.proto.EV_WL_DATA_SOURCE_CANCELLED, [], [])
+                }
+                s.clipboard_source = src
+            }
+        } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_START_DRAG {
+            let src = r.args[0].obj_id
+            let origin = r.args[1].obj_id
+            let serial = r.args[3].u
+            if s.last_input_serial == 0u32 || serial >= s.last_input_serial {
+                s.active_dnd_source = src
+                s.active_dnd_origin = origin
+            }
+        } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_RELEASE {
+            s.wl_devices.retain { d => d != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER {
+        if r.opcode == vein.proto.REQ_WL_DATA_OFFER_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    // zwp_primary_selection_device_manager_v1
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE {
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+        } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE {
+            s.zwp_primary_devices.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_SOURCE_V1_OFFER {
+            s.add_mime(r.obj_id, ev.arg_str(0u64))
+        } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_SOURCE_V1_DESTROY {
+            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            s.sources.retain { src => src.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION {
+            let src = r.args[0].obj_id
+            if s.primary_source != 0u64 && s.primary_source != src {
+                vein.wl.post_event(s.primary_source, vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_CANCELLED, [], [])
+            }
+            s.primary_source = src
+        } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY {
+            s.zwp_primary_devices.retain { d => d != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    // gtk_primary_selection_device_manager
+    if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER {
+        if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE {
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+        } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_GET_DEVICE {
+            s.gtk_primary_devices.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE {
+        if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_SOURCE_OFFER {
+            s.add_mime(r.obj_id, ev.arg_str(0u64))
+        } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_SOURCE_DESTROY {
+            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            s.sources.retain { src => src.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE {
+        if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION {
+            s.primary_source = r.args[0].obj_id
+        } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_DESTROY {
+            s.gtk_primary_devices.retain { d => d != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    // zwlr_data_control_manager_v1
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE {
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+        } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE {
+            s.wlr_control_devices.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER {
+            s.add_mime(r.obj_id, ev.arg_str(0u64))
+        } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_DESTROY {
+            if s.clipboard_source == r.obj_id { s.clipboard_source = 0u64 }
+            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            s.sources.retain { src => src.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
+            s.clipboard_source = r.args[0].obj_id
+        } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
+            s.primary_source = r.args[0].obj_id
+        } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_DESTROY {
+            s.wlr_control_devices.retain { d => d != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    // ext_data_control_manager_v1
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE {
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+        } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE {
+            s.ext_control_devices.push(r.new_obj_id)
+        } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER {
+            s.add_mime(r.obj_id, ev.arg_str(0u64))
+        } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_DESTROY {
+            if s.clipboard_source == r.obj_id { s.clipboard_source = 0u64 }
+            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            s.sources.retain { src => src.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
+            s.clipboard_source = r.args[0].obj_id
+        } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
+            s.primary_source = r.args[0].obj_id
+        } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_DESTROY {
+            s.ext_control_devices.retain { d => d != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

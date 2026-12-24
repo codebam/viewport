@@ -1,0 +1,357 @@
+/// SPDX-License-Identifier: MIT
+///
+/// CDP document origin gating (`LoadGate`, `FrameGuard`, `DocumentGuard`) and
+/// guard-critical message classification shared by Chromium and CEF shells.
+namespace artery.bridge;
+
+/// Maximum per-frame default execution contexts remembered.
+/// The main frame's own entry is never evicted by a subframe flood.
+pub const MAX_CONTEXTS: u64 = 64
+
+/// Mapping from frame id to its newest default execution context id.
+@derive(Eq, Show)
+pub struct ContextEntry {
+    pub frame_id: str
+    pub context_id: i64
+}
+
+/// Zero-alloc JSON path helpers over `std.json.Cursor`.
+priv fn json_cursor_step(cur: std.json.Cursor, path: [str], idx: u64) -> Option<std.json.Cursor> {
+    if idx >= path.len() {
+        return .Some(cur.clone())
+    }
+    let next = cur.get_field(path[idx]) catch { std.json.Bad { .. } => return .None }
+    match next {
+        .Some(c) => json_cursor_step(c, path, idx + 1)
+        .None => .None
+    }
+}
+
+pub fn json_cursor_at(json: str, path: [str]) -> Option<std.json.Cursor> {
+    let cur = std.json.Cursor.new(json)
+    json_cursor_step(cur, path, 0)
+}
+
+pub fn json_method(json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    cur.opt_str("method") catch { std.json.Bad { .. } => .None }
+}
+
+pub fn json_id(json: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    cur.opt_i64("id") catch { std.json.Bad { .. } => .None }
+}
+
+pub fn json_session_id(json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    cur.opt_str("sessionId") catch { std.json.Bad { .. } => .None }
+}
+
+pub fn json_has_field(json: str, key: str) -> bool {
+    let bytes = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match (cur.get_field(key) catch { std.json.Bad { .. } => .None }) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn json_path_str(json: str, path: [str]) -> Option<str> {
+    match json_cursor_at(json, path) {
+        .Some(c) => try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+        .None => .None
+    }
+}
+
+pub fn json_path_i64(json: str, path: [str]) -> Option<i64> {
+    match json_cursor_at(json, path) {
+        .Some(c) => try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+        .None => .None
+    }
+}
+
+pub fn json_path_bool(json: str, path: [str]) -> Option<bool> {
+    match json_cursor_at(json, path) {
+        .Some(c) => try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+        .None => .None
+    }
+}
+
+pub fn json_path_is_null(json: str, path: [str]) -> bool {
+    match json_cursor_at(json, path) {
+        .Some(c) => (try { c.as_null()?; true } catch { std.json.Bad { .. } => false })
+        .None => true
+    }
+}
+
+pub fn is_frame_tree(json: str) -> bool {
+    let p: Vec<str> = ["result", "frameTree", "frame"]
+    json_cursor_at(json, p.view_of()).is_some()
+}
+
+pub fn is_top_frame_navigated(json: str) -> bool {
+    match json_method(json) {
+        .Some("Page.frameNavigated") => {
+            let p: Vec<str> = ["params", "frame", "parentId"]
+            json_path_is_null(json, p.view_of())
+        }
+        _ => false
+    }
+}
+
+/// Gate controlling whether queued compositor events may be evaluated into the page.
+/// Only `Page.loadEventFired` can open the gate; navigation, reload, and replaced
+/// execution contexts all close it.
+@derive(Eq, Show)
+pub struct LoadGate {
+    priv loaded: bool
+    priv url_allowed: Option<bool>
+}
+
+pub fn LoadGate.new() -> LoadGate {
+    LoadGate { loaded: false, url_allowed: .None }
+}
+
+pub fn LoadGate.reload_requested(mut g: LoadGate) {
+    g.loaded = false
+}
+
+pub fn LoadGate.frame_navigated(mut g: LoadGate, url: Option<str>) {
+    g.loaded = false
+    let allowed = match url {
+        .Some(u) => artery_ipc.shell_url_allowed(u)
+        .None => false
+    }
+    g.url_allowed = .Some(allowed)
+}
+
+/// Record URL from `Page.getFrameTree` without clearing `loaded`.
+pub fn LoadGate.url_seen(mut g: LoadGate, url: Option<str>) {
+    let allowed = match url {
+        .Some(u) => artery_ipc.shell_url_allowed(u)
+        .None => false
+    }
+    g.url_allowed = .Some(allowed)
+}
+
+/// A cleared or replaced main-frame execution context closes the gate.
+pub fn LoadGate.context_created(mut g: LoadGate) {
+    g.loaded = false
+}
+
+/// The one event that opens the gate.
+pub fn LoadGate.load_event_fired(mut g: LoadGate) {
+    g.loaded = true
+}
+
+pub fn LoadGate.ready(g: LoadGate) -> bool {
+    match g.url_allowed {
+        .Some(true) => g.loaded
+        _ => false
+    }
+}
+
+/// Tracks the main frame id, main frame URL, and default execution contexts.
+/// Enforces that only the main frame's default context on an allowed origin speaks.
+@derive(Eq, Show)
+pub struct FrameGuard {
+    pub main_frame: Option<str>
+    pub main_url: Option<str>
+    pub main_context: Option<i64>
+    priv contexts: Vec<ContextEntry>
+}
+
+pub fn FrameGuard.new() -> FrameGuard {
+    FrameGuard {
+        main_frame: .None
+        main_url: .None
+        main_context: .None
+        contexts: []
+    }
+}
+
+priv fn FrameGuard.remove_context_for_frame(mut g: FrameGuard, frame_id: str) {
+    let kept: Vec<ContextEntry> = []
+    for i in 0..g.contexts.len() {
+        if g.contexts[i].frame_id != frame_id {
+            kept.push(g.contexts[i].clone())
+        }
+    }
+    g.contexts = move kept
+}
+
+priv fn FrameGuard.find_context_for_frame(g: FrameGuard, frame_id: str) -> Option<i64> {
+    let found: Option<i64> = .None
+    for entry in g.contexts {
+        if entry.frame_id == frame_id {
+            found = .Some(entry.context_id)
+        }
+    }
+    found
+}
+
+priv fn FrameGuard.set_main_frame(mut g: FrameGuard, id: str, url: str) {
+    g.main_context = g.find_context_for_frame(id)
+    g.main_frame = .Some(id.clone())
+    g.main_url = .Some(url.clone())
+}
+
+/// Fold one DevTools JSON message into the guard. Returns `true` if frame bookkeeping.
+pub fn FrameGuard.note(mut g: FrameGuard, json: str) -> bool {
+    if is_frame_tree(json) {
+        let p_id: Vec<str> = ["result", "frameTree", "frame", "id"]
+        let p_url: Vec<str> = ["result", "frameTree", "frame", "url"]
+        match json_path_str(json, p_id.view_of()) {
+            .Some(id) => {
+                let url = json_path_str(json, p_url.view_of()) ?? ""
+                g.set_main_frame(id, url)
+            }
+            .None => ()
+        }
+        return true
+    }
+
+    match json_method(json) {
+        .Some("Page.frameNavigated") => {
+            if is_top_frame_navigated(json) {
+                let p_id: Vec<str> = ["params", "frame", "id"]
+                let p_url: Vec<str> = ["params", "frame", "url"]
+                match json_path_str(json, p_id.view_of()) {
+                    .Some(id) => {
+                        let url = json_path_str(json, p_url.view_of()) ?? ""
+                        g.set_main_frame(id.clone(), url)
+                        g.remove_context_for_frame(id)
+                        g.main_context = .None
+                    }
+                    .None => ()
+                }
+            }
+            return true
+        }
+        .Some("Runtime.executionContextCreated") => {
+            let p_def: Vec<str> = ["params", "context", "auxData", "isDefault"]
+            let p_frame: Vec<str> = ["params", "context", "auxData", "frameId"]
+            let p_ctx: Vec<str> = ["params", "context", "id"]
+            if json_path_bool(json, p_def.view_of()) != .Some(true) {
+                return true
+            }
+            let .Some(frame_id) = json_path_str(json, p_frame.view_of()) else { return true }
+            let .Some(ctx_id) = json_path_i64(json, p_ctx.view_of()) else { return true }
+            g.remove_context_for_frame(frame_id.clone())
+            g.contexts.push(ContextEntry { frame_id: frame_id.clone(), context_id: ctx_id })
+            if g.contexts.len() > MAX_CONTEXTS {
+                // Evict the oldest entry that is NOT the main frame's own context.
+                let evict_idx: Option<u64> = .None
+                for i in 0..g.contexts.len() {
+                    let is_main = match g.main_frame {
+                        .Some(mf) => g.contexts[i].frame_id == mf
+                        .None => false
+                    }
+                    if !is_main {
+                        evict_idx = .Some(i)
+                        break
+                    }
+                }
+                match evict_idx {
+                    .Some(idx) => {
+                        let kept: Vec<ContextEntry> = []
+                        for i in 0..g.contexts.len() {
+                            if i != idx {
+                                kept.push(g.contexts[i].clone())
+                            }
+                        }
+                        g.contexts = move kept
+                    }
+                    .None => ()
+                }
+            }
+            match g.main_frame {
+                .Some(mf) if mf == frame_id => {
+                    g.main_context = .Some(ctx_id)
+                }
+                _ => ()
+            }
+            return true
+        }
+        .Some("Runtime.executionContextsCleared") => {
+            g.contexts.clear()
+            g.main_context = .None
+            return true
+        }
+        _ => false
+    }
+}
+
+pub fn FrameGuard.forget_url(mut g: FrameGuard) {
+    g.main_url = .None
+}
+
+pub fn FrameGuard.context_allows(g: FrameGuard, context: Option<i64>) -> bool {
+    match (g.main_context, context) {
+        (.Some(main_id), .Some(called)) => main_id == called
+        _ => false
+    }
+}
+
+pub fn FrameGuard.url_allows(g: FrameGuard) -> bool {
+    match g.main_url {
+        .Some(url) => artery_ipc.shell_url_allowed(url)
+        .None => false
+    }
+}
+
+/// Before frame tree arrives (`None`), queued events are allowed (startup URL already checked).
+/// Once a URL is known, navigation off-origin blocks outbound events immediately.
+pub fn FrameGuard.events_allowed(g: FrameGuard) -> bool {
+    match g.main_url {
+        .Some(url) => artery_ipc.shell_url_allowed(url)
+        .None => true
+    }
+}
+
+/// Combined `FrameGuard` + `LoadGate` enforcing the shared transition wiring.
+@derive(Eq, Show)
+pub struct DocumentGuard {
+    pub guard: FrameGuard
+    pub gate: LoadGate
+}
+
+pub fn DocumentGuard.new() -> DocumentGuard {
+    DocumentGuard { guard: FrameGuard.new(), gate: LoadGate.new() }
+}
+
+pub fn DocumentGuard.note(mut d: DocumentGuard, json: str) -> bool {
+    let frame_tree = is_frame_tree(json)
+    let main_nav = is_top_frame_navigated(json)
+    let prev_ctx = d.guard.main_context
+    let ctx_cleared = json_method(json) == .Some("Runtime.executionContextsCleared")
+    if !d.guard.note(json) {
+        return false
+    }
+    if main_nav {
+        d.gate.frame_navigated(d.guard.main_url.clone())
+    } else if frame_tree {
+        d.gate.url_seen(d.guard.main_url.clone())
+    }
+    if ctx_cleared || (prev_ctx.is_some() && d.guard.main_context != prev_ctx) {
+        d.gate.context_created()
+    }
+    true
+}
+
+/// Whether a DevTools message is frame-guard critical (frame tree, top-frame nav,
+/// or contexts cleared).
+pub fn is_guard_critical(json: str) -> bool {
+    if is_frame_tree(json) || is_top_frame_navigated(json) {
+        return true
+    }
+    json_method(json) == .Some("Runtime.executionContextsCleared")
+}
+
+pub fn DocumentGuard.load_event_fired(mut d: DocumentGuard) -> bool {
+    d.gate.load_event_fired()
+    d.gate.ready()
+}

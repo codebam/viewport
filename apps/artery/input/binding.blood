@@ -1,0 +1,113 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.binding
+
+/// Modifier bitmask for chord matching.
+pub const MOD_SHIFT: u32 = 1 << 0
+pub const MOD_CTRL: u32 = 1 << 1
+pub const MOD_ALT: u32 = 1 << 2
+pub const MOD_LOGO: u32 = 1 << 3
+
+/// Keybinding action matching `crates/viewport/src/binding.rs::Action`.
+pub enum Action {
+    Exec(str)
+    Close
+    Exit
+    Focus(str)
+    Reload
+    Mode(str)
+    Appearance
+    Lock
+    Blank
+    LockBlank
+    GameMode
+    Background
+    MagnifyStep(f64)
+    Volume { source: bool, delta: i32, mute: bool }
+    Brightness(i32)
+    Shell(str)
+}
+pub enum WheelDir {
+    Up
+    Down
+    Left
+    Right
+}
+pub struct Binding {
+    pub modifiers: u32 = 0
+    pub keysym: str = ""
+    pub button: Option<u32> = .None
+    pub wheel: Option<WheelDir> = .None
+    pub action: Action
+    pub mode: str = ""
+    pub allow_locked: bool = false
+}
+
+/// Parse a chord string like `"Mod4+Shift+Return"` into `(mod_mask, key_name)`.
+pub fn parse_chord(chord: str) -> Result<(u32, str), str> {
+    let parts = chord.split("+")
+    let mask: u32 = 0
+    let key: str = ""
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        match tok {
+            "Shift" | "shift" => mask |= MOD_SHIFT
+            "Control" | "Ctrl" | "ctrl" => mask |= MOD_CTRL
+            "Alt" | "Mod1" | "alt" => mask |= MOD_ALT
+            "Super" | "Mod4" | "Logo" | "logo" => mask |= MOD_LOGO
+            _ => key = tok,
+        }
+    }
+    if key.is_empty() {
+        return .Err("chord \"$chord\" has no key")
+    }
+    .Ok((mask, key))
+}
+
+/// Match a pressed key chord against registered bindings respecting mode and lock state.
+pub fn match_key(
+    bindings: [Binding],
+    active_mode: str,
+    mods: u32,
+    keysym: str,
+    locked: bool
+) -> Option<Action> {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.button.is_some() || b.wheel.is_some() {
+            continue
+        }
+        if b.mode != active_mode {
+            continue
+        }
+        if locked && !b.allow_locked {
+            continue
+        }
+        if b.modifiers == mods && b.keysym == keysym {
+            return .Some(b.action.clone())
+        }
+    }
+    .None
+}
+
+/// Match a mouse button chord against registered bindings.
+pub fn match_button(
+    bindings: [Binding],
+    active_mode: str,
+    mods: u32,
+    button: u32,
+    locked: bool
+) -> Option<Action> {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.mode != active_mode || (locked && !b.allow_locked) {
+            continue
+        }
+        if b.button == .Some(button) && b.modifiers == mods {
+            return .Some(b.action.clone())
+        }
+    }
+    .None
+}

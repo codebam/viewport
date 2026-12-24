@@ -1,0 +1,305 @@
+namespace vein.compositor
+
+@derive(Copy, Eq, Show)
+pub enum ContentType {
+    None
+    Photo
+    Video
+    Game
+}
+
+pub fn ContentType.from_wl(raw: u32) -> ContentType {
+    match raw {
+        1u32 => .Photo,
+        2u32 => .Video,
+        3u32 => .Game,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TearingHint {
+    Vsync
+    Async
+}
+
+pub fn TearingHint.from_wl(raw: u32) -> TearingHint {
+    match raw {
+        1u32 => .Async,
+        _ => .Vsync,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SinglePixelColor {
+    pub r: u32
+    pub g: u32
+    pub b: u32
+    pub a: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttachedBuffer {
+    None
+    Shm { buffer_obj_id: u64 }
+    Dmabuf { buffer_obj_id: u64 }
+    SinglePixel { buffer_obj_id: u64, color: SinglePixelColor }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorRepresentation {
+    pub alpha_mode: u32
+    pub coefficients: u32
+    pub range: u32
+    pub chroma_location: u32
+}
+
+pub fn ColorRepresentation.default() -> ColorRepresentation {
+    ColorRepresentation {
+        alpha_mode: 0u32,
+        coefficients: 0u32,
+        range: 0u32,
+        chroma_location: 0u32,
+    }
+}
+
+pub struct SurfaceAttributes {
+    pub buffer: AttachedBuffer
+    pub has_buffer_update: bool
+    pub attach_dx: i32
+    pub attach_dy: i32
+    pub buffer_size: vein.util.SizeI32
+    pub surface_damage: Vec<vein.util.RectI32>
+    pub buffer_damage: Vec<vein.util.RectI32>
+    pub opaque_region: Option<WlRegion>
+    pub input_region: Option<WlRegion>
+    pub buffer_transform: vein.util.Transform
+    pub buffer_scale: i32
+    pub frame_callbacks: Vec<u64>
+    pub presentation_feedbacks: Vec<u64>
+    pub viewport_src: Option<vein.util.RectF64>
+    pub viewport_dst: Option<vein.util.SizeI32>
+    pub fractional_scale_120: u32
+    pub alpha_modifier: u32
+    pub content_type: ContentType
+    pub tearing_control: TearingHint
+    pub color_description_id: u64
+    pub color_representation: ColorRepresentation
+    pub fifo_set_barrier: bool
+    pub fifo_wait_barrier: bool
+    pub commit_target_ns: Option<u64>
+    pub acquire_timeline_id: u64
+    pub acquire_point: u64
+    pub has_acquire_point: bool
+    pub release_timeline_id: u64
+    pub release_point: u64
+    pub has_release_point: bool
+}
+
+pub fn SurfaceAttributes.new() -> SurfaceAttributes {
+    SurfaceAttributes {
+        buffer: .None,
+        has_buffer_update: false,
+        attach_dx: 0i32,
+        attach_dy: 0i32,
+        buffer_size: vein.util.SizeI32.zero(),
+        surface_damage: [],
+        buffer_damage: [],
+        opaque_region: .None,
+        input_region: .None,
+        buffer_transform: .Normal,
+        buffer_scale: 1i32,
+        frame_callbacks: [],
+        presentation_feedbacks: [],
+        viewport_src: .None,
+        viewport_dst: .None,
+        fractional_scale_120: 120u32,
+        alpha_modifier: std.u32.MAX,
+        content_type: .None,
+        tearing_control: .Vsync,
+        color_description_id: 0u64,
+        color_representation: ColorRepresentation.default(),
+        fifo_set_barrier: false,
+        fifo_wait_barrier: false,
+        commit_target_ns: .None,
+        acquire_timeline_id: 0u64,
+        acquire_point: 0u64,
+        has_acquire_point: false,
+        release_timeline_id: 0u64,
+        release_point: 0u64,
+        has_release_point: false,
+    }
+}
+
+pub fn SurfaceAttributes.logical_size(a: SurfaceAttributes) -> vein.util.SizeI32 {
+    if a.viewport_dst is .Some(dst) {
+        return dst
+    }
+    let transformed = a.buffer_transform.transform_size(a.buffer_size)
+    let scale = std.num.max(a.buffer_scale.to_i64(), 1i64)
+    let w = (transformed.w.to_i64() + scale - 1i64) / scale
+    let h = (transformed.h.to_i64() + scale - 1i64) / scale
+    vein.util.SizeI32.new(w.to_i32(), h.to_i32())
+}
+
+pub fn SurfaceAttributes.alpha_f64(a: SurfaceAttributes) -> f64 {
+    a.alpha_modifier.to_f64() / std.u32.MAX.to_f64()
+}
+
+pub fn SurfaceAttributes.clone_attrs(a: SurfaceAttributes) -> SurfaceAttributes {
+    let opq: Option<WlRegion> = if a.opaque_region is .Some(r) { .Some(r.clone_region()) } else { .None }
+    let inp: Option<WlRegion> = if a.input_region is .Some(r) { .Some(r.clone_region()) } else { .None }
+    SurfaceAttributes {
+        buffer: a.buffer,
+        has_buffer_update: a.has_buffer_update,
+        attach_dx: a.attach_dx,
+        attach_dy: a.attach_dy,
+        buffer_size: a.buffer_size,
+        surface_damage: a.surface_damage.clone(),
+        buffer_damage: a.buffer_damage.clone(),
+        opaque_region: move opq,
+        input_region: move inp,
+        buffer_transform: a.buffer_transform,
+        buffer_scale: a.buffer_scale,
+        frame_callbacks: a.frame_callbacks.clone(),
+        presentation_feedbacks: a.presentation_feedbacks.clone(),
+        viewport_src: a.viewport_src,
+        viewport_dst: a.viewport_dst,
+        fractional_scale_120: a.fractional_scale_120,
+        alpha_modifier: a.alpha_modifier,
+        content_type: a.content_type,
+        tearing_control: a.tearing_control,
+        color_description_id: a.color_description_id,
+        color_representation: a.color_representation,
+        fifo_set_barrier: a.fifo_set_barrier,
+        fifo_wait_barrier: a.fifo_wait_barrier,
+        commit_target_ns: a.commit_target_ns,
+        acquire_timeline_id: a.acquire_timeline_id,
+        acquire_point: a.acquire_point,
+        has_acquire_point: a.has_acquire_point,
+        release_timeline_id: a.release_timeline_id,
+        release_point: a.release_point,
+        has_release_point: a.has_release_point,
+    }
+}
+
+/// Apply staged `src` commit attributes onto `dst`, clearing per-commit transient fields on `src`.
+pub fn SurfaceAttributes.apply_from(mut dst: SurfaceAttributes, mut src: SurfaceAttributes) {
+    if src.has_buffer_update {
+        dst.buffer = src.buffer
+        dst.buffer_size = src.buffer_size
+        dst.has_buffer_update = true
+        src.has_buffer_update = false
+    }
+    dst.attach_dx = src.attach_dx
+    dst.attach_dy = src.attach_dy
+    src.attach_dx = 0i32
+    src.attach_dy = 0i32
+
+    for d in src.surface_damage {
+        dst.surface_damage.push(d)
+    }
+    src.surface_damage.clear()
+    for d in src.buffer_damage {
+        dst.buffer_damage.push(d)
+    }
+    src.buffer_damage.clear()
+
+    if src.opaque_region is .Some(r) {
+        dst.opaque_region = .Some(r.clone_region())
+    }
+    if src.input_region is .Some(r) {
+        dst.input_region = .Some(r.clone_region())
+    }
+    dst.buffer_transform = src.buffer_transform
+    dst.buffer_scale = src.buffer_scale
+
+    for cb in src.frame_callbacks {
+        dst.frame_callbacks.push(cb)
+    }
+    src.frame_callbacks.clear()
+    for fb in src.presentation_feedbacks {
+        dst.presentation_feedbacks.push(fb)
+    }
+    src.presentation_feedbacks.clear()
+
+    dst.viewport_src = src.viewport_src
+    dst.viewport_dst = src.viewport_dst
+    dst.fractional_scale_120 = src.fractional_scale_120
+    dst.alpha_modifier = src.alpha_modifier
+    dst.content_type = src.content_type
+    dst.tearing_control = src.tearing_control
+    dst.color_description_id = src.color_description_id
+    dst.color_representation = src.color_representation
+
+    dst.fifo_set_barrier = src.fifo_set_barrier
+    dst.fifo_wait_barrier = src.fifo_wait_barrier
+    src.fifo_set_barrier = false
+    src.fifo_wait_barrier = false
+
+    dst.commit_target_ns = src.commit_target_ns
+    src.commit_target_ns = .None
+
+    dst.acquire_timeline_id = src.acquire_timeline_id
+    dst.acquire_point = src.acquire_point
+    dst.has_acquire_point = src.has_acquire_point
+    src.has_acquire_point = false
+
+    dst.release_timeline_id = src.release_timeline_id
+    dst.release_point = src.release_point
+    dst.has_release_point = src.has_release_point
+    src.has_release_point = false
+}
+
+pub struct SurfaceState {
+    pub obj_id: u64
+    pub client_id: u64
+    pub pending: SurfaceAttributes
+    pub cached: SurfaceAttributes
+    pub has_cached: bool
+    pub current: SurfaceAttributes
+    pub commit_seq: u64
+    pub role: u32
+}
+
+pub fn SurfaceState.new(obj_id: u64, client_id: u64) -> SurfaceState {
+    SurfaceState {
+        obj_id,
+        client_id,
+        pending: SurfaceAttributes.new(),
+        cached: SurfaceAttributes.new(),
+        has_cached: false,
+        current: SurfaceAttributes.new(),
+        commit_seq: 0u64,
+        role: 0u32,
+    }
+}
+
+/// Move pending -> cached (used for synchronized subsurfaces or blocked commits).
+pub fn SurfaceState.stage_to_cached(mut s: SurfaceState) {
+    s.cached.apply_from(mut s.pending)
+    s.has_cached = true
+}
+
+/// Promote cached -> current (called when parent commits or commit blocker clears).
+pub fn SurfaceState.apply_cached(mut s: SurfaceState) -> bool {
+    if !s.has_cached { return false }
+    s.current.apply_from(mut s.cached)
+    s.has_cached = false
+    s.commit_seq += 1u64
+    true
+}
+
+/// Commit pending -> current directly (desync or root surface with no active blockers).
+pub fn SurfaceState.commit_direct(mut s: SurfaceState) {
+    if s.has_cached {
+        s.current.apply_from(mut s.cached)
+        s.has_cached = false
+    }
+    s.current.apply_from(mut s.pending)
+    s.commit_seq += 1u64
+}
+
+pub fn SurfaceState.take_frame_callbacks(mut s: SurfaceState) -> Vec<u64> {
+    std.mem.replace(mut s.current.frame_callbacks, [])
+}

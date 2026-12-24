@@ -1,0 +1,213 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state
+
+/// Render stacking layer (`Tiled < Floating < Override`).
+@derive(Copy, Eq)
+pub enum Layer {
+    Tiled
+    Floating
+    Override
+}
+
+pub fn Layer.rank(r#self: Layer) -> u8 {
+    match r#self {
+        .Tiled => 0
+        .Floating => 1
+        .Override => 2
+    }
+}
+
+/// Re-export coordinate helper at `artery.state.unscale_about`.
+pub fn unscale_about(px: f64, py: f64, ox: f64, oy: f64, scale: f64) -> (f64, f64) {
+    artery.state.capture.unscale_about(px, py, ox, oy, scale)
+}
+
+/// Central compositor state owning registries, output manager, lock/PAM, shell lifecycle,
+/// input subsystem, IPC server, and deferred layout coalescing flags.
+pub struct ArteryState {
+    pub views: artery.state.views.Views = artery.state.views.Views.new()
+    pub stack_order: Vec<u32> = []
+    pub layers: Vec<artery.state.render_frame.LayerSurfaceItem> = []
+    pub overlays: Vec<artery.state.render_frame.ShellOverlayRect> = []
+    pub outputs: artery.state.outputs.OutputManager = artery.state.outputs.OutputManager.new(1920, 1080)
+    pub frame_clock: artery.state.frame_clock.FrameClock = artery.state.frame_clock.FrameClock.new()
+    pub fade: artery.state.ghost.FadeState = artery.state.ghost.FadeState.new()
+    pub capture: artery.state.capture.CaptureQueue = artery.state.capture.CaptureQueue.new()
+    pub lock_power: artery.state.lock_power.LockPowerState = artery.state.lock_power.LockPowerState.new()
+    pub shell: artery.state.shell_lifecycle.ShellLifecycle = artery.state.shell_lifecycle.ShellLifecycle.new()
+    pub multigpu: artery.state.multigpu.MultiGpuState = artery.state.multigpu.MultiGpuState.new()
+    pub input: artery.input.InputState = artery.input.InputState.new()
+    pub ipc: artery.ipc.server.IpcServer = artery.ipc.server.IpcServer.new()
+    pub config: artery.config.ConfigFile = artery.config.ConfigFile {}
+    pub config_watch: artery.config.ConfigWatcher = artery.config.ConfigWatcher.new()
+    pub active_layout: str = "tiling"
+    pub focused_view_id: u32 = 0
+    pub corner_radius: i32 = 8
+    pub auto_hdr_pending: bool = false
+    pub restack_pending: bool = false
+    pub pointer_refresh_pending: bool = false
+    pub needs_render: bool = true
+    pub quit_requested: bool = false
+    pub dispatch_client: u64 = 0
+}
+
+pub fn ArteryState.new(width: u32, height: u32) -> ArteryState {
+    ArteryState {
+        outputs: artery.state.outputs.OutputManager.new(width, height),
+    }
+}
+
+pub fn ArteryState.layer_of(r#self: ArteryState, view_id: u32) -> Layer {
+    match r#self.views.get_view(view_id) {
+        .Some(v) => if v.floating { .Floating } else { .Tiled }
+        .None => .Tiled,
+    }
+}
+
+/// Stable partition restack preserving intra-layer MRU order:
+/// `Tiled` below `Floating` below `Override`.
+pub fn ArteryState.restack(mut r#self: ArteryState) {
+    let tiled: Vec<u32> = []
+    let floating: Vec<u32> = []
+    let overrides: Vec<u32> = []
+    for i in 0..r#self.stack_order.len() {
+        let vid = r#self.stack_order[i]
+        if r#self.views.find_index(vid) is .None {
+            continue
+        }
+        match r#self.layer_of(vid) {
+            .Tiled => tiled.push(vid)
+            .Floating => floating.push(vid)
+            .Override => overrides.push(vid)
+        }
+    }
+    let next: Vec<u32> = []
+    for i in 0..tiled.len() { next.push(tiled[i]) }
+    for i in 0..floating.len() { next.push(floating[i]) }
+    for i in 0..overrides.len() { next.push(overrides[i]) }
+    r#self.stack_order = next
+    r#self.restack_pending = false
+    r#self.needs_render = true
+}
+
+/// Raise a view within its own layer and schedule restack.
+pub fn ArteryState.raise_view(mut r#self: ArteryState, view_id: u32) {
+    let next: Vec<u32> = []
+    for i in 0..r#self.stack_order.len() {
+        if r#self.stack_order[i] != view_id {
+            next.push(r#self.stack_order[i])
+        }
+    }
+    next.push(view_id)
+    r#self.stack_order = next
+    r#self.restack_pending = true
+}
+
+/// Recompute auto-HDR state across all enabled HDR-capable outputs.
+pub fn ArteryState.sync_auto_hdr(mut r#self: ArteryState) {
+    r#self.auto_hdr_pending = false
+    let plan = artery.state.outputs.plan_auto_hdr(
+        r#self.outputs.cm_auto_hdr,
+        r#self.views.items.view_of(),
+        r#self.outputs.list.view_of(),
+        r#self.outputs.auto_hdr_tracked.clone()
+    )
+    for i in 0..plan.release.len() {
+        let name = plan.release[i]
+        if r#self.outputs.find_index(name) is .Some(idx) {
+            r#self.outputs.list[idx].hdr = false
+        }
+        let _ = r#self.outputs.auto_hdr_tracked.remove(name)
+    }
+    for i in 0..plan.adopt.len() {
+        let pair = plan.adopt[i]
+        r#self.outputs.auto_hdr_tracked.insert(pair.0, pair.1)
+    }
+    for i in 0..plan.engage.len() {
+        let pair = plan.engage[i]
+        if r#self.outputs.find_index(pair.0) is .Some(idx) {
+            r#self.outputs.list[idx].hdr = true
+            r#self.outputs.auto_hdr_tracked.insert(pair.0, pair.1)
+        }
+    }
+}
+
+/// Transition session into locked state: release grabs, reap queued unlocked captures immediately.
+pub fn ArteryState.lock_session_now(mut r#self: ArteryState) {
+    r#self.lock_power.perform_lock_now()
+    let _ = r#self.capture.reap_on_lock()
+    r#self.input.release_grabs()
+    r#self.needs_render = true
+}
+
+/// Periodic housekeeping tick: provisional output reverts, frame barriers, ghosts,
+/// lock delay, idle timer, ANR watchdog, and shell supervisor.
+pub fn ArteryState.tick_housekeeping(mut r#self: ArteryState, now_ms: u64) needs { artery.sys.ArterySys } {
+    let reverted = r#self.outputs.tick_provisional(now_ms)
+    if !reverted.is_empty() {
+        r#self.auto_hdr_pending = true
+        r#self.needs_render = true
+    }
+    let _ = r#self.frame_clock.tick_barriers(now_ms)
+    r#self.fade.prune(now_ms)
+    let _ = r#self.capture.reap_expired(now_ms)
+
+    if r#self.lock_power.tick_delay(now_ms) {
+        let _ = r#self.capture.reap_on_lock()
+        r#self.input.release_grabs()
+        r#self.needs_render = true
+    }
+
+    if !r#self.lock_power.locked {
+        let idle_act = r#self.input.idle.tick(now_ms)
+        if idle_act is .Lock {
+            r#self.lock_power.lock_next_stays_blanked = true
+            r#self.lock_power.request_lock(now_ms)
+            if r#self.lock_power.locked {
+                let _ = r#self.capture.reap_on_lock()
+                r#self.input.release_grabs()
+            }
+            r#self.needs_render = true
+        } else if idle_act is .Blank {
+            r#self.lock_power.outputs_blanked = true
+            r#self.needs_render = true
+        }
+    }
+
+    let _ = r#self.input.anr.tick(r#self.views.items.view_of(), r#self.lock_power.locked, now_ms)
+    let _ = r#self.shell.tick_supervisor(now_ms)
+}
+
+/// Assemble frames for every active non-mirror output and advance lock drawn frame counter.
+pub fn ArteryState.compose_outputs(mut r#self: ArteryState, now_ms: u64) -> Vec<artery.state.render_frame.OutputFrame> {
+    let frames: Vec<artery.state.render_frame.OutputFrame> = []
+    let cursor_rect = r#self.input.cursor.render_rect(r#self.input.pointer_x, r#self.input.pointer_y)
+    for i in 0..r#self.outputs.list.len() {
+        let out = r#self.outputs.list[i]
+        if !out.enabled || out.mirror_of.is_some() {
+            continue
+        }
+        let f = artery.state.render_frame.frame_for(
+            out,
+            r#self.views.items.view_of(),
+            r#self.stack_order.view_of(),
+            r#self.layers.view_of(),
+            r#self.overlays.view_of(),
+            r#self.fade.ghosts.view_of(),
+            r#self.focused_view_id,
+            r#self.config.opacity,
+            r#self.corner_radius,
+            r#self.lock_power.locked,
+            r#self.lock_power.lock_owned_by_shell,
+            r#self.lock_power.lock_drawn_frames,
+            r#self.lock_power.external_lock_surface_id,
+            false,
+            .Some(cursor_rect),
+            r#self.input.magnify.zoom,
+            now_ms
+        )
+        frames.push(move f)
+    }
+    r#self.lock_power.on_frame_presented()
+    frames
+}

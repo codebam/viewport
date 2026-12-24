@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.handlers.policy
+
+// XWayland & compositor lifecycle policy hooks matching `crates/viewport/src/handlers/xwayland.rs`
+// and all 8 `auto_hdr_pending` transition paths:
+// 1. Client fullscreen commit (`on_client_fullscreen_commit`)
+// 2. `view.fullscreen` (`apply/view.blood`)
+// 3. Foreign-toplevel state change (`on_foreign_toplevel_state`)
+// 4. `view.minimized` (`apply/view.blood`)
+// 5. `view.visible` (`apply/view.blood`)
+// 6. Window close (`on_view_closed`)
+// 7. `view.layout` (`apply/view.blood`)
+// 8. Output hotplug (`on_output_hotplug`)
+
+pub const MAX_X11_CONFIGURE_DIMENSION: u32 = 32768
+
+@derive(Copy, Eq)
+pub struct NetWmStateFlags {
+    pub fullscreen: bool = false
+    pub maximized: bool = false
+    pub hidden: bool = false
+}
+pub struct NetWmStateDiff {
+    pub fullscreen: Option<bool> = .None
+    pub maximized: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+}
+
+pub fn diff_net_wm_state(prev: NetWmStateFlags, next: NetWmStateFlags) -> NetWmStateDiff {
+    NetWmStateDiff {
+        fullscreen: if prev.fullscreen != next.fullscreen { .Some(next.fullscreen) } else { .None },
+        maximized: if prev.maximized != next.maximized { .Some(next.maximized) } else { .None },
+        hidden: if prev.hidden != next.hidden { .Some(next.hidden) } else { .None },
+    }
+}
+
+/// Transition path 1: client acknowledged fullscreen state on commit.
+pub fn on_client_fullscreen_commit(mut state: artery.state.ArteryState, view_id: u32, fullscreen: bool) {
+    if state.views.find_index(view_id) is .Some(idx) {
+        if state.views.items[idx].acked_fullscreen != fullscreen {
+            state.views.items[idx].acked_fullscreen = fullscreen
+            state.auto_hdr_pending = true
+            state.needs_render = true
+        }
+    }
+}
+
+/// Transition path 3: foreign-toplevel protocol request changing fullscreen/minimized.
+pub fn on_foreign_toplevel_state(
+    mut state: artery.state.ArteryState,
+    view_id: u32,
+    fullscreen: Option<bool>,
+    minimized: Option<bool>
+) {
+    if state.views.find_index(view_id) is .Some(idx) {
+        if fullscreen is .Some(fs) {
+            state.views.items[idx].fullscreen = fs
+            state.views.items[idx].acked_fullscreen = fs
+        }
+        if minimized is .Some(min) {
+            state.views.items[idx].minimized = min
+        }
+        state.auto_hdr_pending = true
+        state.needs_render = true
+    }
+}
+
+/// Transition path 6: window closed — capture `windowsOut` ghost snapshot, remove view,
+/// release ANR/idle/constraint entries, and trigger `auto_hdr_pending`.
+pub fn on_view_closed(mut state: artery.state.ArteryState, view_id: u32, now_ms: u64) {
+    if state.views.remove(view_id) is .Some(removed) {
+        if removed.mapped && removed.placed && removed.visible && !removed.minimized {
+            let motion = artery.state.ghost.resolve_ghost_motion(state.config.motion)
+            state.fade.push_ghost(artery.state.ghost.Ghost {
+                view_id: removed.id,
+                output_name: removed.output_name,
+                rect: removed.box_rect,
+                started_ms: now_ms,
+                motion,
+            })
+        }
+        state.input.anr.on_pong(view_id)
+        state.input.idle.remove_inhibitor(view_id.to_u64())
+        state.input.constraints.release_for_surface(removed.surface_id)
+        let keep: Vec<u32> = []
+        for i in 0..state.stack_order.len() {
+            if state.stack_order[i] != view_id {
+                keep.push(state.stack_order[i])
+            }
+        }
+        state.stack_order = keep
+        if state.focused_view_id == view_id {
+            state.focused_view_id = artery.state.views.NO_VIEW
+            state.input.keyboard_focus = .None
+        }
+        state.auto_hdr_pending = true
+        state.needs_render = true
+    }
+}
+
+/// Transition path 8: output hotplug added or removed.
+pub fn on_output_hotplug(mut state: artery.state.ArteryState, info: Option<artery.state.outputs.OutputInfo>, removed_name: Option<str>) {
+    if removed_name is .Some(name) {
+        let keep: Vec<artery.state.outputs.OutputInfo> = []
+        for i in 0..state.outputs.list.len() {
+            if state.outputs.list[i].name != name {
+                keep.push(state.outputs.list[i].clone())
+            }
+        }
+        state.outputs.list = keep
+    }
+    if info is .Some(new_out) {
+        let taken: Vec<str> = []
+        for i in 0..state.outputs.list.len() {
+            taken.push(state.outputs.list[i].name.clone())
+        }
+        let unique_name = artery.state.multigpu.unique_output_name(new_out.name, new_out.gpu_index, taken.view_of())
+        let out = new_out.clone()
+        out.name = unique_name
+        state.outputs.list.push(move out)
+    }
+    state.auto_hdr_pending = true
+    state.needs_render = true
+}
+
+/// Policy handler for XWayland `_NET_WM_STATE` updates (wires `vein.xwayland.*`).
+pub fn on_x11_net_wm_state(
+    mut state: artery.state.ArteryState,
+    view_id: u32,
+    prev: NetWmStateFlags,
+    next: NetWmStateFlags
+) {
+    let diff = diff_net_wm_state(prev, next)
+    if diff.fullscreen is .Some(fs) {
+        on_client_fullscreen_commit(mut state, view_id, fs)
+    }
+    if diff.maximized is .Some(mx) {
+        if state.views.find_index(view_id) is .Some(idx) {
+            state.views.items[idx].maximized = mx
+            state.needs_render = true
+        }
+    }
+    if diff.hidden is .Some(hid) {
+        if state.views.find_index(view_id) is .Some(idx) {
+            state.views.items[idx].minimized = hid
+            state.auto_hdr_pending = true
+            state.needs_render = true
+        }
+    }
+}
+
+/// Clamp client-requested X11 geometry dimension safely below i32 overflow.
+pub fn clamp_x11_dim(raw: u32) -> i32 {
+    if raw > MAX_X11_CONFIGURE_DIMENSION {
+        MAX_X11_CONFIGURE_DIMENSION.to_i32()
+    } else if raw == 0 {
+        1
+    } else {
+        raw.to_i32()
+    }
+}

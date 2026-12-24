@@ -1,0 +1,304 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Non-blocking UNIX domain socket transport, bounded outbound batching, and bounded
+/// inbound line framing (`64 KiB` write batch, `64 MiB` line cap, `4 MiB` outbound cap).
+namespace artery.bridge;
+
+/// Maximum bytes held in the outbound page-to-compositor queue before closing.
+pub const MAX_QUEUED: u64 = 4 * 1024 * 1024
+
+/// Maximum bytes gathered into one write syscall batch.
+pub const MAX_BATCH: u64 = 64 * 1024
+
+/// Maximum bytes allowed for a single inbound compositor JSON line.
+pub const MAX_LINE: u64 = 64 * 1024 * 1024
+
+/// Return codes from `artery_bridge_read_chunk`.
+pub const LINE_EOF: i32 = 0
+pub const LINE_OK: i32 = 1
+pub const LINE_AGAIN: i32 = 2
+pub const LINE_ERR: i32 = -1
+pub const LINE_OVERRUN: i32 = -2
+
+/// Native non-blocking UNIX socket bindings.
+pub extern service BridgeSys {
+    priv fn socketpair(mut out_a: i32, mut out_b: i32) -> i32 = "artery_bridge_socketpair"
+    priv fn connect(path: std.ffi.CStr) -> i32 = "artery_bridge_connect"
+    priv fn write_batch(fd: i32, buf: [u8]) -> i64 = "artery_bridge_write_batch"
+    priv fn read_chunk(fd: i32, mut buf: [u8], mut out_n: std.ffi.CSize) -> i32 = "artery_bridge_read_chunk"
+    priv fn poll_fd(fd: i32, want_events: i32, timeout_ms: i32) -> i32 = "artery_bridge_poll_fd"
+    priv fn shutdown_write(fd: i32) -> i32 = "artery_bridge_shutdown_write"
+    priv fn close(fd: i32) -> i32 = "artery_bridge_close"
+    priv fn random_hex(n_bytes: std.ffi.CSize, mut out: [u8]) -> i32 = "artery_bridge_random_hex"
+    priv fn private_dir(base_dir: std.ffi.CStr, prefix: std.ffi.CStr, mut out_path: [u8]) -> i32 = "artery_bridge_private_dir"
+    priv fn remove_dir_all(path: std.ffi.CStr) -> i32 = "artery_bridge_remove_dir_all"
+}
+
+/// One message arriving from the compositor control socket.
+@derive(Eq, Show)
+pub enum Line {
+    Event(str)
+    Closed
+}
+
+/// Outcome of reading one bounded newline-delimited line from a byte buffer.
+@derive(Eq, Show)
+pub enum ReadLineResult {
+    Line(str)
+    Eof
+    Pending
+    Overrun
+}
+
+/// Bounded outbound FIFO queue with `64 KiB` write batching and `4 MiB` cap.
+/// Overflow closes the queue so the compositor restarts from a clean snapshot
+/// rather than silently dropping state messages.
+pub struct Outbound {
+    priv messages: Vec<str>
+    priv bytes: u64
+    priv closed: bool
+}
+
+pub fn Outbound.new() -> Outbound {
+    Outbound { messages: [], bytes: 0, closed: false }
+}
+
+pub fn Outbound.is_closed(o: Outbound) -> bool {
+    o.closed
+}
+
+pub fn Outbound.queued_bytes(o: Outbound) -> u64 {
+    o.bytes
+}
+
+pub fn Outbound.queued_len(o: Outbound) -> u64 {
+    o.messages.len()
+}
+
+/// Close the outbound queue permanently and discard buffered messages.
+pub fn Outbound.close(mut o: Outbound) {
+    if o.closed {
+        return
+    }
+    o.closed = true
+    o.messages.clear()
+    o.bytes = 0
+}
+
+/// Queue one serialized JSON line without blocking. Returns `false` if closed or overflowed.
+pub fn Outbound.send(mut o: Outbound, json: str) -> bool {
+    if o.closed {
+        return false
+    }
+    let size = json.len() + 1
+    if size > MAX_QUEUED || o.bytes + size > MAX_QUEUED {
+        o.close()
+        return false
+    }
+    o.bytes = o.bytes + size
+    o.messages.push(json.clone())
+    true
+}
+
+/// Gather queued lines up to `MAX_BATCH` (64 KiB) terminated by `\n`.
+/// Returns `.None` when empty or closed.
+pub fn Outbound.take_batch(mut o: Outbound) -> Option<std.bytes.Bytes> {
+    if o.closed || o.messages.is_empty() {
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    let take_count: u64 = 0
+    while take_count < o.messages.len() && buf.len() < MAX_BATCH {
+        let line = o.messages[take_count].clone()
+        let line_size = line.len() + 1
+        if o.bytes >= line_size {
+            o.bytes = o.bytes - line_size
+        } else {
+            o.bytes = 0
+        }
+        buf.push_str(line)
+        buf.push_byte('\n')
+        take_count += 1
+    }
+    // Shift remaining messages forward in FIFO order.
+    let remaining: Vec<str> = []
+    for i in take_count..o.messages.len() {
+        remaining.push(o.messages[i].clone())
+    }
+    o.messages = move remaining
+    .Some(move buf)
+}
+
+/// Bounded incremental line reader enforcing `max_line` bytes (default `MAX_LINE`).
+/// Guaranteed to yield `Line.Closed` on EOF, overrun, invalid UTF-8, or read failure.
+pub struct LineReader {
+    priv buf: std.bytes.Bytes
+    priv max_line: u64
+    priv closed: bool
+}
+
+pub fn LineReader.new(max_line: u64 = MAX_LINE) -> LineReader {
+    LineReader { buf: std.bytes.Bytes.new(), max_line, closed: false }
+}
+
+pub fn LineReader.is_closed(r: LineReader) -> bool {
+    r.closed
+}
+
+/// Append raw bytes read from the socket. Exceeding `max_line` without a newline
+/// marks the reader closed (overrun) so memory stays strictly bounded.
+pub fn LineReader.feed(mut r: LineReader, chunk: [u8]) -> bool {
+    if r.closed {
+        return false
+    }
+    let cur_len: u64 = 0
+    let existing = r.buf.view_of()
+    for i in 0..existing.len() {
+        if existing[i] == '\n' {
+            cur_len = 0
+        } else {
+            cur_len = cur_len + 1
+        }
+    }
+    for b in chunk {
+        if b == '\n' {
+            cur_len = 0
+        } else {
+            cur_len = cur_len + 1
+            if cur_len > r.max_line {
+                r.buf.clear()
+                r.closed = true
+                return false
+            }
+        }
+        r.buf.push_byte(b)
+    }
+    true
+}
+
+/// Pop the next complete newline-delimited line from the buffer, stripping trailing `\r`.
+/// If `eof` is true and no newline remains, flushes a final unterminated line then reports `.Eof`.
+pub fn LineReader.next_line(mut r: LineReader, eof: bool) -> ReadLineResult {
+    if r.closed {
+        return .Overrun
+    }
+    let view = r.buf.view_of()
+    let nl_pos: Option<u64> = .None
+    for i in 0..view.len() {
+        if view[i] == '\n' {
+            nl_pos = .Some(i)
+            break
+        }
+    }
+    match nl_pos {
+        .Some(pos) => {
+            if pos > r.max_line {
+                r.buf.clear()
+                r.closed = true
+                return .Overrun
+            }
+            let end = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
+            let line_bytes: Vec<u8> = []
+            for i in 0..end {
+                line_bytes.push(view[i])
+            }
+            let rest = std.bytes.Bytes.new()
+            for i in (pos + 1)..view.len() {
+                rest.push_byte(view[i])
+            }
+            r.buf = move rest
+            let decoded = try {
+                std.text.from_utf8(line_bytes)?
+            } catch {
+                std.Malformed { .. } => {
+                    r.buf.clear()
+                    r.closed = true
+                    return .Overrun
+                }
+            }
+            .Line(move decoded)
+        }
+        .None => {
+            if view.len() > r.max_line {
+                r.buf.clear()
+                r.closed = true
+                return .Overrun
+            }
+            if !eof {
+                return .Pending
+            }
+            if view.is_empty() {
+                r.closed = true
+                return .Eof
+            }
+            let line_bytes: Vec<u8> = []
+            for i in 0..view.len() {
+                line_bytes.push(view[i])
+            }
+            r.buf.clear()
+            r.closed = true
+            let decoded = try {
+                std.text.from_utf8(line_bytes)?
+            } catch {
+                std.Malformed { .. } => return .Overrun
+            }
+            .Line(move decoded)
+        }
+    }
+}
+
+/// Convert a `ReadLineResult` into a `Line` event, guaranteeing `.Closed` on every terminal state.
+pub fn line_from_read(res: ReadLineResult) -> Option<Line> {
+    match res {
+        .Line(s) => {
+            if s.trim().is_empty() {
+                .None
+            } else {
+                .Some(.Event(s.clone()))
+            }
+        }
+        .Pending => .None
+        .Eof => .Some(.Closed)
+        .Overrun => .Some(.Closed)
+    }
+}
+
+/// Create a non-blocking, close-on-exec UNIX domain socketpair for local tests or IPC.
+pub fn socketpair() -> (i32, i32) needs { BridgeSys } fails { BridgeError } {
+    let a: i32 = -1
+    let b: i32 = -1
+    let rc = BridgeSys.socketpair(mut a, mut b)
+    if rc != 0 {
+        fail BridgeError.IoFailure { message: "socketpair failed (errno=$rc)" }
+    }
+    (a, b)
+}
+
+/// Close a socket descriptor opened through `BridgeSys`.
+pub fn close_fd(fd: i32) needs { BridgeSys } {
+    if fd >= 0 {
+        let _ = BridgeSys.close(fd)
+    }
+}
+
+/// Shut down the write half of a socket descriptor.
+pub fn shutdown_write(fd: i32) needs { BridgeSys } {
+    if fd >= 0 {
+        let _ = BridgeSys.shutdown_write(fd)
+    }
+}
+
+/// Whether a wire JSON line is the compositor's `{"type":"shell.reload"}` instruction.
+/// Requires a JSON object at the top level (so `["shell.reload"]` does not match).
+pub fn is_reload(json: str) -> bool {
+    let trimmed = json.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    match (cur.opt_str("type") catch { std.json.Bad { .. } => .None }) {
+        .Some("shell.reload") => true
+        _ => false
+    }
+}

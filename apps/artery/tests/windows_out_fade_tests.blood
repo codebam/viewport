@@ -1,0 +1,67 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/windows_out_fade.rs`.
+/// Covers `windowsOut` exit styles (fade/slide/slidefade/zoom), curve evaluation
+/// (linear/bezier/spring), closing a mapped view capturing a ghost frame,
+/// rendering in Band 4 (`Ghost`), and pruning after duration completion.
+namespace artery.tests
+
+test "OutStyle flags and resolve_ghost_motion honor enabled=false and styles" {
+    let fade = artery.state.ghost.OutStyle.from_name("fade")
+    let slide = artery.state.ghost.OutStyle.from_name("slide")
+    let slidefade = artery.state.ghost.OutStyle.from_name("slidefade")
+    let zoom = artery.state.ghost.OutStyle.from_name("zoom")
+    assert fade == .Some(.Fade)
+    assert slide == .Some(.Slide)
+    assert slidefade == .Some(.Slidefade)
+    assert zoom == .Some(.Zoom)
+    assert artery.state.ghost.OutStyle.from_name("spin") == .None
+
+    assert artery.state.ghost.OutStyle.Fade.fades() && !artery.state.ghost.OutStyle.Fade.slides()
+    assert !artery.state.ghost.OutStyle.Slide.fades() && artery.state.ghost.OutStyle.Slide.slides()
+    assert artery.state.ghost.OutStyle.Slidefade.fades() && artery.state.ghost.OutStyle.Slidefade.slides()
+    assert artery.state.ghost.OutStyle.Zoom.fades() && artery.state.ghost.OutStyle.Zoom.zooms()
+
+    let off = artery.state.ghost.resolve_ghost_motion(artery.config.MotionConfig { enabled: .Some(false) })
+    assert off.duration_ms == 0
+
+    let zm = artery.state.ghost.resolve_ghost_motion(artery.config.MotionConfig {
+        enabled: .Some(true),
+        duration_ms: .Some(300.0),
+        style: .Some("zoom"),
+    })
+    assert zm.duration_ms == 300 && zm.style == .Zoom
+}
+
+test "closing a placed window captures a fading ghost rendered in frame and pruned at end" {
+    let state = new_test_state()
+    state.config.motion = artery.config.MotionConfig {
+        enabled: .Some(true),
+        duration_ms: .Some(200.0),
+        style: .Some("zoom"),
+    }
+    let rect = artery.state.views.Rect { x: 100, y: 100, width: 640, height: 480 }
+    let vid = add_placed_view(mut state, 800, "foot", "Closing", rect, false)
+
+    artery.handlers.policy.on_view_closed(mut state, vid, 1000)
+    assert state.views.find_index(vid) == .None
+    assert state.fade.ghosts.len() == 1
+
+    // Mid-animation: alpha < 1.0, scale < 1.0, present in frame Ghost band.
+    let g = state.fade.ghosts[0]
+    let a0 = g.alpha(1000)
+    let a_mid = g.alpha(1100)
+    assert a0 == 1.0
+    assert a_mid < 1.0 && a_mid > 0.0
+    assert g.scale(1100) < 1.0
+    assert !g.is_done(1100)
+
+    let frames = state.compose_outputs(1100)
+    assert frames.len() == 1
+    assert frame_has_band(frames[0], .Ghost)
+
+    // After duration elapses: ghost prunes cleanly and disappears from next frame.
+    state.fade.prune(1200)
+    assert state.fade.ghosts.is_empty()
+    let frames_after = state.compose_outputs(1200)
+    assert !frame_has_band(frames_after[0], .Ghost)
+}

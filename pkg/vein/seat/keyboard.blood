@@ -1,0 +1,127 @@
+namespace vein.seat
+
+pub struct KeyboardHandle {
+    pub focus: FocusTarget
+    pub xkb_config: vein.backend.XkbConfig
+    pub xkb_handle: u64
+    pub mods: vein.backend.ModifiersState
+    pub pressed_keys: Vec<u32>
+    pub repeat_rate: i32
+    pub repeat_delay: i32
+    pub wl_keyboards: Vec<u64>
+    pub keymap_generation: u32
+    pub keymap_events_sent: u32
+}
+
+pub fn KeyboardHandle.new(cfg: vein.backend.XkbConfig) -> KeyboardHandle {
+    KeyboardHandle {
+        focus: .None,
+        xkb_config: cfg.clone(),
+        xkb_handle: 0u64,
+        mods: vein.backend.ModifiersState.zero(),
+        pressed_keys: [],
+        repeat_rate: 25i32,
+        repeat_delay: 600i32,
+        wl_keyboards: [],
+        keymap_generation: 0u32,
+        keymap_events_sent: 0u32,
+    }
+}
+
+pub fn KeyboardHandle.set_focus(mut k: KeyboardHandle, target: FocusTarget) {
+    k.focus = target
+}
+
+pub fn KeyboardHandle.set_repeat_info(mut k: KeyboardHandle, rate: i32, delay: i32) {
+    k.repeat_rate = rate
+    k.repeat_delay = delay
+}
+
+pub fn KeyboardHandle.add_wl_keyboard(mut k: KeyboardHandle, obj_id: u64) {
+    k.wl_keyboards.push(obj_id)
+}
+
+pub fn KeyboardHandle.remove_wl_keyboard(mut k: KeyboardHandle, obj_id: u64) {
+    k.wl_keyboards.retain { id => id != obj_id }
+}
+
+pub fn KeyboardHandle.press_key(mut k: KeyboardHandle, keycode: u32) {
+    let found = false
+    for kc in k.pressed_keys {
+        if kc == keycode { found = true }
+    }
+    if !found {
+        k.pressed_keys.push(keycode)
+    }
+}
+
+pub fn KeyboardHandle.release_key(mut k: KeyboardHandle, keycode: u32) {
+    k.pressed_keys.retain { kc => kc != keycode }
+}
+
+pub fn KeyboardHandle.is_key_pressed(k: KeyboardHandle, keycode: u32) -> bool {
+    for kc in k.pressed_keys {
+        if kc == keycode { return true }
+    }
+    false
+}
+
+/// Updates XKB keymap IN PLACE without replacing KeyboardHandle or dropping
+/// focus, pressed_keys, or repeat_info. Exports a sealed memfd and sends
+/// wl_keyboard.keymap to every registered wl_keyboard resource.
+pub fn KeyboardHandle.set_xkb_config(
+    mut k: KeyboardHandle,
+    cfg: vein.backend.XkbConfig,
+) -> bool needs { vein.backend.VeinBackendSys, vein.VeinSys } {
+    if vein.backend.XkbState.from_config(cfg) is .Some(new_xkb) {
+        if k.xkb_handle != 0u64 {
+            vein.backend.VeinBackendSys.xkb_destroy(k.xkb_handle)
+        }
+        k.xkb_handle = new_xkb.handle
+        k.xkb_config = cfg.clone()
+        k.mods = new_xkb.modifiers()
+        k.keymap_generation += 1u32
+
+        if new_xkb.export_keymap_memfd() is .Some((fd, size)) {
+            for obj_id in k.wl_keyboards {
+                let args = [
+                    vein.wl.RawArg.uint(1u32), // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+                    vein.wl.RawArg.fd(fd),
+                    vein.wl.RawArg.uint(size.to_u32()),
+                ]
+                vein.wl.post_event(obj_id, vein.proto.EV_WL_KEYBOARD_KEYMAP, args, [])
+                k.keymap_events_sent += 1u32
+            }
+            vein.backend.VeinBackendSys.seat_fd_close(fd)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure in-place config update helper (for unit tests without Wayland display resources).
+pub fn KeyboardHandle.set_xkb_config_inplace(
+    mut k: KeyboardHandle,
+    cfg: vein.backend.XkbConfig,
+) -> bool needs { vein.backend.VeinBackendSys } {
+    if vein.backend.XkbState.from_config(cfg) is .Some(new_xkb) {
+        if k.xkb_handle != 0u64 {
+            vein.backend.VeinBackendSys.xkb_destroy(k.xkb_handle)
+        }
+        k.xkb_handle = new_xkb.handle
+        k.xkb_config = cfg.clone()
+        k.mods = new_xkb.modifiers()
+        k.keymap_generation += 1u32
+        k.keymap_events_sent += k.wl_keyboards.len().to_u32()
+        true
+    } else {
+        false
+    }
+}
+
+pub fn KeyboardHandle.destroy(move k: KeyboardHandle) needs { vein.backend.VeinBackendSys } {
+    if k.xkb_handle != 0u64 {
+        vein.backend.VeinBackendSys.xkb_destroy(k.xkb_handle)
+    }
+}

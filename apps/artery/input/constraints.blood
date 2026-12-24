@@ -1,0 +1,66 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.constraints
+
+@derive(Copy, Eq)
+pub enum ConstraintKind {
+    Locked
+    Confined
+}
+pub struct ActiveConstraint {
+    pub surface_id: u64
+    pub kind: ConstraintKind
+    pub region_rect: artery.state.views.Rect
+    pub active: bool = true
+}
+
+/// Tracks active pointer constraints and `remembered_confinement` across unfocus/refocus.
+/// Uses deferred `pointer_refresh_pending` flag to avoid grab deadlocks during state changes.
+pub struct ConstraintState {
+    pub active: Option<ActiveConstraint> = .None
+    pub remembered_confinement: Map<u64, artery.state.views.Rect> = Map.new()
+    pub pointer_refresh_pending: bool = false
+}
+
+pub fn ConstraintState.new() -> ConstraintState {
+    ConstraintState {}
+}
+
+pub fn ConstraintState.activate(mut r#self: ConstraintState, surface_id: u64, kind: ConstraintKind, rect: artery.state.views.Rect) {
+    r#self.active = .Some(ActiveConstraint { surface_id, kind, region_rect: rect, active: true })
+    if kind is .Confined {
+        r#self.remembered_confinement.insert(surface_id, rect)
+    }
+    r#self.pointer_refresh_pending = true
+}
+
+pub fn ConstraintState.release_for_surface(mut r#self: ConstraintState, surface_id: u64) {
+    if r#self.active is .Some(c) {
+        if c.surface_id == surface_id {
+            r#self.active = .None
+            r#self.pointer_refresh_pending = true
+        }
+    }
+}
+
+pub fn ConstraintState.clear_all(mut r#self: ConstraintState) {
+    r#self.active = .None
+    r#self.pointer_refresh_pending = true
+}
+
+/// Clamp a pointer coordinate to the active confinement rectangle (if confined).
+pub fn ConstraintState.clamp_pointer(r#self: ConstraintState, px: f64, py: f64) -> (f64, f64) {
+    let c = match r#self.active {
+        .Some(ac) if ac.active => ac
+        _ => return (px, py),
+    }
+    if c.region_rect.is_empty() {
+        return (px, py)
+    }
+    let min_x = c.region_rect.x.to_f64()
+    let min_y = c.region_rect.y.to_f64()
+    let max_x = min_x + c.region_rect.width.to_f64() - 1.0
+    let max_y = min_y + c.region_rect.height.to_f64() - 1.0
+    let cx = if px < min_x { min_x } else if px > max_x { max_x } else { px }
+    let cy = if py < min_y { min_y } else if py > max_y { max_y } else { py }
+    (cx, cy)
+}

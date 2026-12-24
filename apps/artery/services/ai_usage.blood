@@ -1,0 +1,132 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// AI subscription usage worker model, credential bounds, and JSON response parsing.
+/// Uses `pkg/http.tls` in live background fetches; keeps bearer tokens off the shell page.
+namespace artery.services
+
+pub const AI_REFRESH_SECONDS: u64 = 300
+pub const AI_REQUEST_TIMEOUT_MS: u64 = 15000
+pub const MAX_AI_HTTP_BODY: u64 = 1_048_576
+pub const MAX_AI_CREDENTIAL_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq)
+pub enum AiProvider {
+    Claude
+    Openai
+    Openrouter
+}
+
+pub fn AiProvider.name(p: AiProvider) -> str {
+    match p {
+        .Claude => "claude",
+        .Openai => "openai",
+        .Openrouter => "openrouter",
+    }
+}
+
+pub fn AiProvider.usage_url(p: AiProvider) -> str {
+    match p {
+        .Claude => "https://api.anthropic.com/api/oauth/usage",
+        .Openai => "https://chatgpt.com/backend-api/wham/usage",
+        .Openrouter => "https://openrouter.ai/api/v1/credits",
+    }
+}
+
+pub fn AiProvider.token_env(p: AiProvider) -> str {
+    match p {
+        .Claude => "CLAUDE_OAUTH_TOKEN",
+        .Openai => "OPENAI_ACCESS_TOKEN",
+        .Openrouter => "OPENROUTER_API_KEY",
+    }
+}
+pub struct AiAccount {
+    pub provider: AiProvider
+    pub token_env: Option<str>
+    pub account_id_env: Option<str>
+}
+pub struct AiUsageSample {
+    pub provider: str
+    pub primary_pct: Option<f64>
+    pub secondary_pct: Option<f64>
+    pub remaining_usd: Option<f64>
+    pub label: str
+}
+
+/// Safely read a bounded credential file (refuses files > 1 MiB).
+pub fn read_bounded_credential(path: str) -> Option<str> needs { std.sys.Fs } {
+    if in_pseudo_filesystem(path) { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    if bytes.len() > MAX_AI_CREDENTIAL_BYTES { return .None }
+    try { Option<str>.Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => Option<str>.None }
+}
+
+/// Parse normalized usage percentages or credit balances from a provider JSON body.
+pub fn parse_ai_usage(provider: AiProvider, body: str) -> Option<AiUsageSample> {
+    if body.len() > MAX_AI_HTTP_BODY { return .None }
+    let c = std.json.Cursor.new(body)
+    match provider {
+        .Claude => {
+            let pct: Option<f64> = try {
+                let fh = c.field("five_hour")?
+                .Some(fh.field("utilization")?.as_f64()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let sec: Option<f64> = try {
+                let sd = c.field("seven_day")?
+                .Some(sd.field("utilization")?.as_f64()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            .Some(AiUsageSample {
+                provider: provider.name(),
+                primary_pct: pct,
+                secondary_pct: sec,
+                remaining_usd: .None,
+                label: "Claude",
+            })
+        }
+        .Openai => {
+            let pct: Option<f64> = try {
+                let rl = c.field("rate_limit")?
+                let pw = rl.field("primary_window")?
+                .Some(pw.field("used_percent")?.as_f64()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            .Some(AiUsageSample {
+                provider: provider.name(),
+                primary_pct: pct,
+                secondary_pct: .None,
+                remaining_usd: .None,
+                label: "OpenAI",
+            })
+        }
+        .Openrouter => {
+            let rem: Option<f64> = try {
+                let data = c.field("data")?
+                let total = data.field("total_credits")?.as_f64()?
+                let used = data.field("total_usage")?.as_f64()?
+                .Some(total - used)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            .Some(AiUsageSample {
+                provider: provider.name(),
+                primary_pct: .None,
+                secondary_pct: .None,
+                remaining_usd: rem,
+                label: "OpenRouter",
+            })
+        }
+    }
+}
+
+/// Resolve credentials from env override or default provider env name.
+pub fn resolve_ai_token(account: AiAccount) -> Option<str> needs { std.sys.Env } {
+    let env_name = account.token_env ?? account.provider.token_env()
+    if std.sys.Env.var(env_name) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}

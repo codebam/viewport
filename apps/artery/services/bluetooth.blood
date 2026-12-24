@@ -1,0 +1,115 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// BlueZ ObjectManager client model, bounded device list, and strict device actions.
+namespace artery.services
+
+pub const BLUEZ_BUS: str = "org.bluez"
+pub const BLUEZ_ROOT: str = "/"
+pub const BLUEZ_AGENT_MANAGER_PATH: str = "/org/bluez"
+pub const BLUEZ_AGENT_PATH: str = "/org/viewport/bluetooth/agent"
+
+pub const MAX_BT_DEVICES: u64 = 256
+pub const MAX_BT_NAME: u64 = 256
+pub const MAX_BT_ICON: u64 = 64
+pub const MAX_BT_ADDRESS: u64 = 32
+
+@derive(Copy, Eq)
+pub enum BtDeviceAction {
+    Pair
+    Connect
+    Disconnect
+    Trust
+    Untrust
+    Forget
+}
+
+pub fn BtDeviceAction.parse(verb: str) -> Option<BtDeviceAction> {
+    if verb == "pair" { .Some(.Pair) }
+    else if verb == "connect" { .Some(.Connect) }
+    else if verb == "disconnect" { .Some(.Disconnect) }
+    else if verb == "trust" { .Some(.Trust) }
+    else if verb == "untrust" { .Some(.Untrust) }
+    else if verb == "forget" { .Some(.Forget) }
+    else { .None }
+}
+
+pub fn BtDeviceAction.requires_agent(a: BtDeviceAction) -> bool {
+    a is .Pair
+}
+pub struct BluetoothDevice {
+    pub path: str
+    pub address: str
+    pub name: str
+    pub icon: str
+    pub paired: bool
+    pub trusted: bool
+    pub connected: bool
+    pub battery: Option<u8>
+}
+pub struct BluetoothSnapshot {
+    pub available: bool
+    pub powered: bool
+    pub discovering: bool
+    pub adapter_name: str
+    pub devices: Vec<BluetoothDevice>
+    pub error: str
+}
+
+/// Normalize and bound a BlueZ device row against untrusted peripheral advertisements.
+pub fn bound_bt_device(d: BluetoothDevice) -> BluetoothDevice {
+    BluetoothDevice {
+        path: d.path.clone(),
+        address: truncate_utf8(d.address, MAX_BT_ADDRESS),
+        name: truncate_utf8(d.name, MAX_BT_NAME),
+        icon: truncate_utf8(d.icon, MAX_BT_ICON),
+        paired: d.paired,
+        trusted: d.trusted,
+        connected: d.connected,
+        battery: d.battery,
+    }
+}
+
+/// Execute a validated BlueZ device action over D-Bus.
+pub fn bt_device_call(
+    conn: DbusConn,
+    adapter_path: str,
+    dev_path: str,
+    action: BtDeviceAction,
+) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let outcome = try {
+        match action {
+            .Pair => {
+                let _ = conn.call(BLUEZ_BUS, dev_path, "org.bluez.Device1", "Pair", TlvEncoder.new(), 60000)?
+            }
+            .Connect => {
+                let _ = conn.call(BLUEZ_BUS, dev_path, "org.bluez.Device1", "Connect", TlvEncoder.new(), 60000)?
+            }
+            .Disconnect => {
+                let _ = conn.call(BLUEZ_BUS, dev_path, "org.bluez.Device1", "Disconnect", TlvEncoder.new(), SHORT_CALL_TIMEOUT_MS)?
+            }
+            .Trust => {
+                let enc = TlvEncoder.new()
+                enc.push_str("org.bluez.Device1")
+                enc.push_str("Trusted")
+                enc.push_variant_bool(true)
+                let _ = conn.call(BLUEZ_BUS, dev_path, "org.freedesktop.DBus.Properties", "Set", enc, SHORT_CALL_TIMEOUT_MS)?
+            }
+            .Untrust => {
+                let enc = TlvEncoder.new()
+                enc.push_str("org.bluez.Device1")
+                enc.push_str("Trusted")
+                enc.push_variant_bool(false)
+                let _ = conn.call(BLUEZ_BUS, dev_path, "org.freedesktop.DBus.Properties", "Set", enc, SHORT_CALL_TIMEOUT_MS)?
+            }
+            .Forget => {
+                let enc = TlvEncoder.new()
+                enc.push_path(dev_path)
+                let _ = conn.call(BLUEZ_BUS, adapter_path, "org.bluez.Adapter1", "RemoveDevice", enc, SHORT_CALL_TIMEOUT_MS)?
+            }
+        }
+        true
+    } catch {
+        DbusError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    outcome
+}

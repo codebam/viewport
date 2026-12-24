@@ -1,0 +1,72 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// `artery`: zero-Rust Wayland compositor in Blood built on `vein`.
+Package {
+    name: "artery"
+    version: "0.13.0"
+    src: "."
+    entry: "artery.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep {
+            name: "vein"
+            caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+            allow_ffi: true
+        }
+        Dep { name: "artery_ipc" }
+        Dep { name: "artery_web", allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["artery_*"]
+        common: Link { include_dirs: ["c"] }
+        linux: Link {
+            c_sources: [
+                "c/artery_sys.c",
+                "c/artery_dbus.c",
+                "c/artery_pipewire.c",
+            ]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["pipewire-0.3", "dl", "m"]
+        }
+    }
+    batches: [
+        Batch {
+            name: "artery"
+            include: [
+                "apps/artery/*.blood",
+                "apps/artery/apply/*.blood",
+                "apps/artery/config/*.blood",
+                "apps/artery/handlers/*.blood",
+                "apps/artery/input/*.blood",
+                "apps/artery/ipc/*.blood",
+                "apps/artery/mcp/*.blood",
+                "apps/artery/msg/*.blood",
+                "apps/artery/services/*.blood",
+                "apps/artery/state/*.blood",
+            ]
+            exclude: [
+                "apps/artery/*_tests.blood",
+                "apps/artery/mcp/*_tests.blood",
+                "apps/artery/tests/*.blood",
+            ]
+        }
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: [
+                "apps/artery/tests/*.blood",
+                "apps/artery/*_tests.blood",
+            ]
+        }
+    ]
+}

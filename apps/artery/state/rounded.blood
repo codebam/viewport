@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.rounded
+
+// Horizontal band staircase rounding matching `crates/viewport/src/rounded.rs`.
+// Works identically across Vulkan, GLES, and software renderers with zero custom shaders.
+
+priv fn clamp_i32(v: i64) -> i32 {
+    artery.state.views.clamp_i32(v)
+}
+
+/// Outward-rounded inset (floor) for client surface corners so client edges sit over the border.
+priv fn inset_outward(radius: i32, row: i32) -> i32 {
+    let r = radius.to_f64()
+    let dy = r - (row.to_f64() + 0.5)
+    let disc = r * r - dy * dy
+    let chord = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+    let raw = (r - chord).floor().to_i32()
+    if raw < 0 { 0 } else if raw > radius { radius } else { raw }
+}
+
+/// Inward-rounded inset (ceil) for shell border pieces so background pixels never bleed across arc.
+priv fn inset_within(radius: i32, row: i32) -> i32 {
+    let r = radius.to_f64()
+    let dy = r - (row.to_f64() + 0.5)
+    let disc = r * r - dy * dy
+    let chord = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+    let raw = (r - chord).ceil().to_i32()
+    if raw < 0 { 0 } else if raw > radius { radius } else { raw }
+}
+
+priv fn push_band(mut out: Vec<artery.state.views.Rect>, left: i64, width: i64, y: i64, band_h: i64, inset: i64) {
+    let bw = width - inset * 2
+    if bw > 0 && band_h > 0 {
+        out.push(artery.state.views.Rect {
+            x: clamp_i32(left + inset),
+            y: clamp_i32(y),
+            width: clamp_i32(bw),
+            height: clamp_i32(band_h),
+        })
+    }
+}
+
+priv fn bands_by(rect: artery.state.views.Rect, raw_radius: i32, within: bool) -> Vec<artery.state.views.Rect> {
+    let max_r_w = rect.width / 2
+    let max_r_h = rect.height / 2
+    let radius = std.num.min(raw_radius, std.num.min(max_r_w, max_r_h))
+    if radius <= 0 || rect.is_empty() {
+        return [rect]
+    }
+    let any_inset: bool = false
+    for row in 0..radius {
+        let ins = if within { inset_within(radius, row) } else { inset_outward(radius, row) }
+        if ins != 0 {
+            any_inset = true
+            break
+        }
+    }
+    if !any_inset {
+        return [rect]
+    }
+
+    let left = rect.x.to_i64()
+    let top = rect.y.to_i64()
+    let width = rect.width.to_i64()
+    let height = rect.height.to_i64()
+    let out: Vec<artery.state.views.Rect> = []
+
+    // Top corner merged into runs of identical inset.
+    let run_start: i64 = 0
+    let run_inset: i64 = (if within { inset_within(radius, 0) } else { inset_outward(radius, 0) }).to_i64()
+    for row in 1..=radius {
+        let row_at = row.to_i64()
+        let cur: i64 = if row == radius {
+            -1
+        } else {
+            (if within { inset_within(radius, row) } else { inset_outward(radius, row) }).to_i64()
+        }
+        if cur != run_inset {
+            push_band(mut out, left, width, top + run_start, row_at - run_start, run_inset)
+            run_start = row_at
+            run_inset = cur
+        }
+    }
+
+    // Middle full-width band.
+    let r64 = radius.to_i64()
+    push_band(mut out, left, width, top + r64, height - r64 * 2, 0)
+
+    // Bottom corner mirrored from top.
+    let bottom = top + height
+    let run_end: i64 = 0
+    let bot_inset: i64 = (if within { inset_within(radius, 0) } else { inset_outward(radius, 0) }).to_i64()
+    for row in 1..=radius {
+        let row_at = row.to_i64()
+        let cur: i64 = if row == radius {
+            -1
+        } else {
+            (if within { inset_within(radius, row) } else { inset_outward(radius, row) }).to_i64()
+        }
+        if cur != bot_inset {
+            push_band(mut out, left, width, bottom - row_at, row_at - run_end, bot_inset)
+            run_end = row_at
+            bot_inset = cur
+        }
+    }
+    out
+}
+
+/// Outward rounded staircase bands covering the client area.
+pub fn bands(rect: artery.state.views.Rect, radius: i32) -> Vec<artery.state.views.Rect> {
+    bands_by(rect, radius, false)
+}
+
+/// Inward rounded staircase bands strictly inside the curve (for shell borders).
+pub fn bands_within(rect: artery.state.views.Rect, radius: i32) -> Vec<artery.state.views.Rect> {
+    bands_by(rect, radius, true)
+}
+
+/// Four corner wedges cut away by `bands(rect, radius)`, derived directly from it so
+/// client bands and wedges tile `rect` exactly with zero gaps.
+pub fn cutaway(rect: artery.state.views.Rect, radius: i32) -> Vec<artery.state.views.Rect> {
+    let b = bands(rect, radius)
+    let wedges: Vec<artery.state.views.Rect> = []
+    let rect_left = rect.x.to_i64()
+    let rect_right = rect_left + std.num.max(rect.width.to_i64(), 0)
+    for i in 0..b.len() {
+        let band = b[i]
+        let bl = band.x.to_i64()
+        let br = bl + std.num.max(band.width.to_i64(), 0)
+        let left_w = bl - rect_left
+        if left_w > 0 {
+            wedges.push(artery.state.views.Rect {
+                x: rect.x,
+                y: band.y,
+                width: clamp_i32(left_w),
+                height: band.height,
+            })
+        }
+        let right_w = rect_right - br
+        if right_w > 0 {
+            wedges.push(artery.state.views.Rect {
+                x: clamp_i32(br),
+                y: band.y,
+                width: clamp_i32(right_w),
+                height: band.height,
+            })
+        }
+    }
+    wedges
+}
+
+/// Clip a list of rectangles against a staircase shape.
+pub fn clip_to(parts: [artery.state.views.Rect], shape: [artery.state.views.Rect]) -> Vec<artery.state.views.Rect> {
+    let out: Vec<artery.state.views.Rect> = []
+    for i in 0..parts.len() {
+        for j in 0..shape.len() {
+            if parts[i].intersection(shape[j]) is .Some(hit) {
+                if !hit.is_empty() {
+                    out.push(hit)
+                }
+            }
+        }
+    }
+    out
+}

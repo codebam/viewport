@@ -1,0 +1,300 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.freedesktop.impl.portal.ScreenCast` and `RemoteDesktop` v2,
+/// restore tokens (`RESTORE_VENDOR = "viewport"`), XTEST `shape_grant`
+/// pointer-only narrowing, PipeWire stream producer, and `ConnectToEIS` handoff.
+/// Strictly fail-closed without live shell consent for RemoteDesktop/EIS.
+namespace artery.services
+
+pub const SCREENCAST_IFACE: str = "org.freedesktop.impl.portal.ScreenCast"
+pub const REMOTE_DESKTOP_IFACE: str = "org.freedesktop.impl.portal.RemoteDesktop"
+pub const PORTAL_FRONTEND_NAME: str = "org.freedesktop.portal.Desktop"
+
+pub const RESTORE_VENDOR: str = "viewport"
+pub const RESTORE_VERSION: u32 = 2
+pub const REMEMBERED_LIMIT: u64 = 32
+pub const MAX_CAST_SESSIONS: u64 = 32
+
+pub const DEVICE_KEYBOARD: u32 = 1
+pub const DEVICE_POINTER: u32 = 2
+pub const DEVICE_TOUCHSCREEN: u32 = 4
+pub const ALL_DEVICES: u32 = DEVICE_KEYBOARD | DEVICE_POINTER | DEVICE_TOUCHSCREEN
+
+pub const SOURCE_MONITOR: u32 = 1
+pub const SOURCE_WINDOW: u32 = 2
+pub const SOURCE_VIRTUAL: u32 = 4
+
+/// Remembered screen-share source (never used for RemoteDesktop input grants).
+pub struct RememberedSource {
+    pub vendor: str
+    pub version: u32
+    pub app_id: str
+    pub source_type: u32
+    pub target_name: str
+}
+
+/// Validate that restore data was signed by this compositor and version.
+pub fn valid_restore_token(r: RememberedSource) -> bool {
+    r.vendor == RESTORE_VENDOR && r.version == RESTORE_VERSION && !r.target_name.is_empty()
+}
+
+/// Narrow emulated XTEST requests (`keyboard | pointer` with NO screen share)
+/// to pointer-only so X11 keystrokes never double-fire with uinput.
+pub fn shape_grant(wanted: u32, has_screencast_sources: bool) -> u32 {
+    let emulated_input = (wanted & ALL_DEVICES) == (DEVICE_KEYBOARD | DEVICE_POINTER)
+        && !has_screencast_sources
+    if emulated_input {
+        DEVICE_POINTER
+    } else {
+        wanted & ALL_DEVICES
+    }
+}
+
+/// Return human-readable device names in fixed order for consent prompts.
+pub fn device_names(devices: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if (devices & DEVICE_KEYBOARD) != 0 { out.push("keyboard") }
+    if (devices & DEVICE_POINTER) != 0 { out.push("mouse") }
+    if (devices & DEVICE_TOUCHSCREEN) != 0 { out.push("touchscreen") }
+    out
+}
+
+/// Validate finite coordinates for injected pointer/touch events.
+pub fn is_finite_coord(x: f64, y: f64) -> bool {
+    !x.is_nan() && !x.is_infinite() && !y.is_nan() && !y.is_infinite()
+}
+
+/// Shared ScreenCast + RemoteDesktop session entry.
+pub struct PortalSession {
+    pub path: str
+    pub app_id: str
+    pub owner: str
+    pub remote: bool
+    pub sources_selected: bool
+    pub source_types: u32
+    pub wanted_devices: u32
+    pub granted_devices: u32
+    pub clipboard_requested: bool
+    pub clipboard_granted: bool
+    pub started: bool
+    pub eis_connected: bool
+    pub pw_node_id: u32
+}
+
+/// Active PipeWire screencast stream handle wrapping `ArteryPwSys`.
+pub struct ScreencastStream {
+    pub handle: PwVideoHandle
+    pub node_id: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn ScreencastStream.create(
+    name: str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    allow_dmabuf: bool,
+) -> Option<ScreencastStream> needs { ArteryPwSys, std.mem.Arena } fails { std.Malformed } {
+    let cname = std.ffi.CStr.from_str(name)?
+    let h = ArteryPwSys.video_create(
+        cname,
+        width,
+        height,
+        fps,
+        1,
+        if allow_dmabuf { 1 } else { 0 },
+    )
+    if h.is_null() { return .None }
+    let node_id = ArteryPwSys.video_node_id(h)
+    .Some(ScreencastStream { handle: h, node_id, width, height })
+}
+
+pub fn ScreencastStream.push_shm(
+    s: ScreencastStream,
+    pixels: [u8],
+    stride: u32,
+    damage: [PwDamageRaw],
+    pts_ns: u64,
+) -> i32 needs { ArteryPwSys } {
+    ArteryPwSys.video_push_shm(
+        s.handle,
+        pixels,
+        stride,
+        s.width,
+        s.height,
+        damage,
+        damage.len().to_u32(),
+        pts_ns,
+    )
+}
+
+pub fn ScreencastStream.push_dmabuf(
+    s: ScreencastStream,
+    dmabuf_fd: i32,
+    offset: u32,
+    stride: u32,
+    damage: [PwDamageRaw],
+    pts_ns: u64,
+) -> i32 needs { ArteryPwSys } {
+    ArteryPwSys.video_push_dmabuf(
+        s.handle,
+        dmabuf_fd,
+        offset,
+        stride,
+        s.width,
+        s.height,
+        damage,
+        damage.len().to_u32(),
+        pts_ns,
+    )
+}
+
+pub fn ScreencastStream.destroy(mut s: ScreencastStream) needs { ArteryPwSys } {
+    if !s.handle.is_null() {
+        ArteryPwSys.video_destroy(s.handle)
+        s.handle = PwVideoHandle.null()
+    }
+}
+
+/// Portal session table for ScreenCast + RemoteDesktop v2.
+pub struct ScreencastPortal {
+    pub sessions: Map<str, PortalSession>
+    pub remembered: Vec<RememberedSource>
+    pub shell_live: bool
+    pub frontend_owner: str
+}
+
+pub fn ScreencastPortal.new(shell_live: bool) -> ScreencastPortal {
+    ScreencastPortal {
+        sessions: Map.new(),
+        remembered: [],
+        shell_live,
+        frontend_owner: "",
+    }
+}
+
+pub fn ScreencastPortal.is_frontend(p: ScreencastPortal, sender: str) -> bool {
+    !p.frontend_owner.is_empty() && p.frontend_owner == sender
+}
+
+pub fn ScreencastPortal.create_session(
+    mut p: ScreencastPortal,
+    path: str,
+    app_id: str,
+    owner: str,
+    remote: bool,
+) -> Result<(), str> {
+    if !p.sessions.contains_str(path) && p.sessions.len() >= MAX_CAST_SESSIONS {
+        return .Err("too many portal sessions")
+    }
+    p.sessions.insert(path.clone(), PortalSession {
+        path: path.clone(),
+        app_id: app_id.clone(),
+        owner: owner.clone(),
+        remote,
+        sources_selected: false,
+        source_types: 0,
+        wanted_devices: 0,
+        granted_devices: 0,
+        clipboard_requested: false,
+        clipboard_granted: false,
+        started: false,
+        eis_connected: false,
+        pw_node_id: 0,
+    })
+    .Ok(())
+}
+
+pub fn ScreencastPortal.select_sources(
+    mut p: ScreencastPortal,
+    path: str,
+    types: u32,
+) -> Result<(), str> {
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return .Err("unknown session")
+    }
+    if s.started { return .Err("session already started") }
+    s.sources_selected = true
+    s.source_types = types
+    p.sessions.insert(path.clone(), s)
+    .Ok(())
+}
+
+pub fn ScreencastPortal.select_devices(
+    mut p: ScreencastPortal,
+    path: str,
+    devices: u32,
+) -> Result<(), str> {
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return .Err("unknown session")
+    }
+    if !s.remote || s.started {
+        return .Err("invalid session state for SelectDevices")
+    }
+    s.wanted_devices = devices & ALL_DEVICES
+    p.sessions.insert(path.clone(), s)
+    .Ok(())
+}
+
+/// Start a ScreenCast or RemoteDesktop session.
+/// RemoteDesktop ALWAYS fails closed when `shell_live` is false and NEVER restores from a token.
+pub fn ScreencastPortal.start(
+    mut p: ScreencastPortal,
+    path: str,
+    user_granted_devices: u32,
+    pw_node_id: u32,
+) -> u32 {
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return PORTAL_RESPONSE_FAILED
+    }
+    if s.started { return PORTAL_RESPONSE_FAILED }
+    if s.remote {
+        if !p.shell_live {
+            return PORTAL_RESPONSE_FAILED
+        }
+        let offered = shape_grant(s.wanted_devices, s.sources_selected)
+        let granted = offered & user_granted_devices & ALL_DEVICES
+        if granted == 0 && !s.sources_selected {
+            return PORTAL_RESPONSE_CANCELLED
+        }
+        s.granted_devices = granted
+        s.clipboard_granted = s.clipboard_requested && granted != 0
+    } else if !p.shell_live && pw_node_id == 0 {
+        return PORTAL_RESPONSE_FAILED
+    }
+    s.pw_node_id = pw_node_id
+    s.started = true
+    p.sessions.insert(path.clone(), s)
+    PORTAL_RESPONSE_SUCCESS
+}
+
+/// Authorize `ConnectToEIS` and record the live EIS socket handoff.
+/// Fails closed if session is not started, shell is not live, or no device was granted.
+pub fn ScreencastPortal.connect_to_eis(
+    mut p: ScreencastPortal,
+    path: str,
+) -> Result<u32, str> {
+    if !p.shell_live {
+        return .Err("shell unavailable: refusing EIS handoff")
+    }
+    let .Some(s) = p.sessions.get_cloned(path) else {
+        return .Err("unknown session")
+    }
+    if !s.remote || !s.started {
+        return .Err("session not started for RemoteDesktop")
+    }
+    if s.granted_devices == 0 {
+        return .Err("no devices granted")
+    }
+    let granted = s.granted_devices
+    s.eis_connected = true
+    p.sessions.insert(path.clone(), s)
+    .Ok(granted)
+}
+
+/// Encode a `ConnectToEIS` D-Bus reply carrying the client-side `UNIX_FD`.
+pub fn encode_eis_fd_reply(client_fd: i32) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_unix_fd(client_fd)
+    enc
+}

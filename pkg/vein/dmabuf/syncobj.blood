@@ -1,0 +1,189 @@
+namespace vein.dmabuf
+
+@derive(Copy, Eq, Show)
+pub struct SyncPoint {
+    pub timeline_id: u64
+    pub point: u64
+}
+
+pub fn SyncPoint.new(timeline_id: u64, point_hi: u32, point_lo: u32) -> SyncPoint {
+    SyncPoint {
+        timeline_id,
+        point: (point_hi.to_u64() << 32u64) | point_lo.to_u64(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SyncobjTimeline {
+    pub obj_id: u64
+    pub client_id: u64
+    pub fd: i32
+    pub signaled_point: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SyncobjSurfaceState {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub acquire: Option<SyncPoint>
+    pub release: Option<SyncPoint>
+}
+
+pub fn SyncobjSurfaceState.new(obj_id: u64, surface_id: u64) -> SyncobjSurfaceState {
+    SyncobjSurfaceState {
+        obj_id,
+        surface_id,
+        acquire: .None,
+        release: .None,
+    }
+}
+
+pub struct SyncobjManager {
+    pub timelines: Map<u64, SyncobjTimeline>
+    pub surfaces: Map<u64, SyncobjSurfaceState>
+    pub surface_to_obj: Map<u64, u64>
+}
+
+pub fn SyncobjManager.new() -> SyncobjManager {
+    SyncobjManager {
+        timelines: Map.new(),
+        surfaces: Map.new(),
+        surface_to_obj: Map.new(),
+    }
+}
+
+pub fn SyncobjManager.signal_timeline(mut m: SyncobjManager, timeline_id: u64, point: u64) {
+    if m.timelines.get_cloned(timeline_id) is .Some(tl) {
+        let next = tl
+        if point > next.signaled_point {
+            next.signaled_point = point
+        }
+        m.timelines.insert(timeline_id, next)
+    }
+}
+
+pub fn SyncobjManager.is_point_signaled(m: SyncobjManager, sp: SyncPoint) -> bool {
+    if m.timelines.get_view(sp.timeline_id) is .Some(tl) {
+        tl.signaled_point >= sp.point
+    } else {
+        false
+    }
+}
+
+pub fn SyncobjManager.pending_acquire(m: SyncobjManager, surface_id: u64) -> Option<SyncPoint> {
+    if m.surface_to_obj.get_cloned(surface_id) is .Some(obj_id) {
+        if m.surfaces.get_view(obj_id) is .Some(st) {
+            return st.acquire
+        }
+    }
+    .None
+}
+
+pub fn SyncobjManager.pending_release(m: SyncobjManager, surface_id: u64) -> Option<SyncPoint> {
+    if m.surface_to_obj.get_cloned(surface_id) is .Some(obj_id) {
+        if m.surfaces.get_view(obj_id) is .Some(st) {
+            return st.release
+        }
+    }
+    .None
+}
+
+pub fn SyncobjManager.take_surface_points(mut m: SyncobjManager, surface_id: u64) -> (Option<SyncPoint>, Option<SyncPoint>) {
+    if m.surface_to_obj.get_cloned(surface_id) is .Some(obj_id) {
+        if m.surfaces.get_cloned(obj_id) is .Some(st) {
+            let next = st
+            let acq = next.acquire
+            let rel = next.release
+            next.acquire = .None
+            next.release = .None
+            m.surfaces.insert(obj_id, next)
+            return (acq, rel)
+        }
+    }
+    (.None, .None)
+}
+
+pub fn SyncobjManager.remove_object(mut m: SyncobjManager, obj_id: u64) {
+    let _ = m.timelines.remove(obj_id)
+    if m.surfaces.remove(obj_id) is .Some(st) {
+        let _ = m.surface_to_obj.remove(st.surface_id)
+    }
+}
+
+pub fn SyncobjManager.handle_request(mut m: SyncobjManager, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_GET_SURFACE {
+            let sync_obj_id = r.new_obj_id
+            let surf_id = r.args[1].obj_id
+            if m.surface_to_obj.contains(surf_id) {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS,
+                    "syncobj surface already exists",
+                )
+            } else {
+                m.surfaces.insert(sync_obj_id, SyncobjSurfaceState.new(sync_obj_id, surf_id))
+                m.surface_to_obj.insert(surf_id, sync_obj_id)
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_IMPORT_TIMELINE {
+            let tl_id = r.new_obj_id
+            let fd = r.args[1].fd
+            if fd < 0i32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_INVALID_TIMELINE,
+                    "invalid syncobj timeline fd",
+                )
+            } else {
+                m.timelines.insert(tl_id, SyncobjTimeline {
+                    obj_id: tl_id,
+                    client_id: r.client_id,
+                    fd,
+                    signaled_point: 0u64,
+                })
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_DESTROY {
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1 {
+        if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_TIMELINE_V1_DESTROY {
+            let _ = m.timelines.remove(r.obj_id)
+            return true
+        }
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1 {
+        if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_DESTROY {
+            m.remove_object(r.obj_id)
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_ACQUIRE_POINT {
+            let tl_id = r.args[0].obj_id
+            let pt = SyncPoint.new(tl_id, r.args[1].u, r.args[2].u)
+            if m.surfaces.get_cloned(r.obj_id) is .Some(st) {
+                let next = st
+                next.acquire = .Some(pt)
+                m.surfaces.insert(r.obj_id, next)
+            }
+            return true
+        } else if r.opcode == vein.proto.REQ_WP_LINUX_DRM_SYNCOBJ_SURFACE_V1_SET_RELEASE_POINT {
+            let tl_id = r.args[0].obj_id
+            let pt = SyncPoint.new(tl_id, r.args[1].u, r.args[2].u)
+            if m.surfaces.get_cloned(r.obj_id) is .Some(st) {
+                let next = st
+                next.release = .Some(pt)
+                m.surfaces.insert(r.obj_id, next)
+            }
+            return true
+        }
+        return false
+    }
+
+    false
+}

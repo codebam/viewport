@@ -1,0 +1,158 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.sys
+
+/// Opaque handle to dlopen("libpam.so.0") function table.
+@repr(transparent)
+pub struct PamHandle {
+    priv raw: u64
+}
+
+/// Output slot for socketpair(2).
+@repr(C)
+pub struct FdPair {
+    pub a: i32
+    pub b: i32
+}
+
+/// Output slot for getsockopt(SO_PEERCRED).
+@repr(C)
+pub struct PeerCred {
+    pub pid: i32
+    pub uid: u32
+    pub gid: u32
+}
+
+/// Low-level C shim wrapping POSIX/Linux primitives not in std.sys.
+/// Backed by apps/artery/c/artery_sys.c.
+pub shareable extern service ArterySys {
+    fn exit_now(code: i32) = "artery_sys_exit_now";
+    fn geteuid() -> u32 = "artery_sys_geteuid";
+    fn getpid() -> i32 = "artery_sys_getpid";
+    fn monotonic_ns() -> u64 = "artery_sys_monotonic_ns";
+    fn realtime_sec() -> i64 = "artery_sys_realtime_sec";
+
+    fn pam_open(@ptr mut err_buf: [u8], err_cap: u64) -> u64 = "artery_pam_open";
+    fn pam_close(handle: u64) = "artery_pam_close";
+    fn pam_authenticate(
+        handle: u64,
+        service: std.ffi.CStr,
+        user: std.ffi.CStr,
+        password: std.ffi.CStr,
+        @ptr mut err_buf: [u8],
+        err_cap: u64
+    ) -> i32 = "artery_pam_authenticate";
+    fn current_user(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_current_user";
+    fn pam_service_exists(service: std.ffi.CStr) -> i32 = "artery_sys_pam_service_exists";
+
+    fn socketpair(@ptr mut out_fds: [i32]) -> i32 = "artery_sys_socketpair";
+    fn peercred(fd: i32, @ptr mut out_pid: [i32], @ptr mut out_uid: [u32], @ptr mut out_gid: [u32]) -> i32 = "artery_sys_peercred";
+    fn unix_listen(path: std.ffi.CStr, backlog: i32, unlink_existing: i32) -> i32 = "artery_sys_unix_listen";
+    fn unix_connect(path: std.ffi.CStr, nonblock: i32) -> i32 = "artery_sys_unix_connect";
+    fn unix_accept(listen_fd: i32) -> i32 = "artery_sys_unix_accept";
+
+    fn fd_read(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "artery_sys_fd_read";
+    fn fd_write(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "artery_sys_fd_write";
+    fn fd_close(fd: i32) -> i32 = "artery_sys_fd_close";
+    fn fd_set_nonblock(fd: i32, nonblock: i32) -> i32 = "artery_sys_fd_set_nonblock";
+    fn fd_poll(fd: i32, events: i32, timeout_ms: i32) -> i32 = "artery_sys_fd_poll";
+
+    fn unlink(path: std.ffi.CStr) -> i32 = "artery_sys_unlink";
+    fn validate_unix_socket(path: std.ffi.CStr, @ptr mut out_uid: [u32], @ptr mut out_mode: [u32]) -> i32 = "artery_sys_validate_unix_socket";
+    fn peer_exe(pid: i32, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_peer_exe";
+    fn self_exe(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_self_exe";
+
+    fn inotify_init() -> i32 = "artery_sys_inotify_init";
+    fn inotify_add_watch(inotify_fd: i32, path: std.ffi.CStr) -> i32 = "artery_sys_inotify_add_watch";
+    fn inotify_drain(inotify_fd: i32) -> i32 = "artery_sys_inotify_drain";
+    fn inotify_rm_watch(inotify_fd: i32, wd: i32) -> i32 = "artery_sys_inotify_rm_watch";
+
+    fn try_wait(pid: i32, @ptr mut out_status: [i32]) -> i32 = "artery_sys_try_wait";
+    fn kill(pid: i32, sig: i32) -> i32 = "artery_sys_kill";
+    fn setenv(key: std.ffi.CStr, val: std.ffi.CStr) -> i32 = "artery_sys_setenv";
+    fn sleep_ms(duration_ms: u32) = "artery_sys_sleep_ms";
+    fn flush_stdio() = "artery_sys_flush_stdio";
+}
+
+/// Poll event mask bits matching artery_sys_fd_poll.
+pub const POLL_IN: i32 = 1
+pub const POLL_OUT: i32 = 2
+pub const POLL_ERR: i32 = 4
+
+/// POSIX signals used by child shell supervision.
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+
+/// Helper: decode a NUL-terminated prefix from a fixed byte buffer.
+pub fn cbuf_to_str(buf: [u8]) -> str {
+    let end: u64 = loop (i: u64 = 0) {
+        if i >= buf.len() || buf[i] == 0 {
+            break i
+        }
+        continue(i + 1)
+    }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+/// Safe wrapper returning PeerCred for an AF_UNIX socket fd.
+pub fn query_peercred(fd: i32) -> Option<PeerCred> needs { ArterySys } {
+    let pid: [i32; 1] = [0]
+    let uid: [u32; 1] = [0]
+    let gid: [u32; 1] = [0]
+    let rc = ArterySys.peercred(fd, mut pid, mut uid, mut gid)
+    if rc == 0 {
+        .Some(PeerCred { pid: pid[0], uid: uid[0], gid: gid[0] })
+    } else {
+        .None
+    }
+}
+
+/// Safe wrapper creating a CLOEXEC AF_UNIX stream socket pair.
+pub fn create_socketpair() -> Result<FdPair, i32> needs { ArterySys } {
+    let fds: [i32; 2] = [-1, -1]
+    let rc = ArterySys.socketpair(mut fds)
+    if rc == 0 {
+        .Ok(FdPair { a: fds[0], b: fds[1] })
+    } else {
+        .Err(rc)
+    }
+}
+
+/// Safe wrapper resolving current process user name.
+pub fn get_current_user() -> Option<str> needs { ArterySys } {
+    let buf: [u8; 256] = [0; 256]
+    let n = ArterySys.current_user(mut buf, 256)
+    if n > 0 {
+        .Some(cbuf_to_str(buf[0..n.to_u64()]))
+    } else {
+        .None
+    }
+}
+
+/// Safe wrapper reading canonical /proc/<pid>/exe path.
+pub fn read_peer_exe(pid: i32) -> Option<str> needs { ArterySys } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = ArterySys.peer_exe(pid, mut buf, 4096)
+    if n > 0 {
+        .Some(cbuf_to_str(buf[0..n.to_u64()]))
+    } else {
+        .None
+    }
+}
+
+/// Safe wrapper reading canonical /proc/self/exe path.
+pub fn read_self_exe() -> Option<str> needs { ArterySys } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = ArterySys.self_exe(mut buf, 4096)
+    if n > 0 {
+        .Some(cbuf_to_str(buf[0..n.to_u64()]))
+    } else {
+        .None
+    }
+}
+
+/// Nonblocking waitpid helper returning (state, status): 0=running, 1=exited, 2=signaled, <0=errno.
+pub fn try_wait_child(pid: i32) -> (i32, i32) needs { ArterySys } {
+    let st: [i32; 1] = [0]
+    let rc = ArterySys.try_wait(pid, mut st)
+    (rc, st[0])
+}

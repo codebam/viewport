@@ -1,0 +1,117 @@
+/// SPDX-License-Identifier: MIT
+/// Geometry types for the Viewport IPC protocol: output-layout rectangles and
+/// output transforms. Ports `crates/viewport-ipc/src/geometry.rs`.
+namespace artery_ipc
+
+/// A rectangle in output-layout coordinates.
+@derive(Copy, std.Eq, std.Show)
+pub struct Box {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Constructs a rectangle in output-layout coordinates.
+pub fn Box.new(x: i32, y: i32, width: i32, height: i32) -> Box {
+    Box { x, y, width, height }
+}
+
+/// Returns true iff both dimensions are strictly positive.
+pub fn Box.is_valid(b: Box) -> bool {
+    b.width > 0 && b.height > 0
+}
+
+/// Writes `b` as a JSON object `{"x":..,"y":..,"width":..,"height":..}`.
+pub fn Box.write_json(b: Box, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("x", b.x.to_i64())
+    w.field_i64("y", b.y.to_i64())
+    w.field_i64("width", b.width.to_i64())
+    w.field_i64("height", b.height.to_i64())
+    w.end_object()
+}
+
+/// A rectangle whose fields are all optional on the wire so absence preserves
+/// the current value instead of collapsing to zero.
+@derive(Copy, std.Eq, std.Show)
+pub struct PartialBox {
+    pub x: Option<i32> = .None,
+    pub y: Option<i32> = .None,
+    pub width: Option<i32> = .None,
+    pub height: Option<i32> = .None,
+}
+
+/// Returns a `PartialBox` with all fields absent.
+pub fn PartialBox.empty() -> PartialBox {
+    PartialBox { x: .None, y: .None, width: .None, height: .None }
+}
+
+/// Fills absent fields from `current`.
+pub fn PartialBox.resolve(p: PartialBox, current: Box) -> Box {
+    let x: i32 = match p.x { .Some(v) => v, .None => current.x }
+    let y: i32 = match p.y { .Some(v) => v, .None => current.y }
+    let width: i32 = match p.width { .Some(v) => v, .None => current.width }
+    let height: i32 = match p.height { .Some(v) => v, .None => current.height }
+    Box { x, y, width, height }
+}
+
+/// Writes only present fields of `p` into an already-open JSON object.
+pub fn PartialBox.write_fields(p: PartialBox, mut w: std.json.Writer) {
+    if p.x is .Some(v) { w.field_i64("x", v.to_i64()) }
+    if p.y is .Some(v) { w.field_i64("y", v.to_i64()) }
+    if p.width is .Some(v) { w.field_i64("width", v.to_i64()) }
+    if p.height is .Some(v) { w.field_i64("height", v.to_i64()) }
+}
+
+/// Writes `p` as a JSON object omitting absent fields.
+pub fn PartialBox.write_json(p: PartialBox, mut w: std.json.Writer) {
+    w.begin_object()
+    p.write_fields(mut w)
+    w.end_object()
+}
+
+/// Output transform, matching the exact wire names from `transform_name()`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Transform {
+    Normal,
+    Rot90,
+    Rot180,
+    Rot270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+/// Returns the default `Transform` (`Normal`).
+pub fn Transform.default() -> Transform {
+    .Normal
+}
+
+/// Returns the exact wire string for `t`.
+pub fn Transform.wire_name(t: Transform) -> str {
+    match t {
+        .Normal => "normal",
+        .Rot90 => "90",
+        .Rot180 => "180",
+        .Rot270 => "270",
+        .Flipped => "flipped",
+        .Flipped90 => "flipped-90",
+        .Flipped180 => "flipped-180",
+        .Flipped270 => "flipped-270",
+    }
+}
+
+/// Parses a wire transform name into `Transform`.
+pub fn Transform.from_wire_name(name: str) -> Option<Transform> {
+    if name == "normal" { return .Some(.Normal) }
+    if name == "90" { return .Some(.Rot90) }
+    if name == "180" { return .Some(.Rot180) }
+    if name == "270" { return .Some(.Rot270) }
+    if name == "flipped" { return .Some(.Flipped) }
+    if name == "flipped-90" { return .Some(.Flipped90) }
+    if name == "flipped-180" { return .Some(.Flipped180) }
+    if name == "flipped-270" { return .Some(.Flipped270) }
+    .None
+}

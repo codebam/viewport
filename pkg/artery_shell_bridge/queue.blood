@@ -1,0 +1,178 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Bounded pre-load event queue (`512` messages AND `4 MiB` JSON bytes) with oldest-shedding,
+/// drop accounting, and `pop` + `requeue` delivery so failed mid-drain writes never lose tails.
+namespace artery.bridge;
+
+/// Default ceiling on queued compositor events.
+pub const DEFAULT_QUEUE_LIMIT: u64 = 512
+
+/// Default ceiling in bytes of JSON event text (4 MiB).
+pub const DEFAULT_QUEUE_BYTES: u64 = 4 * 1024 * 1024
+
+/// Bounded FIFO queue of serialized compositor events.
+///
+/// Enforces both message count (`limit`) and JSON byte budget (`bytes_limit`, 0 = no byte cap).
+/// A single event larger than `bytes_limit` is still admitted into an empty queue and only
+/// evicted by a later event, preventing starvation on large `session.restore` snapshots.
+@derive(Show)
+pub struct EventQueue {
+    priv items: Vec<str>
+    priv limit: u64
+    priv bytes: u64
+    priv bytes_limit: u64
+    priv dropped_count: u64
+}
+
+pub fn EventQueue.new(limit: u64) -> EventQueue {
+    EventQueue.with_limits(limit, DEFAULT_QUEUE_BYTES)
+}
+
+pub fn EventQueue.with_limits(limit: u64, bytes_limit: u64) -> EventQueue {
+    EventQueue {
+        items: []
+        limit
+        bytes: 0
+        bytes_limit
+        dropped_count: 0
+    }
+}
+
+pub fn EventQueue.with_default_limit() -> EventQueue {
+    EventQueue.new(DEFAULT_QUEUE_LIMIT)
+}
+
+priv fn EventQueue.over_bytes(q: EventQueue, size: u64) -> bool {
+    q.bytes_limit != 0 && q.bytes + size > q.bytes_limit
+}
+
+priv fn EventQueue.shed_oldest(mut q: EventQueue) -> bool {
+    if q.items.is_empty() {
+        return false
+    }
+    let old_len = q.items[0].len()
+    let kept: Vec<str> = []
+    for i in 1..q.items.len() {
+        kept.push(q.items[i].clone())
+    }
+    q.items = move kept
+    if q.bytes >= old_len {
+        q.bytes = q.bytes - old_len
+    } else {
+        q.bytes = 0
+    }
+    q.dropped_count = q.dropped_count + 1
+    true
+}
+
+priv fn EventQueue.shed_newest(mut q: EventQueue) -> bool {
+    if q.items.is_empty() {
+        return false
+    }
+    let last_idx = q.items.len() - 1
+    let old_len = q.items[last_idx].len()
+    let _ = q.items.pop() catch { std.NotFound {} => "" }
+    if q.bytes >= old_len {
+        q.bytes = q.bytes - old_len
+    } else {
+        q.bytes = 0
+    }
+    q.dropped_count = q.dropped_count + 1
+    true
+}
+
+/// Push one event, shedding oldest entries until under both count and byte caps.
+/// Returns `true` if at least one older event was dropped.
+pub fn EventQueue.push(mut q: EventQueue, item: str) -> bool {
+    if q.limit == 0 {
+        q.dropped_count = q.dropped_count + 1
+        return true
+    }
+    let size = item.len()
+    let did_drop = false
+    while !q.items.is_empty() && (q.items.len() >= q.limit || q.over_bytes(size)) {
+        if q.shed_oldest() {
+            did_drop = true
+        }
+    }
+    q.bytes = q.bytes + size
+    q.items.push(item.clone())
+    did_drop
+}
+
+/// Pop the oldest event in FIFO order. Pair with `requeue` if delivery fails.
+pub fn EventQueue.pop(mut q: EventQueue) -> Option<str> {
+    if q.items.is_empty() {
+        return .None
+    }
+    let first = q.items[0].clone()
+    let kept: Vec<str> = []
+    for i in 1..q.items.len() {
+        kept.push(q.items[i].clone())
+    }
+    q.items = move kept
+    let len = first.len()
+    if q.bytes >= len {
+        q.bytes = q.bytes - len
+    } else {
+        q.bytes = 0
+    }
+    .Some(move first)
+}
+
+/// Re-insert an undelivered event at the front of the queue so it keeps its place.
+/// If the queue filled while the event was out, sheds the newest arrival instead.
+pub fn EventQueue.requeue(mut q: EventQueue, item: str) {
+    if q.limit == 0 {
+        q.dropped_count = q.dropped_count + 1
+        return
+    }
+    let size = item.len()
+    while !q.items.is_empty() && (q.items.len() >= q.limit || q.over_bytes(size)) {
+        let _ = q.shed_newest()
+    }
+    let next: Vec<str> = [item.clone()]
+    for i in 0..q.items.len() {
+        next.push(q.items[i].clone())
+    }
+    q.bytes = q.bytes + size
+    q.items = move next
+}
+
+/// Return how many events were shed since the last `take_dropped` and reset to zero.
+pub fn EventQueue.take_dropped(mut q: EventQueue) -> u64 {
+    let n = q.dropped_count
+    q.dropped_count = 0
+    n
+}
+
+/// Return how many events have been shed without resetting the counter.
+pub fn EventQueue.dropped(q: EventQueue) -> u64 {
+    q.dropped_count
+}
+
+/// Drain all queued items in FIFO order (use only when delivery cannot fail mid-loop).
+pub fn EventQueue.drain_all(mut q: EventQueue) -> Vec<str> {
+    let out = q.items.clone()
+    q.items.clear()
+    q.bytes = 0
+    out
+}
+
+/// Drop all queued events without resetting the dropped counter.
+pub fn EventQueue.clear(mut q: EventQueue) {
+    q.items.clear()
+    q.bytes = 0
+}
+
+pub fn EventQueue.len(q: EventQueue) -> u64 {
+    q.items.len()
+}
+
+pub fn EventQueue.byte_len(q: EventQueue) -> u64 {
+    q.bytes
+}
+
+pub fn EventQueue.is_empty(q: EventQueue) -> bool {
+    q.items.is_empty()
+}

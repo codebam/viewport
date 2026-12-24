@@ -1,0 +1,36 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.cursor
+pub enum CursorStatus {
+    Default
+    Named(str)
+    Surface { surface_id: u64, hotspot_x: i32, hotspot_y: i32 }
+    Hidden
+}
+pub struct CursorState {
+    pub theme: str = "default"
+    pub size: u32 = 24
+    pub status: CursorStatus = .Default
+    pub tablet_status: Option<CursorStatus> = .None
+    pub hotspot_x: i32 = 0
+    pub hotspot_y: i32 = 0
+}
+
+pub fn CursorState.new() -> CursorState {
+    CursorState {}
+}
+
+pub fn CursorState.render_rect(r#self: CursorState, pointer_x: f64, pointer_y: f64) -> artery.state.views.Rect {
+    let sz = if r#self.size == 0 { 24 } else { r#self.size.to_i32() }
+    let hx: i32 = match r#self.status {
+        .Surface { hotspot_x, .. } => hotspot_x
+        _ => r#self.hotspot_x,
+    }
+    let hy: i32 = match r#self.status {
+        .Surface { hotspot_y, .. } => hotspot_y
+        _ => r#self.hotspot_y,
+    }
+    // i64 clamping prevents overflow when client passes i32::MIN hotspot.
+    let rx = artery.state.views.clamp_i32(pointer_x.round().to_i64() - hx.to_i64())
+    let ry = artery.state.views.clamp_i32(pointer_y.round().to_i64() - hy.to_i64())
+    artery.state.views.Rect { x: rx, y: ry, width: sz, height: sz }
+}

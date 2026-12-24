@@ -1,0 +1,55 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/surface_tree_stress.rs`.
+/// Covers deep and wide subsurface trees, cycle/depth guard (>64),
+/// large `WlRegion` operation/rect bounding, and blur rect clamping.
+namespace artery.tests
+
+test "subsurface tree enforces cycle prevention and depth cap at 64" {
+    let sc = vein.compositor.SubcompositorState.new()
+    let prev: u64 = 1000u64
+    for i in 0..64 {
+        let child = 1001u64 + i
+        let obj = 5000u64 + i
+        assert sc.add_subsurface(obj, child, prev)
+        prev = child
+    }
+    // Depth beyond 64 is rejected safely without infinite recursion.
+    assert !sc.add_subsurface(6000u64, 2000u64, prev)
+    // Self-cycle and ancestor cycle rejected.
+    assert sc.would_create_cycle(1000u64, 1000u64)
+    assert sc.would_create_cycle(1000u64, 1010u64)
+    assert !sc.add_subsurface(6001u64, 1000u64, 1010u64)
+}
+
+test "wide subsurface fan-out keeps z-order consistent on removal" {
+    let sc = vein.compositor.SubcompositorState.new()
+    for i in 0..40 {
+        let child = 2000u64 + i
+        let obj = 8000u64 + i
+        assert sc.add_subsurface(obj, child, 100u64)
+    }
+    let before = sc.children_z_order(100u64)
+    assert before.len() == 40
+    assert sc.place_above(8000u64, 2005u64)
+    sc.remove_subsurface_obj(8010u64)
+    let after = sc.children_z_order(100u64)
+    assert after.len() == 39
+}
+
+test "wl_region bounds large add/subtract bursts and blur rect clamping caps output" {
+    let reg = vein.compositor.WlRegion.new()
+    for i in 0..400 {
+        let x = i.to_i32()
+        reg.add(x, 0i32, 10i32, 10i32)
+    }
+    assert reg.rect_count() <= vein.compositor.MAX_REGION_RECTS
+    assert !reg.is_empty()
+
+    let raw: Vec<artery.state.views.Rect> = []
+    for i in 0..1200 {
+        raw.push(artery.state.views.Rect { x: (i % 100).to_i32(), y: 0, width: 50, height: 50 })
+    }
+    let bounds = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let clamped = artery.state.background_effect.clamp_blur_rects(raw.view_of(), bounds)
+    assert clamped.len() <= artery.state.background_effect.MAX_RESOLVED_RECTS
+}

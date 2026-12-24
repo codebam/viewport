@@ -1,0 +1,318 @@
+/// SPDX-License-Identifier: MIT
+/// Schema metadata for Viewport IPC `Request` and `Event` wire variants.
+/// Ports `crates/viewport-ipc/src/schema.rs` as explicit runtime metadata
+/// (no `include_str!` dependency on Rust source files).
+namespace artery_ipc
+
+/// One serialized field of a message payload with its declared type string.
+@derive(std.Eq, std.Show)
+pub struct DeclaredField {
+    pub name: str,
+    pub ty: str,
+}
+
+/// Wire name, variant identifier, and declared payload fields for one
+/// internally-tagged `Request` or `Event` variant.
+@derive(std.Eq, std.Show)
+pub struct VariantSchema {
+    pub wire_name: str,
+    pub ident: str,
+    pub fields: Vec<DeclaredField>,
+}
+
+priv fn df(name: str, ty: str) -> DeclaredField {
+    DeclaredField { name: name.clone(), ty: ty.clone() }
+}
+
+priv fn vs(wire_name: str, ident: str, move fields: Vec<DeclaredField>) -> VariantSchema {
+    VariantSchema { wire_name: wire_name.clone(), ident: ident.clone(), fields }
+}
+
+/// Returns schema metadata for all 115 `Request` variants.
+pub fn request_variants() -> Vec<VariantSchema> {
+    let out: Vec<VariantSchema> = []
+    out.push(vs("view.layout", "ViewLayout", move [
+        df("id", "u32"), df("x", "Option<i32>"), df("y", "Option<i32>"),
+        df("width", "Option<i32>"), df("height", "Option<i32>"),
+        df("scale", "Option<f64>"), df("clip", "Option<PartialBox>"),
+        df("frame", "Option<Box>"), df("floating", "bool"), df("square", "bool"),
+    ]))
+    out.push(vs("view.visible", "ViewVisible", move [df("id", "u32"), df("visible", "bool")]))
+    out.push(vs("view.fullscreen", "ViewFullscreen", move [df("id", "u32"), df("fullscreen", "bool")]))
+    out.push(vs("view.maximized", "ViewMaximized", move [df("id", "u32"), df("maximized", "bool")]))
+    out.push(vs("view.minimized", "ViewMinimized", move [df("id", "u32"), df("minimized", "bool")]))
+    out.push(vs("view.focus", "ViewFocus", move [df("id", "u32")]))
+    out.push(vs("view.close", "ViewClose", move [df("id", "u32")]))
+    out.push(vs("view.opacity", "ViewOpacity", move [df("id", "u32"), df("opacity", "f64")]))
+    out.push(vs("view.opacity_rule", "ViewOpacityRule", move [df("id", "u32"), df("opacity", "f64")]))
+    out.push(vs("view.capture", "ViewCapture", move [df("id", "u32"), df("capture", "bool")]))
+    out.push(vs("view.tearing", "ViewTearing", move [df("id", "u32"), df("tearing", "bool")]))
+    out.push(vs("view.blur", "ViewBlur", move [df("id", "u32"), df("blur", "bool")]))
+    out.push(vs("view.idle_inhibit", "ViewIdleInhibit", move [df("id", "u32"), df("inhibit", "bool")]))
+    out.push(vs("view.confine_pointer", "ViewConfinePointer", move [df("id", "u32"), df("confine", "bool")]))
+    out.push(vs("view.anr_resolve", "ViewAnrResolve", move [df("id", "u32"), df("action", "str")]))
+    out.push(vs("view.decorations", "ViewDecorations", move [df("id", "u32"), df("decorate", "Option<bool>")]))
+    out.push(vs("view.query", "ViewQuery", move [df("since", "Option<u64>")]))
+    out.push(vs("background.focus", "BackgroundFocus", move []))
+    out.push(vs("shell.focus", "ShellFocus", move []))
+    out.push(vs("screencast.rect", "ScreencastRect", move [
+        df("x", "i32"), df("y", "i32"), df("width", "i32"), df("height", "i32"),
+    ]))
+    out.push(vs("shell.overview", "ShellOverview", move [df("active", "bool")]))
+    out.push(vs("session.save", "SessionSave", move [df("state", "str")]))
+    out.push(vs("session.query", "SessionQuery", move []))
+    out.push(vs("session.lock.query", "SessionLockQuery", move []))
+    out.push(vs("session.lock", "SessionLock", move []))
+    out.push(vs("session.lock.drawn", "SessionLockDrawn", move [df("generation", "u64")]))
+    out.push(vs("session.unlock", "SessionUnlock", move [df("generation", "u64"), df("password", "Secret")]))
+    out.push(vs("notification.action", "NotificationAction", move [df("id", "u32"), df("action", "Option<str>")]))
+    out.push(vs("notification.dismiss", "NotificationDismiss", move [df("id", "u32")]))
+    out.push(vs("notification.expire", "NotificationExpire", move [df("id", "u32")]))
+    out.push(vs("notification.list", "NotificationList", move []))
+    out.push(vs("notification.forget", "NotificationForget", move [df("id", "Option<u32>")]))
+    out.push(vs("tray.activate", "TrayActivate", move [
+        df("id", "str"), df("button", "str"), df("x", "i32"), df("y", "i32"),
+    ]))
+    out.push(vs("clipboard.query", "ClipboardQuery", move []))
+    out.push(vs("clipboard.paste", "ClipboardPaste", move [df("id", "u32")]))
+    out.push(vs("clipboard.forget", "ClipboardForget", move [df("id", "Option<u32>")]))
+    out.push(vs("launcher.query", "LauncherQuery", move [df("filter", "Option<str>")]))
+    out.push(vs("launcher.launch", "LauncherLaunch", move [df("id", "u32"), df("generation", "u64")]))
+    out.push(vs("mpris.control", "MprisControl", move [df("action", "str")]))
+    out.push(vs("ai.login", "AiLogin", move [df("provider", "str")]))
+    out.push(vs("power.profile", "PowerProfile", move [df("profile", "str")]))
+    out.push(vs("power.action", "PowerAction", move [df("action", "str")]))
+    out.push(vs("osk.key", "OskKey", move [df("keysym", "u32"), df("pressed", "bool")]))
+    out.push(vs("network.scan", "NetworkScan", move [df("enabled", "Option<bool>")]))
+    out.push(vs("network.connect", "NetworkConnect", move [df("ssid", "str"), df("passphrase", "Option<str>")]))
+    out.push(vs("network.disconnect", "NetworkDisconnect", move []))
+    out.push(vs("network.radio", "NetworkRadio", move [df("enabled", "Option<bool>")]))
+    out.push(vs("bluetooth.power", "BluetoothPower", move [df("enabled", "Option<bool>")]))
+    out.push(vs("bluetooth.scan", "BluetoothScan", move [df("enabled", "Option<bool>")]))
+    out.push(vs("bluetooth.device", "BluetoothDevice", move [df("address", "str"), df("action", "str")]))
+    out.push(vs("tray.menu.click", "TrayMenuClick", move [df("id", "str"), df("item", "i32")]))
+    out.push(vs("tray.menu.closed", "TrayMenuClosed", move [df("id", "str")]))
+    out.push(vs("tray.menu.key", "TrayMenuKey", move [df("id", "str"), df("key", "str"), df("item", "Option<i32>")]))
+    out.push(vs("tray.scroll", "TrayScroll", move [df("id", "str"), df("delta", "i32"), df("orientation", "str")]))
+    out.push(vs("shell.overlay", "ShellOverlay", move [df("rects", "Vec<OverlayRect>")]))
+    out.push(vs("workspace.list", "WorkspaceList", move [df("workspaces", "Vec<Workspace>")]))
+    out.push(vs("output.configure", "OutputConfigure", move [
+        df("name", "str"), df("enabled", "Option<bool>"), df("mode", "Option<ModeRequest>"),
+        df("scale", "Option<f64>"), df("transform", "Option<Transform>"),
+        df("adaptive_sync", "Option<bool>"), df("vrr", "Option<VrrMode>"),
+        df("mirror", "Option<str>"), df("x", "Option<i32>"), df("y", "Option<i32>"),
+    ]))
+    out.push(vs("output.hdr", "OutputHdr", move [df("name", "Option<str>"), df("enabled", "Option<bool>")]))
+    out.push(vs("output.confirm", "OutputConfirm", move []))
+    out.push(vs("output.revert", "OutputRevert", move []))
+    out.push(vs("output.active", "OutputActive", move [df("name", "str")]))
+    out.push(vs("gesture.capture", "GestureCapture", move [df("gestures", "Vec<GestureCaptureSpec>")]))
+    out.push(vs("output.query", "OutputQuery", move []))
+    out.push(vs("output.test_add", "OutputTestAdd", move []))
+    out.push(vs("output.test_remove", "OutputTestRemove", move [df("name", "Option<str>")]))
+    out.push(vs("bind.add", "BindAdd", move [df("chord", "str"), df("action", "str")]))
+    out.push(vs("shell.command", "ShellCommand", move [df("command", "str"), df("args", "Vec<str>")]))
+    out.push(vs("shell.exec", "ShellExec", move [df("command", "str")]))
+    out.push(vs("status.refresh", "StatusRefresh", move []))
+    out.push(vs("status.volume", "StatusVolume", move [
+        df("target", "str"), df("delta", "Option<i32>"), df("mute", "bool"),
+    ]))
+    out.push(vs("input.pointer", "InputPointer", move [df("x", "f64"), df("y", "f64")]))
+    out.push(vs("input.button", "InputButton", move [df("button", "u32"), df("pressed", "bool")]))
+    out.push(vs("input.key", "InputKey", move [df("keycode", "u32"), df("pressed", "bool")]))
+    out.push(vs("input.scroll", "InputScroll", move [df("dx", "i32"), df("dy", "i32")]))
+    out.push(vs("quit", "Quit", move []))
+    out.push(vs("config.gaps", "ConfigGaps", move [
+        df("inner", "Option<i32>"), df("outer", "Option<i32>"), df("smart", "Option<bool>"),
+    ]))
+    out.push(vs("config.border", "ConfigBorder", move [
+        df("radius", "Option<i32>"), df("width", "Option<i32>"),
+        df("smart", "Option<bool>"), df("animated", "Option<bool>"),
+    ]))
+    out.push(vs("config.wallpaper", "ConfigWallpaper", move [df("path", "Option<str>"), df("mode", "Option<str>")]))
+    out.push(vs("config.wallpaper_options", "ConfigWallpaperOptions", move [df("options", "Option<Value>")]))
+    out.push(vs("config.dark_mode", "ConfigDarkMode", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.game_mode", "ConfigGameMode", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.cursor", "ConfigCursor", move [
+        df("hide_after_ms", "Option<i64>"), df("hide_on_key_press", "Option<bool>"),
+        df("hide_on_touch", "Option<bool>"), df("theme", "Option<str>"), df("size", "Option<u32>"),
+        df("follow_mouse", "Option<bool>"), df("follow_mouse_threshold", "Option<f64>"),
+        df("follow_mouse_shrink", "Option<f64>"), df("no_warps", "Option<bool>"),
+        df("warp_on_change_workspace", "Option<u8>"),
+    ]))
+    out.push(vs("config.motion", "ConfigMotion", move [
+        df("enabled", "Option<bool>"), df("duration", "Option<f64>"),
+        df("slow", "Option<f64>"), df("ease", "Option<str>"),
+    ]))
+    out.push(vs("config.group", "ConfigGroup", move [df("auto_group", "Option<bool>")]))
+    out.push(vs("config.clock", "ConfigClock", move [
+        df("locale", "Option<str>"), df("hour12", "Option<bool>"), df("format", "Option<str>"),
+    ]))
+    out.push(vs("config.bar", "ConfigBar", move [df("mode", "Option<str>")]))
+    out.push(vs("config.bar_blur", "ConfigBarBlur", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.bar_widgets", "ConfigBarWidgets", move [df("widgets", "Option<Value>")]))
+    out.push(vs("config.bar_items", "ConfigBarItems", move [df("items", "Option<Value>")]))
+    out.push(vs("config.logo", "ConfigLogo", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.tutorial", "ConfigTutorial", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.tiling_mode", "ConfigTilingMode", move [df("mode", "Option<str>")]))
+    out.push(vs("config.layout", "ConfigLayout", move [df("layout", "Option<str>")]))
+    out.push(vs("config.layout_extensions", "ConfigLayoutExtensions", move [df("extensions", "Option<Vec<LayoutExtension>>")]))
+    out.push(vs("config.focus_crosses_outputs", "ConfigFocusCrossesOutputs", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.osk", "ConfigOsk", move [df("mode", "Option<str>")]))
+    out.push(vs("config.tray", "ConfigTray", move [df("enabled", "Option<bool>")]))
+    out.push(vs("config.clipboard_history", "ConfigClipboardHistory", move [df("limit", "Option<u64>")]))
+    out.push(vs("config.icon_theme", "ConfigIconTheme", move [df("theme", "Option<str>")]))
+    out.push(vs("config.theme", "ConfigTheme", move [df("value", "Option<Value>")]))
+    out.push(vs("config.rules", "ConfigRules", move [df("value", "Option<Value>")]))
+    out.push(vs("config.layer_rules", "ConfigLayerRules", move [df("rules", "Option<Value>")]))
+    out.push(vs("config.decorations", "ConfigDecorations", move [df("mode", "Option<str>")]))
+    out.push(vs("config.workspaces", "ConfigWorkspaces", move [df("rules", "Option<Value>")]))
+    out.push(vs("config.opacity", "ConfigOpacity", move [
+        df("active", "Option<f64>"), df("inactive", "Option<f64>"), df("fullscreen", "Option<f64>"),
+    ]))
+    out.push(vs("config.idle", "ConfigIdle", move [
+        df("lock_after", "Option<i64>"), df("blank_after", "Option<i64>"),
+        df("lock_delay", "Option<i64>"), df("lock_command", "Option<str>"),
+        df("dim_after", "Option<i64>"), df("dim_floor", "Option<f64>"),
+    ]))
+    out.push(vs("config.lid", "ConfigLid", move [df("action", "Option<str>")]))
+    out.push(vs("config.keyboard", "ConfigKeyboard", move [
+        df("layout", "Option<str>"), df("variant", "Option<str>"),
+        df("options", "Option<str>"), df("rules", "Option<str>"), df("model", "Option<str>"),
+        df("repeat_rate", "Option<i32>"), df("repeat_delay", "Option<i32>"),
+    ]))
+    out.push(vs("config.input", "ConfigInput", move [
+        df("device", "Option<str>"), df("tap", "Option<bool>"), df("tap_drag", "Option<bool>"),
+        df("natural_scroll", "Option<bool>"), df("left_handed", "Option<bool>"),
+        df("middle_emulation", "Option<bool>"), df("disable_while_typing", "Option<bool>"),
+        df("accel_speed", "Option<f64>"), df("accel_profile", "Option<str>"),
+        df("click_method", "Option<str>"), df("scroll_method", "Option<str>"),
+        df("scroll_factor", "Option<f64>"), df("emulate_discrete_scroll", "Option<bool>"),
+        df("scroll_button", "Option<u32>"), df("scroll_button_lock", "Option<bool>"),
+        df("drag_3fg", "Option<bool>"),
+    ]))
+    out.push(vs("config.notifications", "ConfigNotifications", move [
+        df("sound_file", "Option<str>"), df("sound_name", "Option<str>"),
+        df("history", "Option<u64>"), df("dnd", "Option<bool>"),
+    ]))
+    out.push(vs("config.magnify", "ConfigMagnify", move [df("step", "Option<f64>"), df("max", "Option<f64>")]))
+    out.push(vs("config.save", "ConfigSave", move []))
+    out.push(vs("extensions.query", "ExtensionsQuery", move []))
+    out.push(vs("extensions.reload", "ExtensionsReload", move [df("id", "Option<str>")]))
+    out.push(vs("config.extensions", "ConfigExtensions", move [
+        df("enabled", "Option<bool>"), df("hot_reload", "Option<bool>"),
+        df("enable", "Option<Vec<str>>"), df("disable", "Option<Vec<str>>"),
+    ]))
+    out
+}
+
+/// Returns schema metadata for all 48 `Event` variants.
+pub fn event_variants() -> Vec<VariantSchema> {
+    let out: Vec<VariantSchema> = []
+    out.push(vs("view.added", "ViewAdded", move [
+        df("id", "u32"), df("title", "str"), df("app_id", "str"), df("tag", "Option<str>"),
+        df("output", "str"), df("min_width", "i32"), df("min_height", "i32"),
+        df("replay", "bool"), df("xwayland", "bool"), df("content", "str"),
+        df("floating", "bool"), df("minimized", "bool"), df("parent", "Option<u32>"),
+        df("ancestors", "Vec<u32>"), df("width", "i32"), df("height", "i32"),
+        df("rect", "Option<Box>"), df("pid", "Option<u32>"),
+    ]))
+    out.push(vs("view.removed", "ViewRemoved", move [df("id", "u32")]))
+    out.push(vs("view.anr", "ViewAnr", move [df("id", "u32"), df("app_id", "str"), df("title", "str")]))
+    out.push(vs("view.anr_resolved", "ViewAnrResolved", move [df("id", "u32")]))
+    out.push(vs("view.props", "ViewProps", move [
+        df("id", "u32"), df("title", "str"), df("app_id", "str"),
+        df("tag", "Option<str>"), df("icon", "Option<str>"), df("content", "str"),
+    ]))
+    out.push(vs("view.parent", "ViewParent", move [df("id", "u32"), df("parent", "Option<u32>")]))
+    out.push(vs("view.configured", "ViewConfigured", move [df("id", "u32"), df("width", "i32"), df("height", "i32")]))
+    out.push(vs("view.focused", "ViewFocused", move [df("id", "u32")]))
+    out.push(vs("viewport.snapshot.complete", "SnapshotComplete", move [
+        df("seq", "u64"), df("focused", "u32"), df("full", "bool"),
+    ]))
+    out.push(vs("workspace.request", "WorkspaceRequest", move [
+        df("action", "str"), df("id", "Option<str>"), df("name", "Option<str>"), df("output", "Option<str>"),
+    ]))
+    out.push(vs("config", "Config", move [
+        df("layout", "str"), df("logo", "bool"), df("tutorial", "bool"),
+        df("bar_blur", "bool"), df("focus_crosses_outputs", "bool"),
+        df("osk", "str"), df("dark_mode", "bool"), df("game_mode", "bool"),
+        df("lock_transparent", "bool"),
+    ]))
+    out.push(vs("config.saved", "ConfigSaved", move [df("path", "str")]))
+    out.push(vs("modifiers", "Modifiers", move [df("logo", "bool")]))
+    out.push(vs("session.restore", "SessionRestore", move [df("state", "str")]))
+    out.push(vs("session.lock.state", "SessionLockState", move [df("locked", "bool")]))
+    out.push(vs("session.lock", "SessionLock", move [df("generation", "u64"), df("can_authenticate", "bool")]))
+    out.push(vs("session.lock.error", "SessionLockError", move [df("generation", "u64"), df("message", "str")]))
+    out.push(vs("session.unlock", "SessionUnlock", move []))
+    out.push(vs("notification.add", "NotificationAdd", move [
+        df("id", "u32"), df("app_name", "str"), df("icon", "str"), df("summary", "str"),
+        df("body", "str"), df("urgency", "u8"), df("timeout", "i32"),
+        df("actions", "Vec<NotificationAction>"), df("at", "u64"),
+    ]))
+    out.push(vs("notification.close", "NotificationClose", move [df("id", "u32")]))
+    out.push(vs("notification.history", "NotificationHistory", move [df("entries", "Vec<Notification>")]))
+    out.push(vs("tray.update", "TrayUpdate", move [df("items", "Vec<TrayItem>")]))
+    out.push(vs("tray.menu", "TrayMenu", move [
+        df("id", "str"), df("x", "i32"), df("y", "i32"), df("items", "Vec<TrayMenuItem>"),
+    ]))
+    out.push(vs("tray.menu.closed", "TrayMenuClosed", move [df("id", "str")]))
+    out.push(vs("clipboard.history", "ClipboardHistory", move [df("entries", "Vec<ClipboardEntry>")]))
+    out.push(vs("launcher.list", "LauncherList", move [df("generation", "u64"), df("apps", "Vec<LauncherApp>")]))
+    out.push(vs("mpris.update", "MprisUpdate", move [df("player", "Option<MprisPlayer>")]))
+    out.push(vs("power.update", "PowerUpdate", move [
+        df("batteries", "Vec<PowerBattery>"), df("on_battery", "bool"),
+        df("lid_closed", "bool"), df("profile", "Option<str>"), df("profiles", "Vec<str>"),
+    ]))
+    out.push(vs("osk.wanted", "OskWanted", move [df("wanted", "bool")]))
+    out.push(vs("network.update", "NetworkUpdate", move [
+        df("available", "bool"), df("wireless", "bool"), df("enabled", "bool"),
+        df("scanning", "bool"), df("state", "str"), df("wired", "bool"),
+        df("ssid", "Option<str>"), df("access_points", "Vec<AccessPoint>"),
+        df("error", "Option<str>"),
+    ]))
+    out.push(vs("bluetooth.update", "BluetoothUpdate", move [
+        df("available", "bool"), df("powered", "bool"), df("discovering", "bool"),
+        df("adapter", "str"), df("devices", "Vec<BluetoothDevice>"),
+        df("error", "Option<str>"),
+    ]))
+    out.push(vs("status.update", "StatusUpdate", move [
+        df("cpu", "f64"), df("memory", "f64"), df("load", "f64"),
+        df("net_rx", "f64"), df("net_tx", "f64"),
+        df("disk_free", "f64"), df("disk_total", "f64"),
+        df("mounts", "Vec<MountUsage>"), df("volume", "f64"), df("muted", "bool"),
+        df("mic_volume", "f64"), df("mic_muted", "bool"),
+        df("brightness", "f64"), df("osd", "Option<StatusOsd>"),
+    ]))
+    out.push(vs("ai.usage", "AiUsage", move [df("usage", "Vec<AiUsage>")]))
+    out.push(vs("ai.auth", "AiAuth", move [
+        df("provider", "str"), df("state", "str"),
+        df("url", "Option<str>"), df("code", "Option<str>"), df("message", "Option<str>"),
+    ]))
+    out.push(vs("output.layout", "OutputLayout", move [df("outputs", "Vec<OutputInfo>")]))
+    out.push(vs("shell.command", "ShellCommand", move [df("command", "str"), df("args", "Vec<str>")]))
+    out.push(vs("gesture.begin", "GestureBegin", move [df("kind", "GestureKind"), df("fingers", "u32")]))
+    out.push(vs("gesture.update", "GestureUpdate", move [
+        df("kind", "GestureKind"), df("dx", "f64"), df("dy", "f64"),
+        df("scale", "Option<f64>"), df("rotation", "Option<f64>"),
+    ]))
+    out.push(vs("gesture.end", "GestureEnd", move [df("kind", "GestureKind"), df("cancelled", "bool")]))
+    out.push(vs("screencast.pick", "ScreencastPick", move [
+        df("id", "u32"), df("sources", "Vec<CastSource>"), df("selected", "u32"),
+        df("devices", "Vec<str>"), df("purpose", "str"),
+    ]))
+    out.push(vs("screencast.pick.done", "ScreencastPickDone", move [df("id", "u32")]))
+    out.push(vs("screencast.active", "ScreencastActive", move [df("active", "bool")]))
+    out.push(vs("shortcuts.pick", "ShortcutsPick", move [
+        df("id", "u32"), df("app", "str"), df("shortcuts", "Vec<ShortcutRow>"),
+    ]))
+    out.push(vs("shortcuts.pick.done", "ShortcutsPickDone", move [df("id", "u32")]))
+    out.push(vs("shell.reload", "ShellReload", move []))
+    out.push(vs("extensions.list", "ExtensionsList", move [df("extensions", "Vec<ShellExtension>")]))
+    out.push(vs("extensions.changed", "ExtensionsChanged", move [
+        df("extensions", "Vec<ShellExtension>"), df("changed", "Vec<str>"), df("removed", "Vec<str>"),
+    ]))
+    out.push(vs("error", "Error", move [df("context", "str"), df("message", "str")]))
+    out
+}

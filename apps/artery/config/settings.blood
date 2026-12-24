@@ -1,0 +1,115 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.config.settings
+
+/// Runtime overlay persisted in `settings.json` beside `config.json`.
+/// Applied cleanly on top of the bootstrap config (`settings.apply`).
+pub struct SettingsOverlay {
+    pub layout: Option<str> = .None
+    pub adaptive_sync: Option<bool> = .None
+    pub cm_auto_hdr: Option<bool> = .None
+    pub enable_anr_dialog: Option<bool> = .None
+    pub wallpaper: Option<str> = .None
+    pub wallpaper_mode: Option<str> = .None
+    pub cursor_theme: Option<str> = .None
+    pub cursor_size: Option<u32> = .None
+    pub corner_radius: Option<i32> = .None
+    pub lid_action: Option<str> = .None
+    pub kb_layout: Option<str> = .None
+    pub kb_variant: Option<str> = .None
+    pub kb_repeat_rate: Option<i32> = .None
+    pub kb_repeat_delay: Option<i32> = .None
+    pub idle_blank_after: Option<u64> = .None
+    pub idle_lock_after: Option<u64> = .None
+    pub idle_lock_delay: Option<u64> = .None
+    pub motion_enabled: Option<bool> = .None
+    pub motion_duration_ms: Option<f64> = .None
+}
+
+priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let b = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(b)
+}
+
+priv fn opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_f64() catch { std.json.Bad { .. } => return .None }
+    if v.is_nan() { .None } else { .Some(v) }
+}
+
+/// Parse a `settings.json` patch object.
+pub fn parse_overlay(json_text: str) -> Result<SettingsOverlay, str> {
+    let raw = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let ov: SettingsOverlay = SettingsOverlay {}
+    ov.layout = opt_str(root, "layout")
+    ov.adaptive_sync = opt_bool(root, "adaptive_sync")
+    ov.cm_auto_hdr = opt_bool(root, "cm_auto_hdr")
+    ov.enable_anr_dialog = opt_bool(root, "enable_anr_dialog")
+    ov.wallpaper = opt_str(root, "wallpaper")
+    ov.wallpaper_mode = opt_str(root, "wallpaper_mode")
+    ov.cursor_theme = opt_str(root, "cursor_theme")
+    if opt_u64(root, "cursor_size") is .Some(cs) { ov.cursor_size = .Some(cs.to_u32()) }
+    if opt_u64(root, "corner_radius") is .Some(cr) { ov.corner_radius = .Some(cr.to_i32()) }
+    ov.lid_action = opt_str(root, "lid_action")
+    if (try { Option<std.json.Cursor>.Some(root.field("keyboard")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(kb) {
+        ov.kb_layout = opt_str(kb, "layout")
+        ov.kb_variant = opt_str(kb, "variant")
+        if opt_u64(kb, "repeat_rate") is .Some(rr) { ov.kb_repeat_rate = .Some(rr.to_i32()) }
+        if opt_u64(kb, "repeat_delay") is .Some(rd) { ov.kb_repeat_delay = .Some(rd.to_i32()) }
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("idle")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(idle) {
+        ov.idle_blank_after = opt_u64(idle, "blank_after")
+        ov.idle_lock_after = opt_u64(idle, "lock_after")
+        ov.idle_lock_delay = opt_u64(idle, "lock_delay")
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("motion")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(m) {
+        ov.motion_enabled = opt_bool(m, "enabled")
+        ov.motion_duration_ms = opt_f64(m, "duration")
+    }
+    .Ok(ov)
+}
+
+/// Load a `settings.json` overlay from disk.
+pub fn load_overlay(path: str) -> Result<SettingsOverlay, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read $path")
+        std.Malformed { .. } => return .Err("$path is not valid UTF-8")
+    }
+    parse_overlay(text)
+}
+
+/// Merge an overlay patch into `ConfigFile` (only present fields overwrite).
+pub fn apply_overlay(mut cfg: artery.config.ConfigFile, ov: SettingsOverlay) {
+    if ov.layout is .Some(v) { cfg.layout = .Some(v.clone()) }
+    if ov.adaptive_sync is .Some(v) { cfg.adaptive_sync = .Some(v) }
+    if ov.cm_auto_hdr is .Some(v) { cfg.cm_auto_hdr = .Some(v) }
+    if ov.enable_anr_dialog is .Some(v) { cfg.enable_anr_dialog = .Some(v) }
+    if ov.wallpaper is .Some(v) { cfg.wallpaper = .Some(v.clone()) }
+    if ov.wallpaper_mode is .Some(v) { cfg.wallpaper_mode = .Some(v.clone()) }
+    if ov.cursor_theme is .Some(v) { cfg.cursor_theme = .Some(v.clone()) }
+    if ov.cursor_size is .Some(v) { cfg.cursor_size = .Some(v) }
+    if ov.corner_radius is .Some(v) { cfg.corner_radius = .Some(v) }
+    if ov.lid_action is .Some(v) { cfg.lid_action = .Some(v.clone()) }
+    if ov.kb_layout is .Some(v) { cfg.keyboard.layout = .Some(v.clone()) }
+    if ov.kb_variant is .Some(v) { cfg.keyboard.variant = .Some(v.clone()) }
+    if ov.kb_repeat_rate is .Some(v) { cfg.keyboard.repeat_rate = .Some(v) }
+    if ov.kb_repeat_delay is .Some(v) { cfg.keyboard.repeat_delay = .Some(v) }
+    if ov.idle_blank_after is .Some(v) { cfg.idle.blank_after = .Some(v) }
+    if ov.idle_lock_after is .Some(v) { cfg.idle.lock_after = .Some(v) }
+    if ov.idle_lock_delay is .Some(v) { cfg.idle.lock_delay = .Some(v) }
+    if ov.motion_enabled is .Some(v) { cfg.motion.enabled = .Some(v) }
+    if ov.motion_duration_ms is .Some(v) { cfg.motion.duration_ms = .Some(v) }
+}

@@ -1,0 +1,684 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Engine-neutral DevTools (CDP) session state machine shared by Chromium and CEF shells.
+///
+/// Handles target discovery, bounded `Target.attachToTarget` / `Target.getTargets` retries,
+/// duplicate attach detachment, pre-load event queueing, deferred reloads, stale-guard recovery,
+/// `document.readyState` probing, and `Loss` obligation tracking.
+namespace artery.bridge;
+
+pub const MAX_UNANSWERED: u64 = 64
+pub const ATTACH_ATTEMPTS: u32 = 4
+pub const GET_TARGETS_ATTEMPTS: u32 = 4
+
+priv const UNATTRIBUTED: str = "an unknown command"
+
+/// Recovery obligations left when a DevTools transport drops a message under load.
+@derive(Copy, Eq, Show)
+pub struct Loss {
+    priv bits_val: u8
+}
+
+pub const LOSS_NOTHING: Loss = Loss { bits_val: 0 }
+pub const LOSS_FRAME_STATE: Loss = Loss { bits_val: 1 }
+pub const LOSS_LOAD_EVENT: Loss = Loss { bits_val: 2 }
+pub const LOSS_CONTEXT: Loss = Loss { bits_val: 4 }
+pub const LOSS_DETACH: Loss = Loss { bits_val: 8 }
+pub const LOSS_PAGE_ANNOUNCEMENT: Loss = Loss { bits_val: 16 }
+pub const LOSS_REPLY: Loss = Loss { bits_val: 32 }
+
+pub fn Loss.from_bits(bits: u8) -> Loss {
+    Loss { bits_val: bits }
+}
+
+pub fn Loss.bits(l: Loss) -> u8 {
+    l.bits_val
+}
+
+pub fn Loss.is_nothing(l: Loss) -> bool {
+    l.bits_val == 0
+}
+
+pub fn Loss.contains(l: Loss, other: Loss) -> bool {
+    (l.bits_val & other.bits_val) == other.bits_val
+}
+
+pub fn Loss.union(l: Loss, other: Loss) -> Loss {
+    Loss { bits_val: l.bits_val | other.bits_val }
+}
+
+/// Output actions emitted by one step of `CdpSession`.
+/// Kept as plain value vectors so the state machine is 100% pure and testable.
+@derive(Eq, Show)
+pub struct CdpActions {
+    pub commands: Vec<str>
+    pub outbound: Vec<str>
+    pub warnings: Vec<str>
+}
+
+pub fn CdpActions.new() -> CdpActions {
+    CdpActions { commands: [], outbound: [], warnings: [] }
+}
+
+@derive(Eq, Show)
+priv struct SentCommand {
+    id: i64
+    method: str
+}
+
+@derive(Eq, Show)
+priv struct Commands {
+    next_id: i64
+    unanswered: Vec<SentCommand>
+}
+
+priv fn Commands.new() -> Commands {
+    Commands { next_id: 1, unanswered: [] }
+}
+
+priv fn Commands.take(mut c: Commands, method: str) -> i64 {
+    let id = c.next_id
+    c.next_id = c.next_id + 1
+    c.unanswered.push(SentCommand { id, method: method.clone() })
+    if c.unanswered.len() > MAX_UNANSWERED {
+        let kept: Vec<SentCommand> = []
+        for i in 1..c.unanswered.len() {
+            kept.push(c.unanswered[i].clone())
+        }
+        c.unanswered = move kept
+    }
+    id
+}
+
+priv fn Commands.answered(mut c: Commands, id: i64) -> Option<str> {
+    let found: Option<str> = .None
+    let kept: Vec<SentCommand> = []
+    for i in 0..c.unanswered.len() {
+        if c.unanswered[i].id == id && found.is_none() {
+            found = .Some(c.unanswered[i].method.clone())
+        } else {
+            kept.push(c.unanswered[i].clone())
+        }
+    }
+    c.unanswered = move kept
+    found
+}
+
+@derive(Eq, Show)
+priv struct AttachState {
+    id: i64
+    target: str
+    attempts: u32
+}
+
+@derive(Eq, Show)
+priv struct GetTargetsState {
+    id: i64
+    attempts: u32
+}
+
+priv fn page_target_from_created(json: str) -> Option<str> {
+    if json_method(json) != .Some("Target.targetCreated") {
+        return .None
+    }
+    let p_type: Vec<str> = ["params", "targetInfo", "type"]
+    let p_id: Vec<str> = ["params", "targetInfo", "targetId"]
+    if json_path_str(json, p_type.view_of()) == .Some("page") {
+        return json_path_str(json, p_id.view_of())
+    }
+    .None
+}
+
+priv fn page_target_from_list(json: str) -> Option<str> {
+    let p: Vec<str> = ["result", "targetInfos"]
+    let .Some(cur) = json_cursor_at(json, p.view_of()) else { return .None }
+    let elem = cur
+    while true {
+        let next = elem.next_elem() catch { std.json.Bad { .. } => return .None }
+        let .Some(item) = next else { break }
+        let t = item.opt_str("type") catch { std.json.Bad { .. } => .None }
+        if t == .Some("page") {
+            let tid = item.opt_str("targetId") catch { std.json.Bad { .. } => .None }
+            if tid.is_some() {
+                return tid
+            }
+        }
+    }
+    .None
+}
+
+pub fn page_target(json: str) -> Option<str> {
+    match page_target_from_created(json) {
+        .Some(id) => .Some(id)
+        .None => page_target_from_list(json)
+    }
+}
+
+priv fn attached_session(json: str) -> Option<str> {
+    let p: Vec<str> = ["result", "sessionId"]
+    json_path_str(json, p.view_of())
+}
+
+priv fn detached_session(json: str) -> Option<(str, Option<str>)> {
+    if json_method(json) != .Some("Target.detachedFromTarget") {
+        return .None
+    }
+    let p_sid: Vec<str> = ["params", "sessionId"]
+    let p_tid: Vec<str> = ["params", "targetId"]
+    let .Some(sid) = json_path_str(json, p_sid.view_of()) else { return .None }
+    .Some((sid, json_path_str(json, p_tid.view_of())))
+}
+
+priv fn binding_called(json: str) -> Option<(str, i64)> {
+    if json_method(json) != .Some("Runtime.bindingCalled") {
+        return .None
+    }
+    let p_name: Vec<str> = ["params", "name"]
+    let p_payload: Vec<str> = ["params", "payload"]
+    let p_ctx: Vec<str> = ["params", "executionContextId"]
+    if json_path_str(json, p_name.view_of()) != .Some(artery_ipc.BINDING) {
+        return .None
+    }
+    let .Some(payload) = json_path_str(json, p_payload.view_of()) else { return .None }
+    let .Some(ctx_id) = json_path_i64(json, p_ctx.view_of()) else { return .None }
+    .Some((payload, ctx_id))
+}
+
+priv fn ready_state_missed_bridge(json: str) -> bool {
+    let p: Vec<str> = ["result", "result", "value"]
+    match json_path_str(json, p.view_of()) {
+        .Some("interactive") => true
+        .Some("complete") => true
+        _ => false
+    }
+}
+
+priv fn is_reply(json: str) -> bool {
+    json_id(json).is_some() && (json_has_field(json, "result") || json_has_field(json, "error"))
+}
+
+/// Classify what recovery obligations dropping a DevTools message leaves behind.
+pub fn loss_of(json: str) -> Loss {
+    match json_method(json) {
+        .Some("Page.loadEventFired") => return LOSS_LOAD_EVENT
+        .Some("Runtime.executionContextCreated") => return LOSS_CONTEXT
+        .Some("Target.detachedFromTarget") => return LOSS_DETACH
+        .Some("Target.targetCreated") => {
+            return if page_target(json).is_some() { LOSS_PAGE_ANNOUNCEMENT } else { LOSS_NOTHING }
+        }
+        _ => ()
+    }
+    if is_guard_critical(json) {
+        return LOSS_FRAME_STATE
+    }
+    if is_reply(json) {
+        return LOSS_REPLY
+    }
+    LOSS_NOTHING
+}
+
+priv fn json_escape_str(text: str) -> str {
+    artery_ipc.string_literal(text)
+}
+
+priv fn make_target_cmd(id: i64, method: str, params_json: str) -> str {
+    let m = json_escape_str(method)
+    "{\"id\":$id,\"method\":$m,\"params\":$params_json}"
+}
+
+priv fn make_session_cmd(id: i64, session: str, method: str, params_json: str) -> str {
+    let s = json_escape_str(session)
+    let m = json_escape_str(method)
+    "{\"id\":$id,\"sessionId\":$s,\"method\":$m,\"params\":$params_json}"
+}
+
+/// Full engine-neutral CDP session state machine.
+pub struct CdpSession {
+    pub doc: DocumentGuard
+    priv warned_event_drop: bool
+    priv warned_page_drop: bool
+    priv session: Option<str>
+    priv attach: Option<AttachState>
+    priv get_targets: Option<GetTargetsState>
+    priv exhausted: bool
+    priv ready_probe: Option<i64>
+    priv ready: bool
+    priv queued: EventQueue
+    priv pending_reload: bool
+    priv waiting_for_url: bool
+    priv commands: Commands
+    priv refused: Vec<str>
+}
+
+pub fn CdpSession.new() -> CdpSession {
+    CdpSession {
+        doc: DocumentGuard.new()
+        warned_event_drop: false
+        warned_page_drop: false
+        session: .None
+        attach: .None
+        get_targets: .None
+        exhausted: false
+        ready_probe: .None
+        ready: false
+        queued: EventQueue.with_default_limit()
+        pending_reload: false
+        waiting_for_url: false
+        commands: Commands.new()
+        refused: []
+    }
+}
+
+pub fn CdpSession.is_ready(s: CdpSession) -> bool {
+    s.ready
+}
+
+pub fn CdpSession.attach_exhausted(s: CdpSession) -> bool {
+    s.exhausted
+}
+
+pub fn CdpSession.queued_dropped(s: CdpSession) -> u64 {
+    s.queued.dropped()
+}
+
+pub fn CdpSession.queued_len(s: CdpSession) -> u64 {
+    s.queued.len()
+}
+
+pub fn CdpSession.session_id(s: CdpSession) -> Option<str> {
+    s.session.clone()
+}
+
+/// Ask the browser to announce target creation events.
+pub fn CdpSession.start(mut s: CdpSession, mut actions: CdpActions) {
+    let id = s.commands.take("Target.setDiscoverTargets")
+    actions.commands.push(make_target_cmd(id, "Target.setDiscoverTargets", "{\"discover\":true}"))
+}
+
+/// Reset session state on pipe/transport loss while preserving queued compositor events.
+pub fn CdpSession.handle_disconnect(mut s: CdpSession) {
+    s.session = .None
+    s.attach = .None
+    s.get_targets = .None
+    s.ready_probe = Option<i64>.None
+    s.exhausted = false
+    s.ready = false
+    s.waiting_for_url = true
+    s.doc.guard.forget_url()
+    s.doc.gate.reload_requested()
+}
+
+priv fn CdpSession.attach_to(mut s: CdpSession, mut actions: CdpActions, target: str, attempts: u32) {
+    let id = s.commands.take("Target.attachToTarget")
+    let t = json_escape_str(target)
+    actions.commands.push(make_target_cmd(id, "Target.attachToTarget", "{\"targetId\":$t,\"flatten\":true}"))
+    s.exhausted = false
+    s.attach = .Some(AttachState { id, target: target.clone(), attempts })
+}
+
+priv fn CdpSession.ask_for_targets(mut s: CdpSession, mut actions: CdpActions, attempts: u32) {
+    let id = s.commands.take("Target.getTargets")
+    actions.commands.push(make_target_cmd(id, "Target.getTargets", "{}"))
+    s.get_targets = .Some(GetTargetsState { id, attempts })
+}
+
+priv fn CdpSession.attach_again(mut s: CdpSession, mut actions: CdpActions) {
+    let .Some(att) = s.attach.clone() else { return }
+    s.attach = .None
+    if att.attempts >= ATTACH_ATTEMPTS {
+        s.exhausted = true
+        actions.warnings.push("the browser would not attach to the page in ${att.attempts} tries")
+        return
+    }
+    let next_attempt = att.attempts + 1
+    actions.warnings.push("retrying Target.attachToTarget ($next_attempt/$ATTACH_ATTEMPTS)")
+    s.attach_to(mut actions, att.target, next_attempt)
+}
+
+priv fn CdpSession.ask_for_targets_again(mut s: CdpSession, mut actions: CdpActions) {
+    if s.session.is_some() || s.attach.is_some() {
+        return
+    }
+    let .Some(ask) = s.get_targets.clone() else { return }
+    s.get_targets = .None
+    if ask.attempts >= GET_TARGETS_ATTEMPTS {
+        s.exhausted = true
+        actions.warnings.push("the browser would not list its targets in ${ask.attempts} tries")
+        return
+    }
+    let next_attempt = ask.attempts + 1
+    actions.warnings.push("retrying Target.getTargets ($next_attempt/$GET_TARGETS_ATTEMPTS)")
+    s.ask_for_targets(mut actions, next_attempt)
+}
+
+priv fn CdpSession.probe_document(mut s: CdpSession, mut actions: CdpActions, session: str) {
+    let id = s.commands.take("Runtime.evaluate")
+    actions.commands.push(make_session_cmd(
+        id,
+        session,
+        "Runtime.evaluate",
+        "{\"expression\":\"document.readyState\",\"returnByValue\":true}",
+    ))
+    s.ready_probe = .Some(id)
+}
+
+priv fn CdpSession.evaluate_session(mut s: CdpSession, mut actions: CdpActions, session: str, script: str) {
+    let id = s.commands.take("Runtime.evaluate")
+    let expr = json_escape_str(script)
+    actions.commands.push(make_session_cmd(id, session, "Runtime.evaluate", "{\"expression\":$expr}"))
+}
+
+priv fn CdpSession.install_bridge(mut s: CdpSession, mut actions: CdpActions, session: str) {
+    let id1 = s.commands.take("Page.enable")
+    actions.commands.push(make_session_cmd(id1, session, "Page.enable", "{}"))
+    let id2 = s.commands.take("Page.getFrameTree")
+    actions.commands.push(make_session_cmd(id2, session, "Page.getFrameTree", "{}"))
+    let id3 = s.commands.take("Runtime.enable")
+    actions.commands.push(make_session_cmd(id3, session, "Runtime.enable", "{}"))
+    let id4 = s.commands.take("Runtime.addBinding")
+    let bname = json_escape_str(artery_ipc.BINDING)
+    actions.commands.push(make_session_cmd(id4, session, "Runtime.addBinding", "{\"name\":$bname}"))
+    let id5 = s.commands.take("Page.addScriptToEvaluateOnNewDocument")
+    let shim = json_escape_str(artery_ipc.BRIDGE_SHIM)
+    actions.commands.push(make_session_cmd(id5, session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":$shim}"))
+    s.evaluate_session(mut actions, session, artery_ipc.BRIDGE_SHIM)
+    s.probe_document(mut actions, session)
+}
+
+priv fn CdpSession.trigger_reload(mut s: CdpSession, mut actions: CdpActions) {
+    match s.session.clone() {
+        .Some(session) => {
+            s.pending_reload = false
+            s.ready_probe = Option<i64>.None
+            s.ready = false
+            s.doc.gate.reload_requested()
+            let id = s.commands.take("Page.reload")
+            actions.commands.push(make_session_cmd(id, session, "Page.reload", "{\"ignoreCache\":true}"))
+        }
+        .None => {
+            s.pending_reload = true
+        }
+    }
+}
+
+priv fn CdpSession.sync_ready_and_drain(mut s: CdpSession, mut actions: CdpActions, drop_disallowed: bool) {
+    if s.waiting_for_url && s.doc.guard.main_url.is_some() {
+        s.waiting_for_url = false
+    }
+    s.ready = s.session.is_some() && s.doc.gate.ready() && !s.waiting_for_url
+    match s.session.clone() {
+        .Some(session) => {
+            if s.ready {
+                while true {
+                    let .Some(item) = s.queued.pop() else { break }
+                    let script = artery_ipc.dispatch(item)
+                    s.evaluate_session(mut actions, session, script)
+                }
+            } else if drop_disallowed && s.doc.guard.main_url.is_some() && !s.doc.guard.url_allows() && !s.waiting_for_url {
+                let discarded = s.queued.len() + s.queued.take_dropped()
+                s.queued.clear()
+                if discarded > 0 {
+                    actions.warnings.push("dropping $discarded queued compositor event(s): shell left allowed origin")
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Handle a `Target.detachedFromTarget` event on the attached session.
+pub fn CdpSession.handle_detach(mut s: CdpSession, mut actions: CdpActions, target: Option<str>) {
+    s.handle_disconnect()
+    match target {
+        .Some(t) => s.attach_to(mut actions, t, 1)
+        .None => s.ask_for_targets(mut actions, 1)
+    }
+}
+
+/// Fail closed after a guard-critical message was lost under load.
+pub fn CdpSession.handle_stale_guard(mut s: CdpSession, mut actions: CdpActions) {
+    s.doc.guard.forget_url()
+    s.ready = false
+    s.waiting_for_url = true
+    actions.warnings.push("shell frame state is stale; waiting for fresh frame tree")
+    match s.session.clone() {
+        .Some(session) => {
+            let id = s.commands.take("Page.getFrameTree")
+            actions.commands.push(make_session_cmd(id, session, "Page.getFrameTree", "{}"))
+        }
+        .None => ()
+    }
+}
+
+/// Forward or queue one compositor JSON event line.
+/// `shell.reload` is matched BEFORE the origin gate so error pages can always recover.
+pub fn CdpSession.handle_compositor_event(mut s: CdpSession, mut actions: CdpActions, json: str) {
+    if is_reload(json) {
+        s.trigger_reload(mut actions)
+        return
+    }
+    if !s.doc.guard.events_allowed() {
+        if !s.warned_event_drop {
+            s.warned_event_drop = true
+            actions.warnings.push("dropping compositor event: shell left allowed origin")
+        }
+        return
+    }
+    if s.waiting_for_url {
+        let _ = s.queued.push(json)
+        return
+    }
+    if s.ready {
+        match s.session.clone() {
+            .Some(session) => {
+                let script = artery_ipc.dispatch(json)
+                s.evaluate_session(mut actions, session, script)
+                return
+            }
+            .None => ()
+        }
+    }
+    let _ = s.queued.push(json)
+}
+
+priv fn CdpSession.record_refusal(mut s: CdpSession, answered_id: Option<i64>, method: Option<str>, mut actions: CdpActions) {
+    let m = match method { .Some(v) => v.clone(), .None => UNATTRIBUTED }
+    for seen in s.refused {
+        if seen == m {
+            return
+        }
+    }
+    s.refused.push(m.clone())
+    match answered_id {
+        .Some(id) => actions.warnings.push("devtools refused $m (command $id)")
+        .None => actions.warnings.push("devtools refused $m")
+    }
+}
+
+/// Process one decoded CDP JSON message from the browser.
+pub fn CdpSession.handle_cdp(mut s: CdpSession, mut actions: CdpActions, json: str) {
+    match detached_session(json) {
+        .Some((sid, target)) => {
+            if s.session == .Some(sid) {
+                actions.warnings.push("page session detached; re-attaching")
+                s.handle_detach(mut actions, target)
+            }
+            return
+        }
+        .None => ()
+    }
+
+    let answered_id = json_id(json)
+
+    // Filter foreign session traffic before reading command ids or updating guards.
+    match json_session_id(json) {
+        .Some(sid) => {
+            if s.session != .Some(sid) {
+                return
+            }
+        }
+        .None => ()
+    }
+
+    let answered: Option<str> = match answered_id {
+        .Some(id) => s.commands.answered(id)
+        .None => Option<str>.None
+    }
+
+    // Handle readiness probe reply.
+    if answered_id.is_some() && answered_id == s.ready_probe {
+        s.ready_probe = Option<i64>.None
+        if !s.ready && ready_state_missed_bridge(json) {
+            actions.warnings.push("page loaded before bridge was installed; reloading")
+            s.trigger_reload(mut actions)
+        }
+        return
+    }
+
+    // Handle attach reply.
+    match attached_session(json) {
+        .Some(sid) => {
+            s.attach = .None
+            if s.session.is_some() {
+                let id = s.commands.take("Target.detachFromTarget")
+                let esc = json_escape_str(sid)
+                actions.commands.push(make_target_cmd(id, "Target.detachFromTarget", "{\"sessionId\":$esc}"))
+                return
+            }
+            s.install_bridge(mut actions, sid.clone())
+            s.exhausted = false
+            s.session = .Some(move sid)
+            if s.pending_reload {
+                s.trigger_reload(mut actions)
+            } else {
+                s.sync_ready_and_drain(mut actions, true)
+            }
+            return
+        }
+        .None => ()
+    }
+
+    let is_get_targets_reply = match s.get_targets.clone() {
+        .Some(ask) => {
+            let p: Vec<str> = ["result", "targetInfos"]
+            answered_id == .Some(ask.id) && json_cursor_at(json, p.view_of()).is_some()
+        }
+        .None => false
+    }
+
+    match page_target(json) {
+        .Some(target) => {
+            if is_get_targets_reply {
+                s.get_targets = .None
+            }
+            if s.session.is_none() && s.attach.is_none() {
+                s.attach_to(mut actions, target, 1)
+            }
+            return
+        }
+        .None => ()
+    }
+
+    if is_get_targets_reply {
+        s.get_targets = .None
+        s.exhausted = true
+        actions.warnings.push("browser holds no page target")
+        return
+    }
+
+    if s.doc.note(json) {
+        s.sync_ready_and_drain(mut actions, false)
+        return
+    }
+
+    match binding_called(json) {
+        .Some((payload, ctx_id)) => {
+            if s.doc.guard.context_allows(.Some(ctx_id)) && s.doc.guard.url_allows() {
+                actions.outbound.push(move payload)
+            } else if !s.warned_page_drop {
+                s.warned_page_drop = true
+                actions.warnings.push("dropping page message: wrong context or disallowed origin")
+            }
+            return
+        }
+        .None => ()
+    }
+
+    if json_method(json) == .Some("Page.loadEventFired") {
+        let _ = s.doc.load_event_fired()
+        s.sync_ready_and_drain(mut actions, true)
+        return
+    }
+
+    if json_has_field(json, "error") {
+        let is_attach_err = match s.attach.clone() {
+            .Some(att) => answered_id == .Some(att.id)
+            .None => false
+        }
+        let is_gt_err = match s.get_targets.clone() {
+            .Some(ask) => answered_id == .Some(ask.id)
+            .None => false
+        }
+        if is_attach_err {
+            actions.warnings.push("browser refused Target.attachToTarget")
+            s.attach_again(mut actions)
+        } else if is_gt_err {
+            actions.warnings.push("browser refused Target.getTargets")
+            s.ask_for_targets_again(mut actions)
+        } else {
+            s.record_refusal(answered_id, answered, mut actions)
+        }
+    }
+}
+
+/// Recover from a dropped reply.
+pub fn CdpSession.handle_dropped_reply(mut s: CdpSession, mut actions: CdpActions) {
+    if s.attach.is_some() {
+        s.attach_again(mut actions)
+        return
+    }
+    if s.ready_probe.is_some() {
+        match s.session.clone() {
+            .Some(session) => {
+                s.probe_document(mut actions, session)
+                return
+            }
+            .None => ()
+        }
+    }
+    s.ask_for_targets_again(mut actions)
+}
+
+/// Recover from obligations reported by a transport reader that had to drop messages.
+pub fn CdpSession.handle_loss(mut s: CdpSession, mut actions: CdpActions, loss: Loss) {
+    if loss.contains(LOSS_FRAME_STATE) {
+        s.handle_stale_guard(mut actions)
+    }
+    if loss.contains(LOSS_CONTEXT) {
+        match s.session.clone() {
+            .Some(session) => {
+                let id = s.commands.take("Runtime.enable")
+                actions.commands.push(make_session_cmd(id, session.clone(), "Runtime.enable", "{}"))
+                if s.ready_probe.is_none() {
+                    s.probe_document(mut actions, session)
+                }
+            }
+            .None => ()
+        }
+    }
+    if loss.contains(LOSS_LOAD_EVENT) && s.ready_probe.is_none() {
+        match s.session.clone() {
+            .Some(session) => s.probe_document(mut actions, session)
+            .None => ()
+        }
+    }
+    if loss.contains(LOSS_DETACH) && s.session.is_some() {
+        s.handle_detach(mut actions, .None)
+    }
+    if loss.contains(LOSS_PAGE_ANNOUNCEMENT) && s.session.is_none() && s.attach.is_none() && s.get_targets.is_none() {
+        s.ask_for_targets(mut actions, 1)
+    }
+    if loss.contains(LOSS_REPLY) {
+        s.handle_dropped_reply(mut actions)
+    }
+}

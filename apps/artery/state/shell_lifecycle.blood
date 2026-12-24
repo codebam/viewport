@@ -1,0 +1,153 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.shell_lifecycle
+
+pub const RESTART_LIMIT: u32 = 5
+pub const RESTART_WINDOW_MS: u64 = 60_000
+pub const RESTART_BACKOFF_BASE_MS: u64 = 1_000
+pub const RESTART_SLOW_MS: u64 = 30_000
+pub const REAPING_CAP: u64 = 64
+
+/// Special child exit codes matching `crates/viewport/src/shell_client.rs`.
+pub const EXIT_RETRY_WITHOUT_DMABUF: i32 = 87
+pub const EXIT_DEGRADED_EXHAUSTED: i32 = 88
+
+@derive(Copy, Eq)
+pub enum ShellBackendKind {
+    Gtk
+    Wpe
+    Cef
+    Chromium
+    Servoshell
+    None
+}
+
+pub fn ShellBackendKind.from_name(name: str) -> ShellBackendKind {
+    match name {
+        "wpe" => .Wpe
+        "cef" => .Cef
+        "chromium" => .Chromium
+        "servoshell" => .Servoshell
+        "none" => .None
+        _ => .Gtk,
+    }
+}
+pub struct RestartDecision {
+    pub attempt: u32
+    pub delay_ms: u64
+}
+
+/// Out-of-process shell crash backoff calculator.
+/// Resets attempt counter after RESTART_WINDOW_MS of healthy uptime;
+/// caps delay at RESTART_SLOW_MS (< RESTART_WINDOW_MS so crashing loops stay slowed).
+pub fn compute_restart_backoff(prev_attempts: u32, last_crash_ms: u64, now_ms: u64) -> RestartDecision {
+    let healthy_reset = last_crash_ms > 0 && now_ms > last_crash_ms && (now_ms - last_crash_ms) >= RESTART_WINDOW_MS
+    let attempt = if healthy_reset { 1 } else { prev_attempts + 1 }
+    let delay_ms: u64 = if attempt <= 1 {
+        0
+    } else if attempt >= RESTART_LIMIT {
+        RESTART_SLOW_MS
+    } else {
+        let raw = RESTART_BACKOFF_BASE_MS * (1u64 << (attempt - 2))
+        std.num.min(raw, RESTART_SLOW_MS)
+    }
+    RestartDecision { attempt, delay_ms }
+}
+
+/// In-process WPE engine hook stub (wired to `artery.web.WpeEngine` when `--shell-backend wpe`).
+pub struct WpeEngineHook {
+    pub active: bool = false
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub dmabuf_fd: i32 = -1
+}
+
+/// Shell lifecycle supervisor managing out-of-process `socketpair` client or in-process WPE.
+pub struct ShellLifecycle {
+    pub backend: ShellBackendKind = .Gtk
+    pub child_pid: i32 = -1
+    pub wayland_fd: i32 = -1
+    pub disable_dmabuf: bool = false
+    pub exhausted: bool = false
+    pub restart_attempts: u32 = 0
+    pub last_crash_ms: u64 = 0
+    pub next_restart_ms: u64 = 0
+    pub pacing_pending: bool = false
+    pub last_frame_ms: u64 = 0
+    pub reaping_pids: Vec<i32> = []
+    pub wpe: WpeEngineHook = WpeEngineHook {}
+    pub watch_fd: i32 = -1
+}
+
+pub fn ShellLifecycle.new() -> ShellLifecycle {
+    ShellLifecycle {}
+}
+
+pub fn ShellLifecycle.set_backend_name(mut r#self: ShellLifecycle, name: str) {
+    r#self.backend = ShellBackendKind.from_name(name)
+}
+
+/// Create a CLOEXEC AF_UNIX socketpair for an out-of-process shell client.
+/// Returns the child-side fd to hand off via inherited env (`WAYLAND_SOCKET`).
+pub fn ShellLifecycle.open_wayland_socketpair(mut r#self: ShellLifecycle) -> Result<i32, i32> needs { artery.sys.ArterySys } {
+    let pair = artery.sys.create_socketpair()?
+    r#self.wayland_fd = pair.a
+    .Ok(pair.b)
+}
+
+/// Supervise an exited child shell status.
+/// - `87` (`RETRY_WITHOUT_DMABUF`): immediately schedule restart with DMA-BUF disabled.
+/// - `88` (`DEGRADED_EXHAUSTED`): mark slot permanently exhausted; stop restarting.
+/// - Other: exponential backoff via `compute_restart_backoff`.
+pub fn ShellLifecycle.on_child_exit(mut r#self: ShellLifecycle, status: i32, now_ms: u64) {
+    r#self.child_pid = -1
+    if status == EXIT_DEGRADED_EXHAUSTED {
+        r#self.exhausted = true
+        r#self.next_restart_ms = 0
+        return
+    }
+    if status == EXIT_RETRY_WITHOUT_DMABUF {
+        r#self.disable_dmabuf = true
+        r#self.next_restart_ms = now_ms
+        return
+    }
+    let dec = compute_restart_backoff(r#self.restart_attempts, r#self.last_crash_ms, now_ms)
+    r#self.restart_attempts = dec.attempt
+    r#self.last_crash_ms = now_ms
+    r#self.next_restart_ms = now_ms + dec.delay_ms
+}
+
+/// Nonblocking reap of displaced/killed shell children (never blocks compositor event loop).
+pub fn ShellLifecycle.tick_supervisor(mut r#self: ShellLifecycle, now_ms: u64) -> bool needs { artery.sys.ArterySys } {
+    let keep: Vec<i32> = []
+    for i in 0..r#self.reaping_pids.len() {
+        let pid = r#self.reaping_pids[i]
+        let (rc, _) = artery.sys.try_wait_child(pid)
+        if rc == 0 {
+            keep.push(pid)
+        }
+    }
+    r#self.reaping_pids = keep
+
+    if r#self.child_pid > 0 {
+        let (rc, status) = artery.sys.try_wait_child(r#self.child_pid)
+        if rc == 1 || rc == 2 {
+            r#self.on_child_exit(status, now_ms)
+        }
+    }
+
+    !r#self.exhausted && r#self.child_pid < 0 && r#self.next_restart_ms > 0 && now_ms >= r#self.next_restart_ms
+}
+
+/// Shell frame pacing: avoid flooding shell with resize/frame callbacks faster than vblank.
+pub fn ShellLifecycle.mark_frame_ack(mut r#self: ShellLifecycle, now_ms: u64) {
+    r#self.pacing_pending = false
+    r#self.last_frame_ms = now_ms
+}
+
+/// Poll shell file watcher (`--watch-shell`).
+pub fn ShellLifecycle.poll_watch_changed(r#self: ShellLifecycle) -> bool needs { artery.sys.ArterySys } {
+    if r#self.watch_fd < 0 {
+        return false
+    }
+    artery.sys.ArterySys.inotify_drain(r#self.watch_fd) > 0
+}

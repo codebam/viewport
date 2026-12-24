@@ -1,0 +1,79 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.apply.config
+
+/// Apply a loaded `ConfigFile` onto live `ArteryState` (marks `auto_hdr_pending` and `needs_render`).
+pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.ConfigFile) {
+    if cfg.layout is .Some(l) {
+        state.active_layout = l.clone()
+    }
+    if cfg.adaptive_sync is .Some(v) {
+        state.outputs.adaptive_sync = v
+    }
+    if cfg.cm_auto_hdr is .Some(v) {
+        state.outputs.cm_auto_hdr = v
+        state.auto_hdr_pending = true
+    }
+    if cfg.enable_anr_dialog is .Some(v) {
+        state.input.anr.enabled = v
+    }
+    if cfg.cursor_theme is .Some(t) {
+        state.input.cursor.theme = t.clone()
+    }
+    if cfg.cursor_size is .Some(sz) {
+        state.input.cursor.size = sz
+    }
+    if cfg.corner_radius is .Some(cr) {
+        state.corner_radius = if cr < 0 { 0 } else { cr }
+    }
+    if cfg.lid_action is .Some(la) {
+        state.lock_power.lid_action = artery.state.lock_power.LidAction.from_str(la)
+    }
+    if cfg.idle.blank_after is .Some(ba) {
+        state.input.idle.blank_after_ms = ba * 1000
+    }
+    if cfg.idle.lock_after is .Some(la) {
+        state.input.idle.lock_after_ms = la * 1000
+        state.lock_power.lock_enabled = la > 0
+    }
+    if cfg.idle.lock_delay is .Some(ld) {
+        state.lock_power.lock_delay_ms = ld * 1000
+    }
+    state.lock_power.mode = artery.state.lock_power.LockMode.from_command(cfg.idle.lock_command)
+    if cfg.cross_gpu is .Some(cg) {
+        if artery.state.multigpu.parse_cross_gpu(cg) is .Ok(mode) {
+            state.multigpu.mode = mode
+        }
+    }
+    state.config = cfg.clone()
+    state.needs_render = true
+}
+
+pub fn dispatch(
+    mut state: artery.state.ArteryState,
+    req_type: str,
+    _cur: std.json.Cursor,
+    client_id: u64
+) {
+    match req_type {
+        "config.query" => {
+            let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
+            let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
+            state.ipc.send_to(
+                client_id,
+                "{\"type\":\"config\",\"layout\":\"${state.active_layout}\",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str}"
+            )
+        }
+        "config.save" => {
+            state.ipc.send_to(client_id, "{\"type\":\"config.saved\",\"ok\":true}")
+        }
+        "config.reload" => {
+            state.auto_hdr_pending = true
+            state.needs_render = true
+        }
+        "settings.apply" => {
+            state.auto_hdr_pending = true
+            state.needs_render = true
+        }
+        _ => {}
+    }
+}

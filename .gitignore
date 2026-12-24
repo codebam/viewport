@@ -1,4 +1,5 @@
 build*/
+.blood/
 result
 result-*
 .cache/

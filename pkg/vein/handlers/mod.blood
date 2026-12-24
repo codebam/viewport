@@ -1,0 +1,55 @@
+namespace vein.handlers
+
+// Top-level router dispatching vein.wl.WlEvent across all V5 protocol state machines.
+
+pub struct ProtocolHandlers {
+    pub xdg: XdgShellState
+    pub layer: LayerShellState
+    pub session_lock: SessionLockState
+    pub screencopy: ScreencopyState
+    pub color: ColorState
+    pub bg_effect: BackgroundEffectState
+    pub output_mgmt: OutputMgmtState
+    pub foreign_toplevel: ForeignToplevelState
+    pub workspace: WorkspaceState
+    pub selection: SelectionState
+    pub input_ext: InputExtState
+    pub security_context: SecurityContextState
+}
+
+pub fn ProtocolHandlers.new(headless: bool) -> ProtocolHandlers {
+    ProtocolHandlers {
+        xdg: XdgShellState.new(),
+        layer: LayerShellState.new(),
+        session_lock: SessionLockState.new(),
+        screencopy: ScreencopyState.new(),
+        color: ColorState.new(),
+        bg_effect: BackgroundEffectState.new(),
+        output_mgmt: OutputMgmtState.new(headless),
+        foreign_toplevel: ForeignToplevelState.new(),
+        workspace: WorkspaceState.new(),
+        selection: SelectionState.new(),
+        input_ext: InputExtState.new(),
+        security_context: SecurityContextState.new(),
+    }
+}
+
+pub fn ProtocolHandlers.dispatch(
+    mut h: ProtocolHandlers,
+    ev: vein.wl.WlEvent,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    if h.xdg.handle_event(ev, mut space) { return true }
+    if h.layer.handle_event(ev, mut space) { return true }
+    if h.session_lock.handle_event(ev, mut space) { return true }
+    if h.screencopy.handle_event(ev, space) { return true }
+    if h.color.handle_event(ev) { return true }
+    if h.bg_effect.handle_event(ev) { return true }
+    if h.output_mgmt.handle_event(ev, mut space) { return true }
+    if h.foreign_toplevel.handle_event(ev, mut space) { return true }
+    if h.workspace.handle_event(ev) { return true }
+    if h.selection.handle_event(ev) { return true }
+    if h.input_ext.handle_event(ev, space) { return true }
+    if h.security_context.handle_event(ev) { return true }
+    false
+}

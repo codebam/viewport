@@ -1,0 +1,35 @@
+/// SPDX-License-Identifier: MIT
+///
+/// `artery_shell_bridge`: shared out-of-process shell infrastructure (`namespace artery.bridge`).
+///
+/// Provides CLI/env option parsing, non-blocking UNIX domain socket framing, bounded pre-load
+/// event queue, CDP `LoadGate`/`FrameGuard`/`DocumentGuard`, full `CdpSession` state machine,
+/// and startup helpers (`random_hex`, `private_dir`, `extra_args_env`).
+Package {
+    name: "artery_shell_bridge"
+    src: "."
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "artery_ipc" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "artery_bridge_*",
+        ]
+        linux: Link {
+            c_sources: ["c/artery_bridge_sys.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L", "-D_GNU_SOURCE"]
+        }
+        macos: Link {
+            c_sources: ["c/artery_bridge_sys.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+    }
+    batches: [
+        Batch { name: "artery_shell_bridge", include: ["pkg/artery_shell_bridge/*.blood"], exclude: ["pkg/artery_shell_bridge/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/artery_shell_bridge/*_tests.blood"] }
+    ]
+}

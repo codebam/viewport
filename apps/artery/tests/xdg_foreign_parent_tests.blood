@@ -1,0 +1,31 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/xdg_foreign_parent.rs`.
+/// Covers cross-client xdg-foreign-v2 parenting (`parent_id` tracked on views)
+/// and `view.parent` wire event round-trip without nulls.
+namespace artery.tests
+
+test "xdg-foreign parenting updates child parent_id and round-trips view.parent event" {
+    let state = new_test_state()
+    let rect_p = artery.state.views.Rect { x: 0, y: 0, width: 1000, height: 700 }
+    let rect_c = artery.state.views.Rect { x: 200, y: 150, width: 400, height: 300 }
+    let parent_id = add_placed_view(mut state, 1001, "org.app.main", "Main", rect_p, false)
+    let child_id = add_placed_view(mut state, 1002, "org.freedesktop.portal", "Open File", rect_c, false)
+
+    if state.views.find_index(child_id) is .Some(idx) {
+        assert state.views.items[idx].parent_id == .None
+        state.views.items[idx].parent_id = .Some(parent_id)
+        assert state.views.items[idx].parent_id == .Some(parent_id)
+    }
+
+    let ev: artery_ipc.Event = .ViewParent { id: child_id, parent: .Some(parent_id) }
+    let line = ev.to_json_line()
+    assert line.contains("\"type\":\"view.parent\"")
+    assert line.contains("\"id\":$child_id")
+    assert line.contains("\"parent\":$parent_id")
+    assert artery_ipc.Event.from_json_str(line) == .Ok(ev)
+
+    let unparent: artery_ipc.Event = .ViewParent { id: child_id, parent: .None }
+    let uline = unparent.to_json_line()
+    assert !uline.contains(":null")
+    assert artery_ipc.Event.from_json_str(uline) == .Ok(unparent)
+}

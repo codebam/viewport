@@ -1,0 +1,62 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/minimize_idle_focus.rs`.
+/// Covers the invariant that minimizing the focused window drops focus and never
+/// resurrects during housekeeping ticks or shell frame commits.
+namespace artery.tests
+
+test "minimized window stays minimized across housekeeping ticks and compose passes" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 100, y: 100, width: 800, height: 600 }
+        let vid = add_placed_view(mut state, 100, "foot", "FocusMe", rect, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid}")
+        assert state.focused_view_id == vid
+
+        // Minimize via control socket.
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":true}")
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].minimized
+        }
+
+        // Simulate repeated shell commits / housekeeping ticks.
+        for i in 0..10 {
+            let now_ms = 1000 + i * 50
+            state.tick_housekeeping(now_ms)
+            let frames = state.compose_outputs(now_ms)
+            assert frames.len() == 1
+            assert !frame_has_band(frames[0], .WindowSurface)
+        }
+
+        // Window must still be minimized after all idle/commit ticks.
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].minimized
+        }
+    }
+}
+
+test "restoring a minimized window makes it visible and hit-testable again" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let rect = artery.state.views.Rect { x: 50, y: 50, width: 640, height: 480 }
+        let vid = add_placed_view(mut state, 101, "foot", "RestoreMe", rect, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":true}")
+        let hit_hidden = artery.state.capture.surface_under(
+            100.0, 100.0, false, .None,
+            state.layers.view_of(), state.overlays.view_of(),
+            state.views.items.view_of(), state.stack_order.view_of(),
+        )
+        assert hit_hidden.kind == .ShellBackdrop
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.minimized\",\"id\":$vid,\"minimized\":false}")
+        let hit_restored = artery.state.capture.surface_under(
+            100.0, 100.0, false, .None,
+            state.layers.view_of(), state.overlays.view_of(),
+            state.views.items.view_of(), state.stack_order.view_of(),
+        )
+        assert hit_restored.kind == .View && hit_restored.id == vid.to_u64()
+    }
+}

@@ -1,0 +1,97 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.anr
+
+pub const PING_INTERVAL_MS: u64 = 1_000
+pub const ANR_TIMEOUT_MS: u64 = 5_000
+pub const ANR_GRACE_MS: u64 = 10_000
+
+@derive(Copy, Eq)
+pub enum AnrStep {
+    Ping
+    Wait
+    Flag
+    Flagged
+    AutoWait
+}
+
+/// Pure per-window decision matching `crates/viewport/src/anr.rs::anr_step`.
+pub fn decide_step(
+    pending_since_ms: Option<u64>,
+    flagged_since_ms: Option<u64>,
+    now_ms: u64
+) -> AnrStep {
+    if flagged_since_ms is .Some(f_at) {
+        let elapsed = if now_ms > f_at { now_ms - f_at } else { 0 }
+        if elapsed >= ANR_GRACE_MS {
+            return .AutoWait
+        }
+        return .Flagged
+    }
+    if pending_since_ms is .Some(p_at) {
+        let elapsed = if now_ms > p_at { now_ms - p_at } else { 0 }
+        if elapsed >= ANR_TIMEOUT_MS {
+            return .Flag
+        }
+        return .Wait
+    }
+    .Ping
+}
+
+/// Ping/pong liveness watchdog for mapped Wayland xdg-toplevel views.
+pub struct AnrWatchdog {
+    pub enabled: bool = true
+    pub last_round_ms: u64 = 0
+    pub pending: Map<u32, u64> = Map.new()
+    pub flagged: Map<u32, u64> = Map.new()
+}
+
+pub fn AnrWatchdog.new() -> AnrWatchdog {
+    AnrWatchdog {}
+}
+
+pub fn AnrWatchdog.on_pong(mut r#self: AnrWatchdog, view_id: u32) {
+    let _ = r#self.pending.remove(view_id)
+    let _ = r#self.flagged.remove(view_id)
+}
+
+pub fn AnrWatchdog.resolve(mut r#self: AnrWatchdog, view_id: u32, kill: bool) -> bool {
+    let _ = r#self.flagged.remove(view_id)
+    if kill {
+        let _ = r#self.pending.remove(view_id)
+        true
+    } else {
+        false
+    }
+}
+
+/// Run a watchdog round and return newly flagged view IDs.
+pub fn AnrWatchdog.tick(mut r#self: AnrWatchdog, views: [artery.state.views.View], locked: bool, now_ms: u64) -> Vec<u32> {
+    if !r#self.enabled || locked {
+        return []
+    }
+    if now_ms > r#self.last_round_ms && (now_ms - r#self.last_round_ms) < PING_INTERVAL_MS {
+        return []
+    }
+    r#self.last_round_ms = now_ms
+    let newly_flagged: Vec<u32> = []
+    for i in 0..views.len() {
+        let v = views[i]
+        if !v.mapped || v.is_x11 {
+            continue
+        }
+        let step = decide_step(r#self.pending.lookup(v.id), r#self.flagged.lookup(v.id), now_ms)
+        match step {
+            .Ping => r#self.pending.insert(v.id, now_ms)
+            .Flag => {
+                r#self.flagged.insert(v.id, now_ms)
+                newly_flagged.push(v.id)
+            }
+            .AutoWait => {
+                let _ = r#self.flagged.remove(v.id)
+                let _ = r#self.pending.remove(v.id)
+            }
+            _ => {}
+        }
+    }
+    newly_flagged
+}

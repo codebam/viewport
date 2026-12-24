@@ -1,0 +1,308 @@
+namespace vein
+
+test "util geom rects, transforms, and fractional scale" {
+    let a = util.RectI32.new(10i32, 20i32, 100i32, 50i32)
+    let b = util.RectI32.new(60i32, 40i32, 100i32, 60i32)
+    assert a.contains_point(util.PointI32.new(10i32, 20i32))
+    assert !a.contains_point(util.PointI32.new(110i32, 20i32))
+    assert util.RectI32.intersects(a, b)
+
+    let .Some(inter) = util.RectI32.intersect(a, b) else {
+        assert false
+        return
+    }
+    assert inter.x == 60i32
+    assert inter.y == 40i32
+    assert inter.w == 50i32
+    assert inter.h == 30i32
+
+    let u = util.RectI32.union(a, b)
+    assert u.x == 10i32
+    assert u.y == 20i32
+    assert u.w == 150i32
+    assert u.h == 80i32
+
+    let sz = util.SizeI32.new(200i32, 100i32)
+    let rot90 = util.Transform.Rot90.transform_size(sz)
+    assert rot90.w == 100i32
+    assert rot90.h == 200i32
+
+    let r = util.RectI32.new(10i32, 20i32, 30i32, 40i32)
+    let rr = util.Transform.Rot90.transform_rect_in(r, sz)
+    assert rr.x == 40i32
+    assert rr.y == 10i32
+    assert rr.w == 40i32
+    assert rr.h == 30i32
+
+    let s = util.Scale.from_120ths(180u32)
+    assert s.ceil_int() == 2i32
+    assert s.apply_i32(100i32) == 150i32
+}
+
+test "util slot table generation handles and stale rejection" {
+    let t: util.SlotTable<u64> = util.SlotTable.new()
+    let h1 = t.insert(101u64)
+    let h2 = t.insert(202u64)
+    assert h1 != 0u64
+    assert h2 != 0u64
+    assert t.len() == 2u64
+    assert t.contains(h1)
+
+    let .Some(v1) = t.get_view(h1) else {
+        assert false
+        return
+    }
+    assert v1 == 101u64
+
+    let removed = t.remove(h1)
+    assert removed is .Some(101u64)
+    assert !t.contains(h1)
+    assert t.get_view(h1).is_none()
+
+    // Reusing slot bumps generation so old handle stays invalid
+    let h3 = t.insert(303u64)
+    assert util.handle_idx(h3) == util.handle_idx(h1)
+    assert util.handle_gen(h3) != util.handle_gen(h1)
+    assert !t.contains(h1)
+    assert t.contains(h3)
+
+    t.clear()
+    assert t.is_empty()
+}
+
+test "loop live epoll timerfd and eventfd wakeup" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+        let waker = evloop.waker()
+
+        // Cross-thread-style eventfd wake
+        waker.wake()?
+        let wake_events = evloop.poll(100i32)?
+        let saw_wake = false
+        for ev in wake_events {
+            if ev.kind is .Wake && ev.timer_expirations >= 1u64 {
+                saw_wake = true
+            }
+        }
+        assert saw_wake
+
+        // One-shot CLOCK_MONOTONIC timerfd wakeup (5 ms)
+        evloop.arm_timer_once_ns(5u64 * util.NS_PER_MS)?
+        let timer_events = evloop.poll(500i32)?
+        let saw_timer = false
+        for ev in timer_events {
+            if ev.kind is .Timer && ev.timer_expirations >= 1u64 {
+                saw_timer = true
+            }
+        }
+        assert saw_timer
+
+        // Monotonic clock moves forward / is non-zero
+        let t0 = util.MonotonicTime.now()
+        assert t0.as_ns() > 0u64
+
+        evloop.destroy()
+    }
+}
+
+test "compositor wl_region add subtract and bounds" {
+    let reg = compositor.WlRegion.new()
+    reg.add(0i32, 0i32, 100i32, 100i32)
+    assert reg.contains_point(50i32, 50i32)
+    assert reg.rect_count() == 1u64
+
+    // Punch a hole in the center -> splits into 4 non-overlapping rects
+    reg.subtract(25i32, 25i32, 50i32, 50i32)
+    assert !reg.contains_point(50i32, 50i32)
+    assert reg.contains_point(10i32, 10i32)
+    assert reg.contains_point(90i32, 90i32)
+    assert reg.rect_count() == 4u64
+
+    let bb = reg.bounds()
+    assert bb.x == 0i32
+    assert bb.y == 0i32
+    assert bb.w == 100i32
+    assert bb.h == 100i32
+
+    // Adding an overlapping rect keeps count valid and fills hole again
+    reg.add(25i32, 25i32, 50i32, 50i32)
+    assert reg.contains_point(50i32, 50i32)
+}
+
+test "compositor subsurface sync vs desync commit ordering and z-order" {
+    let comp = compositor.CompositorState.new(0u64)
+    let parent_id: u64 = 10u64
+    let child_a_id: u64 = 11u64
+    let child_b_id: u64 = 12u64
+    let sub_a_obj: u64 = 101u64
+    let sub_b_obj: u64 = 102u64
+
+    comp.surfaces.insert(parent_id, compositor.SurfaceState.new(parent_id, 1u64))
+    comp.surfaces.insert(child_a_id, compositor.SurfaceState.new(child_a_id, 1u64))
+    comp.surfaces.insert(child_b_id, compositor.SurfaceState.new(child_b_id, 1u64))
+
+    assert comp.subcompositor.add_subsurface(sub_a_obj, child_a_id, parent_id)
+    assert comp.subcompositor.add_subsurface(sub_b_obj, child_b_id, parent_id)
+
+    // Default mode is Sync: child_a commit must stage to cached, NOT current
+    if comp.surfaces.remove(child_a_id) is .Some(sa) {
+        sa.pending.buffer_scale = 2i32
+        comp.surfaces.insert(child_a_id, move sa)
+    }
+    let direct_a = comp.commit_surface(child_a_id, 1000u64)
+    assert !direct_a
+    if comp.get_surface_view(child_a_id) is .Some(sa) {
+        assert sa.current.buffer_scale == 1i32
+        assert sa.has_cached
+    }
+
+    // Set child_b to Desync: child_b commit applies directly
+    comp.subcompositor.set_mode(sub_b_obj, .Desync)
+    if comp.surfaces.remove(child_b_id) is .Some(sb) {
+        sb.pending.buffer_scale = 3i32
+        comp.surfaces.insert(child_b_id, move sb)
+    }
+    let direct_b = comp.commit_surface(child_b_id, 1000u64)
+    assert direct_b
+    if comp.get_surface_view(child_b_id) is .Some(sb) {
+        assert sb.current.buffer_scale == 3i32
+    }
+
+    // Parent commit promotes synchronized child_a cached -> current
+    let committed_parent = comp.commit_surface(parent_id, 1000u64)
+    assert committed_parent
+    if comp.get_surface_view(child_a_id) is .Some(sa) {
+        assert sa.current.buffer_scale == 2i32
+        assert !sa.has_cached
+    }
+
+    // Test z-ordering: initially [child_a, child_b], place_below(child_b, child_a) -> [child_b, child_a]
+    assert comp.subcompositor.place_below(sub_b_obj, child_a_id)
+    let order = comp.subcompositor.children_z_order(parent_id)
+    assert order.len() == 2u64
+    assert order[0] == child_b_id
+    assert order[1] == child_a_id
+}
+
+test "compositor fifo and commit-timing deadline blockers release cleanly" {
+    let comp = compositor.CompositorState.new(0u64)
+    let s_fifo: u64 = 20u64
+    let s_timed: u64 = 21u64
+    comp.surfaces.insert(s_fifo, compositor.SurfaceState.new(s_fifo, 1u64))
+    comp.surfaces.insert(s_timed, compositor.SurfaceState.new(s_timed, 1u64))
+
+    // Stage wp-fifo-v1 wait_barrier commit on s_fifo
+    if comp.surfaces.remove(s_fifo) is .Some(s) {
+        s.pending.fifo_wait_barrier = true
+        s.pending.buffer_scale = 2i32
+        comp.surfaces.insert(s_fifo, move s)
+    }
+    assert !comp.commit_surface(s_fifo, 100u64)
+    assert comp.blockers.is_surface_blocked(s_fifo)
+
+    // Stage wp-commit-timing-v1 commit on s_timed with target = 500ms
+    let target_ns: u64 = 500u64 * util.NS_PER_MS
+    if comp.surfaces.remove(s_timed) is .Some(s) {
+        s.pending.commit_target_ns = .Some(target_ns)
+        s.pending.buffer_scale = 4i32
+        comp.surfaces.insert(s_timed, move s)
+    }
+    assert !comp.commit_surface(s_timed, 100u64 * util.NS_PER_MS)
+    assert comp.blockers.is_surface_blocked(s_timed)
+
+    // Idle barrier tick should arm with delay <= 400ms (commit timing earlier than 1s FIFO idle)
+    let .Some(delay_ns) = comp.blockers.arm_barrier_tick(100u64 * util.NS_PER_MS) else {
+        assert false
+        return
+    }
+    assert delay_ns == 400u64 * util.NS_PER_MS
+
+    // Time tick before deadline releases neither
+    let cleared_early = comp.tick_barriers(200u64 * util.NS_PER_MS, false)
+    assert cleared_early.is_empty()
+
+    // Frame barrier release clears s_fifo, keeps s_timed until deadline
+    let cleared_frame = comp.tick_barriers(250u64 * util.NS_PER_MS, true)
+    assert cleared_frame.len() == 1u64
+    assert cleared_frame[0] == s_fifo
+    if comp.get_surface_view(s_fifo) is .Some(s) {
+        assert s.current.buffer_scale == 2i32
+    }
+    assert comp.blockers.is_surface_blocked(s_timed)
+
+    // Time tick at deadline clears s_timed and promotes its cached state
+    let cleared_time = comp.tick_barriers(target_ns, false)
+    assert cleared_time.len() == 1u64
+    assert cleared_time[0] == s_timed
+    if comp.get_surface_view(s_timed) is .Some(s) {
+        assert s.current.buffer_scale == 4i32
+    }
+    assert comp.blockers.arm_barrier_tick(target_ns).is_none()
+}
+
+test "dmabuf feedback format table encodes 16-byte ABI entries" {
+    let mgr = dmabuf.DmabufManager.new(0x0000_00E2_8000_0000u64)
+    let bytes = mgr.feedback.encode_format_table()
+    assert bytes.len() == mgr.supported_formats.len() * 16u64
+    assert mgr.feedback.tranches.len() >= 2u64
+}
+
+test "shm truncated memfd triggers SIGBUS caught cleanly as ShmFault.Sigbus" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let disp = wl.Display.create()?
+        let _g_comp = disp.add_global(proto.IFACE_WL_COMPOSITOR, 6u32, wl.CAP_DEFAULT, 0u32)
+
+        let shm = compositor.ShmState.new()
+        shm.init(disp.handle)?
+
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let _cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+
+        // Phase 1: client asks for registry, server dispatches globals
+        assert vein.loop.VeinLoopSys.test_shm_client_hello(cli_fd) == 0i32
+        let _ = disp.dispatch(50i32)
+
+        // Create 4096-byte memfd, attach 16x16 ARGB8888 buffer (1024 bytes),
+        // then truncate memfd to 0 bytes so kernel raises SIGBUS on memcpy.
+        let memfd = vein.loop.VeinLoopSys.test_memfd_create(c"vein-shm-sigbus", 4096u64)
+        assert memfd >= 0i32
+        assert vein.loop.VeinLoopSys.test_shm_client_attach(cli_fd, memfd, 4096u32, 16u32, 16u32, 64u32) == 0i32
+        let _ = disp.dispatch(50i32)
+
+        // Truncate backing memfd to 0 so wl_shm_copy_buffer faults inside memcpy!
+        assert vein.loop.VeinLoopSys.test_memfd_truncate(memfd, 0u64) == 0i32
+
+        let events = disp.drain_events()
+        let attached_buf_id: u64 = 0u64
+        for ev in events {
+            let r = ev.raw
+            if r.kind == wl.EV_REQUEST && r.iface_idx == proto.IFACE_WL_SURFACE && r.opcode == proto.REQ_WL_SURFACE_ATTACH {
+                attached_buf_id = r.args[0].obj_id
+            }
+        }
+        assert attached_buf_id != 0u64
+
+        let saw_sigbus = false
+        let _res = try {
+            let _pixels = shm.copy_buffer(attached_buf_id, 4096u64)?
+            ()
+        } catch {
+            compositor.ShmFault.Sigbus => { saw_sigbus = true }
+            compositor.ShmFault.InitFailed => { saw_sigbus = false }
+            compositor.ShmFault.InvalidHandle => { saw_sigbus = false }
+            compositor.ShmFault.NotShmBuffer => { saw_sigbus = false }
+            compositor.ShmFault.InvalidDimensions => { saw_sigbus = false }
+            compositor.ShmFault.BufferTooSmall => { saw_sigbus = false }
+            compositor.ShmFault.NullMapping => { saw_sigbus = false }
+            compositor.ShmFault.Unknown { .. } => { saw_sigbus = false }
+        }
+        assert saw_sigbus
+        assert shm.sigbus_count == 1u64
+
+        vein.loop.VeinLoopSys.test_memfd_close(memfd)
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+        disp.destroy()
+    }
+}

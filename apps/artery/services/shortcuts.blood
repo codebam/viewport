@@ -1,0 +1,125 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.freedesktop.impl.portal.GlobalShortcuts` validation, grant store, and signals.
+namespace artery.services
+
+pub const SHORTCUTS_IFACE: str = "org.freedesktop.impl.portal.GlobalShortcuts"
+pub const MAX_SHORTCUTS_PER_PICKER: u64 = 64
+pub const MAX_SHORTCUT_SESSIONS: u64 = 32
+pub struct RequestedShortcut {
+    pub id: str
+    pub description: str
+    pub trigger: str
+}
+pub struct GrantedShortcut {
+    pub id: str
+    pub description: str
+    pub chord: str
+    pub has_command_mod: bool
+}
+
+/// Validate a portal shortcut trigger chord:
+/// - rejects empty trigger (no auto-assigned chords)
+/// - rejects modifier-less single printable keys (prevents keylogging)
+pub fn validate_shortcut_request(req: RequestedShortcut) -> Option<GrantedShortcut> {
+    let trig = req.trigger.trim()
+    if trig.is_empty() || req.id.is_empty() {
+        return .None
+    }
+    let has_ctrl = false
+    let has_alt = false
+    let has_logo = false
+    let last_part = ""
+    for part in trig.split("+") {
+        let p = part.trim()
+        if p == "CTRL" || p == "Ctrl" || p == "Control" || p == "ctrl" {
+            has_ctrl = true
+        } else if p == "ALT" || p == "Alt" || p == "alt" {
+            has_alt = true
+        } else if p == "LOGO" || p == "SUPER" || p == "Super" || p == "Mod4" || p == "super" {
+            has_logo = true
+        } else if p != "SHIFT" && p != "Shift" && p != "shift" {
+            last_part = p
+        }
+    }
+    if last_part.is_empty() {
+        return .None
+    }
+    let has_cmd = has_ctrl || has_alt || has_logo
+    // Single ASCII printable character without Ctrl/Alt/Super is refused.
+    if last_part.len() == 1 && !has_cmd {
+        let b = last_part.byte(0)
+        if b >= 0x20 && b <= 0x7e {
+            return .None
+        }
+    }
+    .Some(GrantedShortcut {
+        id: req.id.clone(),
+        description: req.description.clone(),
+        chord: trig,
+        has_command_mod: has_cmd,
+    })
+}
+
+/// Persistent grant store keyed by `app_id -> shortcut_id -> chord`.
+pub struct ShortcutStore {
+    pub granted: Map<str, Map<str, str>>
+}
+
+pub fn ShortcutStore.new() -> ShortcutStore {
+    ShortcutStore { granted: Map.new() }
+}
+
+/// Exact-match check: covers `app_id` only when the granted set matches identically.
+pub fn ShortcutStore.covers(
+    store: ShortcutStore,
+    app_id: str,
+    shortcuts: [GrantedShortcut],
+) -> bool {
+    if app_id.is_empty() || shortcuts.is_empty() {
+        return false
+    }
+    let .Some(known) = store.granted.get_view(app_id) else {
+        return false
+    }
+    if known.len() != shortcuts.len() {
+        return false
+    }
+    for sc in shortcuts {
+        if known.get_view(sc.id) is .Some(chord) {
+            if chord != sc.chord { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Replace remembered grant set for `app_id` (ignores empty `app_id` or empty list).
+pub fn ShortcutStore.remember(
+    mut store: ShortcutStore,
+    app_id: str,
+    shortcuts: [GrantedShortcut],
+) {
+    if app_id.is_empty() || shortcuts.is_empty() {
+        return
+    }
+    let m: Map<str, str> = Map.new()
+    for sc in shortcuts {
+        m.insert(sc.id.clone(), sc.chord.clone())
+    }
+    store.granted.insert(app_id.clone(), m)
+}
+
+/// Encode `Activated` / `Deactivated` signal body.
+pub fn encode_shortcut_signal(
+    session_path: str,
+    shortcut_id: str,
+    timestamp_us: u64,
+) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_path(session_path)
+    enc.push_str(shortcut_id)
+    enc.push_u64(timestamp_us)
+    enc.push_empty_array("{sv}")
+    enc
+}

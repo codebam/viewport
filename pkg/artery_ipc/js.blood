@@ -1,0 +1,399 @@
+/// SPDX-License-Identifier: MIT
+/// Page-facing JavaScript bridge scripts, event dispatch, origin policy, and
+/// `file://` URL encoding. Ports `crates/viewport-ipc/src/js.rs`.
+namespace artery_ipc
+
+/// Environment variable that opts a session into loading a remote shell origin.
+pub const ALLOW_REMOTE_SHELL_ENV: str = "VIEWPORT_ALLOW_REMOTE_SHELL"
+
+/// The global function name the page calls to reach the compositor.
+pub const BINDING: str = "__viewport_send"
+
+/// Bridge shim injected before shell scripts to expose
+/// `window.webkit.messageHandlers.viewport.postMessage` on top of
+/// `window.__viewport_send`.
+pub const BRIDGE_SHIM: str = r#"
+(function () {
+  'use strict';
+  /* This bridge is a privileged channel: a message from it can run a command.
+   * It is for the shell document itself, never for a frame inside it, so it
+   * is not installed where it cannot be trusted. */
+  if (window.top !== window) {
+    return;
+  }
+  if (window.webkit && window.webkit.messageHandlers &&
+      window.webkit.messageHandlers.viewport) {
+    return;
+  }
+  const send = window.__viewport_send;
+  if (typeof send !== 'function') {
+    console.error('viewport: no host bridge; the shell will not be able to lay anything out');
+    return;
+  }
+  const handler = {
+    /* The compositor accepts either a JSON string or a live object, so page
+     * authors can call postMessage({...}) without stringifying by hand
+     * (src/web.c:63). Preserve that. */
+    postMessage(message) {
+      var serialized = typeof message === 'string'
+        ? message
+        : JSON.stringify(message);
+      /* `JSON.stringify` of `undefined` (or a function or symbol) is
+       * `undefined`, not a string. Forwarding that would hand a non-string
+       * to a sender that treats its argument as one — the bridge script's
+       * batching calls `indexOf` on it and throws. Native WebKit drops a
+       * value with no JSON form the same way, so drop it here. */
+      if (typeof serialized !== 'string') {
+        return;
+      }
+      send(serialized);
+    },
+  };
+  window.webkit = window.webkit || {};
+  window.webkit.messageHandlers = window.webkit.messageHandlers || {};
+  window.webkit.messageHandlers.viewport = handler;
+})();
+"#
+
+/// Subframe guard injected into every frame before page scripts run.
+pub const SUBFRAME_GUARD: str = r#"
+(function () {
+  'use strict';
+  if (window.top === window) {
+    return;
+  }
+  try {
+    var handlers = window.webkit && window.webkit.messageHandlers;
+    if (!handlers || !handlers.viewport) {
+      return;
+    }
+    var disabled = {
+      postMessage: function () {
+        console.error('viewport: the page bridge is top-frame only; this is a subframe');
+      },
+    };
+    /* Replace the whole handler where the property allows it, and fall back
+     * to replacing the method on the handler object. WebKit creates these as
+     * ordinary JS properties, but a frame that cannot be guarded must still
+     * not stop the document from running. */
+    try {
+      Object.defineProperty(handlers, 'viewport', {
+        value: disabled,
+        writable: false,
+        configurable: false,
+      });
+      return;
+    } catch (e) {
+    }
+    try {
+      handlers.viewport = disabled;
+      return;
+    } catch (e) {
+    }
+    try {
+      handlers.viewport.postMessage = disabled.postMessage;
+    } catch (e) {
+    }
+  } catch (e) {
+    /* The native handler, when it is still there, is additionally dropped by
+     * each backend's origin policy. Nothing here may throw into the page. */
+  }
+})();
+"#
+
+priv fn hex_digit_lower(v: u32) -> u8 {
+    let zero: u32 = '0'
+    let a: u32 = 'a'
+    if v < 10 { (zero + v).to_u8() } else { (a + (v - 10)).to_u8() }
+}
+
+priv fn hex_digit_upper(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_once_byte(s: str, needle: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == needle {
+            let left: str = s[0..i].clone()
+            let right: str = s[i + 1..s.len()].clone()
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+priv fn split_authority(rest: str) -> str {
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return rest[0..i].clone()
+        }
+    }
+    rest.clone()
+}
+
+priv fn loopback_host(host: str) -> bool {
+    ascii_eq_ignore_case(host, "localhost") || host == "127.0.0.1"
+}
+
+priv fn valid_port(port: str) -> bool {
+    if port.is_empty() { return false }
+    let value: u32 = 0
+    for i in 0..port.len() {
+        let b: u8 = port.byte(i)
+        if b < '0' || b > '9' { return false }
+        value = value * 10 + (b - '0').to_u32()
+        if value > 65535 { return false }
+    }
+    true
+}
+
+priv fn authority_is_loopback(authority: str) -> bool {
+    if authority.is_empty() || authority.contains("@") {
+        return false
+    }
+    if authority.starts_with("[") {
+        let inner: str = authority[1..authority.len()].clone()
+        let .Some((host, tail)) = split_once_byte(inner, ']') else {
+            return false
+        }
+        if !ascii_eq_ignore_case(host, "::1") {
+            return false
+        }
+        if tail.is_empty() { return true }
+        if !tail.starts_with(":") { return false }
+        return valid_port(tail[1..tail.len()].clone())
+    }
+    match split_once_byte(authority, ':') {
+        .Some((host, port)) => loopback_host(host) && valid_port(port),
+        .None => loopback_host(authority),
+    }
+}
+
+/// Origin classifier without the environment override.
+pub fn is_local_shell_url(url: str) -> bool {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed.contains("\\") {
+        return false
+    }
+    let .Some((scheme_raw, rest)) = split_once_byte(trimmed, ':') else {
+        return false
+    }
+    let scheme: str = ascii_lower(scheme_raw)
+    if scheme == "file" {
+        if rest.starts_with("//") {
+            let after: str = rest[2..rest.len()].clone()
+            let authority: str = split_authority(after)
+            if authority.is_empty() {
+                return !after.starts_with("//")
+            }
+            return authority_is_loopback(authority)
+        }
+        return rest.starts_with("/")
+    }
+    if scheme == "http" || scheme == "https" {
+        let after: str = if rest.starts_with("//") { rest[2..rest.len()].clone() } else { "" }
+        let authority: str = split_authority(after)
+        return authority_is_loopback(authority)
+    }
+    false
+}
+
+/// Pure default origin check (`allow_remote = false`). Pass the runtime env
+/// flag to [[shell_url_allowed_with]] when `VIEWPORT_ALLOW_REMOTE_SHELL=1`.
+pub fn shell_url_allowed(url: str) -> bool {
+    is_local_shell_url(url)
+}
+
+/// Origin check with explicit caller-supplied remote-shell override.
+pub fn shell_url_allowed_with(url: str, allow_remote: bool) -> bool {
+    allow_remote || is_local_shell_url(url)
+}
+
+/// Quotes `text` as a JavaScript string literal, escaping quotes, backslashes,
+/// controls, and JS-only line terminators U+2028/U+2029.
+pub fn string_literal(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte('"')
+    for cp in text.chars() {
+        let ch_quote: u32 = '"'
+        let ch_bs: u32 = '\\'
+        let ch_lf: u32 = '\n'
+        let ch_cr: u32 = '\r'
+        let ch_tab: u32 = '\t'
+        if cp == ch_quote {
+            out.push_str("\\\"")
+        } else if cp == ch_bs {
+            out.push_str("\\\\")
+        } else if cp == ch_lf {
+            out.push_str("\\n")
+        } else if cp == ch_cr {
+            out.push_str("\\r")
+        } else if cp == ch_tab {
+            out.push_str("\\t")
+        } else if cp == 0x2028u32 {
+            out.push_str("\\u2028")
+        } else if cp == 0x2029u32 {
+            out.push_str("\\u2029")
+        } else if cp < 0x20u32 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower((cp >> 4) & 0x0fu32))
+            out.push_byte(hex_digit_lower(cp & 0x0fu32))
+        } else {
+            let tmp: [u8; 4] = [0u8; 4]
+            let n: u64 = std.bytes.encode_utf8_at(mut tmp, 0, cp) ?? 0u64
+            if n > 0 { out.push_bytes(tmp[0..n]) }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Script delivering one already-serialized JSON event string to the shell.
+pub fn dispatch(json: str) -> str {
+    let lit: str = string_literal(json)
+    "window.dispatchEvent(new CustomEvent('viewport',{detail:JSON.parse(${lit})}));"
+}
+
+/// Builds the outbound bridge script with `allow_remote = false`.
+pub fn bridge_script(token: str, vars: str, post: str, tail: str) -> str {
+    bridge_script_with(token, vars, post, tail, false)
+}
+
+/// Builds the outbound bridge script with an explicit `allow_remote` gate.
+pub fn bridge_script_with(token: str, vars: str, post: str, tail: str, allow_remote: bool) -> str {
+    let tok: str = string_literal(token)
+    let allow: str = if allow_remote { "true" } else { "false" }
+    let out: str = ""
+    out.push("(function () {\n  'use strict';\n\n")
+    out.push("  /* A frame inside the shell is not the shell. The script is injected into\n")
+    out.push("     every document, including one the shell navigates or reloads to, so this\n")
+    out.push("     is also what keeps a remote document from reaching the transport below\n")
+    out.push("     after a navigation to an origin the policy does not allow. */\n")
+    out.push("  if (window.top !== window) {\n    return;\n  }\n\n")
+    out.push(vars)
+    out.push("  var TOKEN = ")
+    out.push(tok)
+    out.push(";\n  var ALLOW_REMOTE = ")
+    out.push(allow)
+    out.push(";\n\n")
+    out.push("  function bridgeOriginAllowed() {\n")
+    out.push("    try {\n")
+    out.push("      var location = window.location;\n")
+    out.push("      var protocol = (location.protocol || '').toLowerCase();\n")
+    out.push("      var host = (location.hostname || '').toLowerCase();\n")
+    out.push("      if (protocol === 'file:') {\n")
+    out.push("        /* `file://host/path` with a real host is a UNC-style remote path on\n")
+    out.push("           some platforms, so only an empty or loopback authority is allowed —\n")
+    out.push("           the same rule `is_local_shell_url` applies on the Rust side. */\n")
+    out.push("        return host === '' || host === 'localhost' || host === '127.0.0.1' ||\n")
+    out.push("               host === '::1' || host === '[::1]';\n")
+    out.push("      }\n")
+    out.push("      if (protocol !== 'http:' && protocol !== 'https:') {\n")
+    out.push("        return false;\n")
+    out.push("      }\n")
+    out.push("      return host === 'localhost' || host === '127.0.0.1' ||\n")
+    out.push("             host === '::1' || host === '[::1]';\n")
+    out.push("    } catch (e) {\n")
+    out.push("      return false;\n")
+    out.push("    }\n")
+    out.push("  }\n\n")
+    out.push("  if (!ALLOW_REMOTE && !bridgeOriginAllowed()) {\n")
+    out.push("    console.error('viewport: the bridge is disabled on this origin; ' +\n")
+    out.push("                  'set VIEWPORT_ALLOW_REMOTE_SHELL=1 to allow a remote shell');\n")
+    out.push("    return;\n")
+    out.push("  }\n\n")
+    out.push("  var pending = [];\n")
+    out.push("  var scheduled = false;\n\n")
+    out.push(post)
+    out.push("\n  function flush() {\n")
+    out.push("    scheduled = false;\n")
+    out.push("    if (pending.length === 0) {\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    var batch = pending;\n")
+    out.push("    pending = [];\n")
+    out.push("    if (batch.length === 1) {\n")
+    out.push("      post(batch[0], false);\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    post(batch.join('\\n'), true);\n")
+    out.push("  }\n\n")
+    out.push("  window.__viewport_send = function (message) {\n")
+    out.push("    if (typeof message !== 'string') {\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    if (message.indexOf('\\n') !== -1) {\n")
+    out.push("      flush();\n")
+    out.push("      post(message, false);\n")
+    out.push("      return;\n")
+    out.push("    }\n")
+    out.push("    pending.push(message);\n")
+    out.push("    if (!scheduled) {\n")
+    out.push("      scheduled = true;\n")
+    out.push("      Promise.resolve().then(flush);\n")
+    out.push("    }\n")
+    out.push("  };\n\n")
+    out.push("  window.addEventListener('pagehide', flush);\n")
+    out.push("  window.addEventListener('beforeunload', flush);\n\n")
+    out.push(BRIDGE_SHIM)
+    out.push("\n")
+    out.push(tail)
+    out.push("})();\n")
+    out
+}
+
+priv fn is_file_url_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+        || b == '/'
+}
+
+/// Encodes a local filesystem path as a `file://` URL, percent-encoding
+/// backslashes, whitespace, `%`, `#`, `?`, control bytes, and non-ASCII bytes.
+pub fn file_url(path: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 8)
+    out.push_str("file://")
+    if !path.starts_with("/") {
+        out.push_byte('/')
+    }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if is_file_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper((b >> 4) & 0x0fu8))
+            out.push_byte(hex_digit_upper(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? "file:///"
+}

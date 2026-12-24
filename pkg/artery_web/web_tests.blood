@@ -1,0 +1,114 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit tests for `artery.web`.
+namespace artery.web;
+
+test "termination reasons map to recoveries" {
+    assert termination_from_raw(0) == .Crashed
+    assert termination_from_raw(1) == .ExceededMemoryLimit
+    assert termination_from_raw(2) == .TerminatedByApi
+    assert termination_from_raw(99) == .Crashed
+
+    assert termination_is_recoverable(.Crashed)
+    assert termination_is_recoverable(.ExceededMemoryLimit)
+    assert !termination_is_recoverable(.TerminatedByApi)
+    assert termination_message(.Crashed) == "the web process crashed"
+}
+
+test "frame generation bump retires stale tokens" {
+    let g = FrameGeneration.new()
+    let t = FrameToken.from_raw(0x1234, g.current())
+    assert t.is_live(g)
+    g.bump()
+    assert !t.is_live(g)
+    assert g.current() == 1
+}
+
+test "validate_frame_planes enforces 1..=4 planes and non-negative fds" {
+    let empty: Vec<Plane> = []
+    let bad_empty = try {
+        validate_frame_planes(empty.view_of())?
+        false
+    } catch {
+        FrameError.InvalidPlaneCount { count } => count == 0
+        _ => false
+    }
+    assert bad_empty
+
+    let neg: Vec<Plane> = [Plane { fd: -1, offset: 0, stride: 64 }]
+    let bad_neg = try {
+        validate_frame_planes(neg.view_of())?
+        false
+    } catch {
+        FrameError.NegativePlaneFd { plane, fd } => plane == 0 && fd == -1
+        _ => false
+    }
+    assert bad_neg
+
+    let five: Vec<Plane> = [
+        Plane { fd: 3, offset: 0, stride: 64 }
+        Plane { fd: 4, offset: 0, stride: 64 }
+        Plane { fd: 5, offset: 0, stride: 64 }
+        Plane { fd: 6, offset: 0, stride: 64 }
+        Plane { fd: 7, offset: 0, stride: 64 }
+    ]
+    let bad_five = try {
+        validate_frame_planes(five.view_of())?
+        false
+    } catch {
+        FrameError.InvalidPlaneCount { count } => count == 5
+        _ => false
+    }
+    assert bad_five
+
+    let ok_planes: Vec<Plane> = [
+        Plane { fd: 3, offset: 0, stride: 256 }
+        Plane { fd: 4, offset: 128, stride: 256 }
+    ]
+    let ok = try {
+        validate_frame_planes(ok_planes.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    assert ok
+}
+
+test "reload_action handles on-origin, off-origin, and missing shell url" {
+    assert reload_action(.Some("file:///usr/share/viewport/index.html"), true) == .Reload
+    assert reload_action(.Some("https://example.com/"), true) == .LoadShell
+    assert reload_action(.None, true) == .LoadShell
+    assert reload_action(.Some("https://example.com/"), false) == .Nothing
+    assert reload_action(.None, false) == .Nothing
+}
+
+test "shim validates planes and maps evdev buttons" {
+    provide { WpeShim } {
+        let good: Vec<i32> = [3, 4]
+        assert shim_validate_planes(good.view_of())
+        let bad_fd: Vec<i32> = [3, -1]
+        assert !shim_validate_planes(bad_fd.view_of())
+        let bad_count: Vec<i32> = [1, 2, 3, 4, 5]
+        assert !shim_validate_planes(bad_count.view_of())
+        assert map_button(0x110) == 1
+        assert map_button(0x112) == 2
+        assert map_button(0x111) == 3
+    }
+}
+
+test "display config requires both primary and render nodes" {
+    let missing = DisplayConfig {
+        primary_node: ""
+        render_node: "/dev/dri/renderD128"
+        format_codes: []
+        format_modifiers: []
+    }
+    let failed = try {
+        missing.validate()?
+        false
+    } catch {
+        FrameError.MissingDrmNode {} => true
+        _ => false
+    }
+    assert failed
+}

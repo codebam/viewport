@@ -1,0 +1,74 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/global_shortcuts.rs`.
+/// Covers GlobalShortcuts portal interface constant, chord validation (rejecting empty
+/// and modifier-less printable keys), exact-match grant store semantics, and signal encoding.
+namespace artery.tests
+
+test "global shortcuts refuses empty triggers and modifier-less printable keys" {
+    assert artery.services.SHORTCUTS_IFACE == "org.freedesktop.impl.portal.GlobalShortcuts"
+
+    // Empty trigger or empty id refused.
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "ptt", description: "Push to talk", trigger: "",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "", description: "No id", trigger: "CTRL+p",
+    }) is .None
+
+    // Single printable key without Ctrl/Alt/Super refused (prevents keylogging).
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "log", description: "Single key", trigger: "a",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "log2", description: "Shift only", trigger: "Shift+a",
+    }) is .None
+
+    // Command-modified chords accepted.
+    let ok = artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "ptt", description: "Push to talk", trigger: "CTRL+Shift+m",
+    })
+    assert ok is .Some(_)
+    if ok is .Some(g) {
+        assert g.id == "ptt"
+        assert g.has_command_mod
+    }
+
+    // Function keys without command modifier accepted.
+    let fkey = artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "rec", description: "Record", trigger: "F9",
+    })
+    assert fkey is .Some(_)
+    if fkey is .Some(g) {
+        assert !g.has_command_mod
+    }
+}
+
+test "shortcut store requires exact grant match and rejects unknown apps" {
+    let store = artery.services.ShortcutStore.new()
+    let sc1 = artery.services.GrantedShortcut {
+        id: "mute", description: "Mute", chord: "CTRL+m", has_command_mod: true,
+    }
+    let sc2 = artery.services.GrantedShortcut {
+        id: "deafen", description: "Deafen", chord: "CTRL+d", has_command_mod: true,
+    }
+    let pair: Vec<artery.services.GrantedShortcut> = [sc1, sc2]
+    assert !store.covers("org.example.chat", pair.view_of())
+
+    store.remember("org.example.chat", pair.view_of())
+    assert store.covers("org.example.chat", pair.view_of())
+
+    // Unknown app or partial/changed set does not match.
+    assert !store.covers("org.example.stranger", pair.view_of())
+    let changed: Vec<artery.services.GrantedShortcut> = [artery.services.GrantedShortcut {
+        id: "mute", description: "Mute", chord: "ALT+m", has_command_mod: true,
+    }]
+    assert !store.covers("org.example.chat", changed.view_of())
+    let empty: Vec<artery.services.GrantedShortcut> = []
+    assert !store.covers("org.example.chat", empty.view_of())
+}
+
+test "global shortcut signal encoder emits session path, id, timestamp, and options dict" {
+    let enc = artery.services.encode_shortcut_signal("/org/freedesktop/portal/desktop/session/1", "ptt", 123456u64)
+    assert enc.arg_count == 4u32
+    assert enc.buf.len() > 0
+}

@@ -1,0 +1,230 @@
+namespace vein.compositor
+
+pub const BARRIER_IDLE_INTERVAL_NS: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum BlockerKind {
+    FifoBarrier { surface_id: u64 }
+    CommitTiming { target_ns: u64 }
+    SyncobjAcquire { timeline_id: u64, point: u64 }
+}
+
+pub struct BlockedCommit {
+    pub surface_id: u64
+    pub commit_seq: u64
+    pub blockers: Vec<BlockerKind>
+}
+
+/// Holds blocked surface commits until wp-fifo-v1, wp-commit-timing-v1, and
+/// linux-drm-syncobj-v1 blockers clear. Tracks the 1s idle barrier clock state machine.
+pub struct CommitBlockerQueue {
+    pub entries: Vec<BlockedCommit>
+    pub next_seq: u64
+    pub barrier_tick_armed: bool
+    pub last_frame_ns: u64
+    pub cleared_events: Vec<u64>
+}
+
+pub fn CommitBlockerQueue.new() -> CommitBlockerQueue {
+    CommitBlockerQueue {
+        entries: [],
+        next_seq: 1u64,
+        barrier_tick_armed: false,
+        last_frame_ns: 0u64,
+        cleared_events: [],
+    }
+}
+
+pub fn CommitBlockerQueue.is_surface_blocked(q: CommitBlockerQueue, surface_id: u64) -> bool {
+    for entry in q.entries {
+        if entry.surface_id == surface_id && !entry.blockers.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CommitBlockerQueue.pending_count(q: CommitBlockerQueue) -> u64 {
+    q.entries.len()
+}
+
+pub fn CommitBlockerQueue.has_fifo_barriers(q: CommitBlockerQueue) -> bool {
+    for entry in q.entries {
+        for b in entry.blockers {
+            if b is .FifoBarrier { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn CommitBlockerQueue.enqueue_blocked(
+    mut q: CommitBlockerQueue,
+    surface_id: u64,
+    move blockers: Vec<BlockerKind>,
+) -> u64 {
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    q.entries.push(BlockedCommit {
+        surface_id,
+        commit_seq: seq,
+        blockers: move blockers,
+    })
+    seq
+}
+
+/// Earliest CLOCK_MONOTONIC deadline among CommitTiming blockers, if any.
+pub fn CommitBlockerQueue.next_deadline_ns(q: CommitBlockerQueue) -> Option<u64> {
+    let best: Option<u64> = .None
+    for entry in q.entries {
+        for b in entry.blockers {
+            if b is .CommitTiming { target_ns } {
+                best = match best {
+                    .Some(cur) => .Some(std.num.min(cur, target_ns)),
+                    .None => .Some(target_ns),
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Clear all wp-fifo-v1 frame barriers and any wp-commit-timing-v1 deadlines <= now_ns.
+/// Returns the surface IDs whose commits are now completely unblocked (blocker_cleared).
+pub fn CommitBlockerQueue.release_frame_barriers(mut q: CommitBlockerQueue, now_ns: u64) -> Vec<u64> {
+    q.last_frame_ns = now_ns
+    let cleared: Vec<u64> = []
+    let remaining: Vec<BlockedCommit> = []
+
+    for entry in q.entries {
+        let kept: Vec<BlockerKind> = []
+        for b in entry.blockers {
+            match b {
+                .FifoBarrier { .. } => {}
+                .CommitTiming { target_ns } => {
+                    if now_ns < target_ns {
+                        kept.push(b)
+                    }
+                }
+                .SyncobjAcquire { .. } => kept.push(b),
+            }
+        }
+        if kept.is_empty() {
+            cleared.push(entry.surface_id)
+            q.cleared_events.push(entry.surface_id)
+        } else {
+            remaining.push(BlockedCommit {
+                surface_id: entry.surface_id,
+                commit_seq: entry.commit_seq,
+                blockers: move kept,
+            })
+        }
+    }
+
+    q.entries = move remaining
+    cleared
+}
+
+/// Release any wp-commit-timing-v1 blockers whose target timestamp has elapsed.
+pub fn CommitBlockerQueue.release_time_barriers(mut q: CommitBlockerQueue, now_ns: u64) -> Vec<u64> {
+    let cleared: Vec<u64> = []
+    let remaining: Vec<BlockedCommit> = []
+
+    for entry in q.entries {
+        let kept: Vec<BlockerKind> = []
+        for b in entry.blockers {
+            match b {
+                .CommitTiming { target_ns } => {
+                    if now_ns < target_ns {
+                        kept.push(b)
+                    }
+                }
+                _ => kept.push(b),
+            }
+        }
+        if kept.is_empty() {
+            cleared.push(entry.surface_id)
+            q.cleared_events.push(entry.surface_id)
+        } else {
+            remaining.push(BlockedCommit {
+                surface_id: entry.surface_id,
+                commit_seq: entry.commit_seq,
+                blockers: move kept,
+            })
+        }
+    }
+
+    q.entries = move remaining
+    cleared
+}
+
+/// Clear any SyncobjAcquire blockers satisfied by `timeline_id` reaching `signaled_point`.
+pub fn CommitBlockerQueue.signal_syncobj(
+    mut q: CommitBlockerQueue,
+    timeline_id: u64,
+    signaled_point: u64,
+) -> Vec<u64> {
+    let cleared: Vec<u64> = []
+    let remaining: Vec<BlockedCommit> = []
+
+    for entry in q.entries {
+        let kept: Vec<BlockerKind> = []
+        for b in entry.blockers {
+            match b {
+                .SyncobjAcquire { timeline_id: tid, point } => {
+                    if !(tid == timeline_id && signaled_point >= point) {
+                        kept.push(b)
+                    }
+                }
+                _ => kept.push(b),
+            }
+        }
+        if kept.is_empty() {
+            cleared.push(entry.surface_id)
+            q.cleared_events.push(entry.surface_id)
+        } else {
+            remaining.push(BlockedCommit {
+                surface_id: entry.surface_id,
+                commit_seq: entry.commit_seq,
+                blockers: move kept,
+            })
+        }
+    }
+
+    q.entries = move remaining
+    cleared
+}
+
+/// Drain surface IDs recorded as `blocker_cleared`.
+pub fn CommitBlockerQueue.drain_cleared(mut q: CommitBlockerQueue) -> Vec<u64> {
+    std.mem.replace(mut q.cleared_events, [])
+}
+
+/// Compute the next timer delay (in ns) for the 1s idle barrier clock state machine.
+/// Returns `Some(delay_ns)` to arm on `EventLoop.arm_timer_once_ns`, or `None` to disarm.
+pub fn CommitBlockerQueue.arm_barrier_tick(mut q: CommitBlockerQueue, now_ns: u64) -> Option<u64> {
+    let deadline_delay: Option<u64> = if q.next_deadline_ns() is .Some(target_ns) {
+        let delta = if target_ns > now_ns { target_ns - now_ns } else { 1u64 }
+        .Some(delta)
+    } else {
+        .None
+    }
+
+    let fifo_delay: Option<u64> = if q.has_fifo_barriers() {
+        let elapsed = if now_ns >= q.last_frame_ns { now_ns - q.last_frame_ns } else { 0u64 }
+        let rem = if elapsed >= BARRIER_IDLE_INTERVAL_NS { 1u64 } else { BARRIER_IDLE_INTERVAL_NS - elapsed }
+        .Some(rem)
+    } else {
+        .None
+    }
+
+    let chosen: Option<u64> = match (deadline_delay, fifo_delay) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+    q.barrier_tick_armed = chosen.is_some()
+    chosen
+}

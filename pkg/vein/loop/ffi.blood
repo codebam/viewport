@@ -1,0 +1,92 @@
+namespace vein.loop
+
+pub const EV_FD: u32 = 1u32
+pub const EV_TIMER: u32 = 2u32
+pub const EV_SIGNAL: u32 = 3u32
+pub const EV_WAKE: u32 = 4u32
+
+pub const MASK_IN: u32 = 0x01u32
+pub const MASK_OUT: u32 = 0x02u32
+pub const MASK_ERR: u32 = 0x04u32
+pub const MASK_HUP: u32 = 0x08u32
+
+pub const SIG_TERM: u32 = 0x01u32
+pub const SIG_INT: u32 = 0x02u32
+pub const SIG_CHLD: u32 = 0x04u32
+pub const SIG_USR1: u32 = 0x08u32
+pub const SIG_DEFAULT: u32 = 0x0Fu32
+
+@repr(C)
+@derive(Copy)
+pub struct RawLoopEvent {
+    pub token: u64
+    pub kind: u32
+    pub fd: i32
+    pub events_mask: u32
+    pub _pad: u32
+    pub timer_expirations: u64
+    pub signal_no: i32
+    pub _pad2: i32
+}
+
+pub fn RawLoopEvent.zero() -> RawLoopEvent {
+    RawLoopEvent {
+        token: 0u64,
+        kind: 0u32,
+        fd: -1i32,
+        events_mask: 0u32,
+        _pad: 0u32,
+        timer_expirations: 0u64,
+        signal_no: 0i32,
+        _pad2: 0i32,
+    }
+}
+
+pub shareable extern service VeinLoopSys {
+    fn clock_monotonic_ns() -> u64 = "vein_loop_clock_monotonic_ns"
+
+    fn epoll_create() -> i32 = "vein_loop_epoll_create"
+    fn epoll_add(epfd: i32, fd: i32, mask: u32, token: u64) -> i32 = "vein_loop_epoll_add"
+    fn epoll_mod(epfd: i32, fd: i32, mask: u32, token: u64) -> i32 = "vein_loop_epoll_mod"
+    fn epoll_del(epfd: i32, fd: i32) -> i32 = "vein_loop_epoll_del"
+    fn epoll_close(epfd: i32) = "vein_loop_epoll_close"
+    fn close_fd(fd: i32) = "vein_loop_close_fd"
+
+    fn timer_create() -> i32 = "vein_loop_timer_create"
+    fn timer_set(tfd: i32, initial_ns: u64, interval_ns: u64) -> i32 = "vein_loop_timer_set"
+    fn timer_disarm(tfd: i32) -> i32 = "vein_loop_timer_disarm"
+    fn timer_read(tfd: i32) -> u64 = "vein_loop_timer_read"
+
+    fn signal_create(sig_mask: u32) -> i32 = "vein_loop_signal_create"
+    fn signal_read(sfd: i32) -> i32 = "vein_loop_signal_read"
+
+    fn waker_create() -> i32 = "vein_loop_waker_create"
+    fn waker_wake(efd: i32) -> i32 = "vein_loop_waker_wake"
+    fn waker_drain(efd: i32) -> u64 = "vein_loop_waker_drain"
+
+    fn poll(
+        epfd: i32,
+        timeout_ms: i32,
+        @ptr mut out_events: [RawLoopEvent],
+        max_events: u32,
+        timer_fd: i32,
+        signal_fd: i32,
+        wake_fd: i32,
+    ) -> i32 = "vein_loop_poll"
+
+    // Test helpers for memfd / SHM SIGBUS / socketpair tests
+    fn test_memfd_create(name: std.ffi.CStr, size_bytes: u64) -> i32 = "vein_loop_test_memfd_create"
+    fn test_memfd_truncate(fd: i32, new_size_bytes: u64) -> i32 = "vein_loop_test_memfd_truncate"
+    fn test_memfd_write(fd: i32, offset: u64, @ptr data: [u8], len: std.ffi.CSize) -> i32 = "vein_loop_test_memfd_write"
+    fn test_memfd_close(fd: i32) = "vein_loop_test_memfd_close"
+    fn test_socketpair(mut out_server_fd: i32, mut out_client_fd: i32) -> i32 = "vein_loop_test_socketpair"
+    fn test_shm_client_hello(client_fd: i32) -> i32 = "vein_loop_test_shm_client_hello"
+    fn test_shm_client_attach(
+        client_fd: i32,
+        memfd: i32,
+        pool_size: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> i32 = "vein_loop_test_shm_client_attach"
+}

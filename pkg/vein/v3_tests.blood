@@ -1,0 +1,175 @@
+namespace vein
+
+test "hostile xkb keymap fd truncated smaller than claimed size is rejected without SIGBUS" {
+    provide { backend.VeinBackendSys } {
+        let sample = std.bytes.of_str("xkb_keymap { xkb_keycodes {}; };\n")
+        // Actual file truncated to 10 bytes while claiming 4096 bytes
+        let fd = backend.VeinBackendSys.xkb_create_test_memfd(
+            sample.view_of(),
+            std.ffi.CSize.from_u64(sample.len()),
+            10u64,
+        )
+        assert fd >= 0i32
+        let res = backend.XkbState.from_fd_safe(fd, 4096u64)
+        assert res is .None
+        // Also reject oversize > 16 MiB
+        let oversize = backend.XkbState.from_fd_safe(fd, backend.XKB_MAX_KEYMAP_SIZE + 1u64)
+        assert oversize is .None
+        backend.VeinBackendSys.seat_fd_close(fd)
+    }
+}
+
+test "in-place KeyboardHandle.set_xkb_config preserves focus, pressed keys, and repeat info" {
+    provide { backend.VeinBackendSys } {
+        let kbd = seat.KeyboardHandle.new(backend.XkbConfig.default())
+        kbd.set_focus(seat.FocusTarget.Wayland { surface_id: 42u64 })
+        kbd.set_repeat_info(40i32, 250i32)
+        kbd.press_key(30u32) // KEY_A
+        kbd.press_key(42u32) // KEY_LEFTSHIFT
+        kbd.add_wl_keyboard(9001u64)
+
+        let fr = backend.XkbConfig {
+            rules: "",
+            model: "",
+            layout: "fr",
+            variant: "",
+            options: "",
+        }
+        assert kbd.set_xkb_config_inplace(fr)
+        assert kbd.keymap_generation == 1u32
+        assert kbd.keymap_events_sent == 1u32
+        assert kbd.focus.surface_id() == 42u64
+        assert kbd.repeat_rate == 40i32
+        assert kbd.repeat_delay == 250i32
+        assert kbd.is_key_pressed(30u32)
+        assert kbd.is_key_pressed(42u32)
+        assert kbd.xkb_config.layout == "fr"
+
+        // Second reload preserves everything again
+        assert kbd.set_xkb_config_inplace(backend.XkbConfig.default())
+        assert kbd.keymap_generation == 2u32
+        assert kbd.keymap_events_sent == 2u32
+        assert kbd.focus.surface_id() == 42u64
+        assert kbd.is_key_pressed(30u32)
+
+        kbd.destroy()
+    }
+}
+
+test "non-reentrant PointerHandle grab release flushes RefreshFocus without deadlock" {
+    let ptr = seat.PointerHandle.new()
+    ptr.set_focus(seat.FocusTarget.Wayland { surface_id: 10u64 }, 1u32)
+    ptr.set_grab(seat.PointerGrab {
+        kind: .Move,
+        target: seat.FocusTarget.Wayland { surface_id: 10u64 },
+        serial: 2u32,
+        button: 272u32,
+        start_x: 100.0,
+        start_y: 200.0,
+        active: true,
+    })
+    assert ptr.is_grabbed()
+
+    // Motion during grab queues Motion instead of re-entering
+    ptr.motion_step(150.0, 220.0, 10u32)
+    assert ptr.pending_cmds.len() == 1u64
+
+    // Button press + release ends grab and queues RefreshFocus
+    ptr.button_step(272u32, true, 3u32)
+    ptr.button_step(272u32, false, 4u32)
+    assert !ptr.is_grabbed()
+    assert ptr.pending_cmds.len() == 2u64
+
+    // Flush processes both queued commands sequentially and updates focus
+    let flushed = ptr.flush_pending(seat.FocusTarget.Wayland { surface_id: 20u64 }, 5u32)
+    assert flushed == 2u32
+    assert ptr.refresh_count == 1u32
+    assert ptr.focus.surface_id() == 20u64
+    assert ptr.pending_cmds.len() == 0u64
+    assert !ptr.flushing
+}
+
+test "pure-Blood EIS handshake, strict capability gating, and ei_device frame decode" {
+    // Only grant keyboard + pointer (NOT touchscreen)
+    let granted = backend.EI_CAP_KEYBOARD | backend.EI_CAP_POINTER
+    let srv = backend.EiServer.new_in_memory(granted)
+    srv.send_handshake_version(1u32)
+
+    // Client handshake_version
+    let p_ver: Vec<u8> = []
+    backend.ei_push_u32(mut p_ver, 1u32)
+    let m_ver = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_HANDSHAKE_VERSION, p_ver.view_of())
+    srv.feed_bytes(m_ver.view_of())
+
+    // Client context_type = sender
+    let p_ct: Vec<u8> = []
+    backend.ei_push_u32(mut p_ct, backend.EI_CTX_TYPE_SENDER)
+    let m_ct = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_CONTEXT_TYPE, p_ct.view_of())
+    srv.feed_bytes(m_ct.view_of())
+
+    // Client name
+    let p_nm: Vec<u8> = []
+    backend.ei_push_str(mut p_nm, "test-eis-client")
+    let m_nm = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_NAME, p_nm.view_of())
+    srv.feed_bytes(m_nm.view_of())
+
+    // Client finish
+    let m_fin = backend.ei_build_msg(backend.EI_OBJ_HANDSHAKE, backend.EI_HS_REQ_FINISH, [])
+    srv.feed_bytes(m_fin.view_of())
+    assert srv.handshake_done
+    assert srv.client_name == "test-eis-client"
+
+    // Client asks to bind keyboard + pointer + touchscreen (touchscreen MUST be stripped!)
+    let p_bind: Vec<u8> = []
+    backend.ei_push_u64(mut p_bind, (backend.EI_CAP_KEYBOARD | backend.EI_CAP_POINTER | backend.EI_CAP_TOUCHSCREEN).to_u64())
+    let m_bind = backend.ei_build_msg(srv.seat_id, backend.EI_SEAT_REQ_BIND, p_bind.view_of())
+    srv.feed_bytes(m_bind.view_of())
+    assert srv.bound_caps == granted
+    assert (srv.bound_caps & backend.EI_CAP_TOUCHSCREEN) == 0u32
+
+    // Send start_emulating, pointer motion, unauthorized touch (ignored), and frame
+    let p_start: Vec<u8> = []
+    backend.ei_push_u32(mut p_start, 1u32)
+    backend.ei_push_u32(mut p_start, 7u32)
+    srv.feed_bytes(backend.ei_build_msg(srv.device_id, backend.EI_DEV_REQ_START_EMULATING, p_start.view_of()).view_of())
+
+    let p_mot: Vec<u8> = []
+    backend.ei_push_f32(mut p_mot, 12.5f32)
+    backend.ei_push_f32(mut p_mot, -4.0f32)
+    srv.feed_bytes(backend.ei_build_msg(srv.ptr_id, backend.EI_PTR_REQ_MOTION_REL, p_mot.view_of()).view_of())
+
+    // Unauthorized touchscreen down must be ignored
+    let p_tch: Vec<u8> = []
+    backend.ei_push_u32(mut p_tch, 0u32)
+    backend.ei_push_f32(mut p_tch, 10.0f32)
+    backend.ei_push_f32(mut p_tch, 20.0f32)
+    srv.feed_bytes(backend.ei_build_msg(srv.touch_id, backend.EI_TCH_REQ_DOWN, p_tch.view_of()).view_of())
+
+    let p_frm: Vec<u8> = []
+    backend.ei_push_u32(mut p_frm, 99u32)
+    backend.ei_push_u64(mut p_frm, 1234567u64)
+    srv.feed_bytes(backend.ei_build_msg(srv.device_id, backend.EI_DEV_REQ_FRAME, p_frm.view_of()).view_of())
+
+    let evs = srv.take_events()
+    assert evs.len() == 3u64
+    assert srv.last_serial == 99u32
+    assert match evs[0] { .StartEmulating { sequence } => sequence == 7u32, _ => false }
+    assert match evs[1] { .PointerMotion { .. } => true, _ => false }
+    assert match evs[2] { .Frame { serial, timestamp_usec } => serial == 99u32 && timestamp_usec == 1234567u64, _ => false }
+}
+
+test "GPU reset recovery ladder transitions deterministically" {
+    let ladder = backend.GpuRecoveryLadder.new()
+    assert ladder.state == .Healthy
+
+    assert ladder.on_failure() == .PageFlipRetry
+    assert ladder.on_failure() == .PageFlipRetry
+    assert ladder.on_failure() == .ModesetReconfigure
+    assert ladder.on_failure() == .DeviceReopen
+    assert ladder.on_failure() == .FallbackRenderer
+    assert ladder.on_failure() == .FallbackRenderer
+
+    ladder.on_success()
+    assert ladder.state == .Healthy
+    assert ladder.consecutive_failures == 0u32
+}

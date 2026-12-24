@@ -52,9 +52,36 @@ status=0
 check_one() {
   local name="$1" found="$2"
   if [ "$found" != "$expected" ]; then
-    echo "check-versions: $name is ${found:-unset}, Cargo.toml is $expected" >&2
+    echo "check-versions: $name is ${found:-unset}, apps/artery/package.blood is $expected" >&2
     status=1
   fi
+}
+
+# blood_version <file> — extract `version: "..."` from a Blood package manifest.
+blood_version() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    text = open(path, encoding="utf-8").read()
+    m = re.search(r'(?m)^\s*version:\s*"([^"]+)"', text)
+    print(m.group(1) if m else "")
+except Exception as exc:
+    print(f"check-versions: {path}: {exc}", file=sys.stderr)
+    print()
+PY
+}
+
+# flake_workspace_version — extract `workspaceVersion = "..."` from flake.nix.
+flake_workspace_version() {
+  python3 - <<'PY'
+import re
+text = open("flake.nix", encoding="utf-8").read()
+m = re.search(r'(?m)^\s*workspaceVersion\s*=\s*"([^"]+)"', text)
+print(m.group(1) if m else "")
+PY
 }
 
 # toml_version <file> <key>... — the string at that key path, or empty
@@ -545,30 +572,14 @@ sys.exit(1 if problems else 0)
 PY
 }
 
-expected="$(toml_version Cargo.toml workspace package version)"
+expected="$(blood_version apps/artery/package.blood)"
 if [ -z "$expected" ]; then
-  echo "check-versions: no version found in Cargo.toml" >&2
+  echo "check-versions: no version found in apps/artery/package.blood" >&2
   exit 1
 fi
 
-check_one "crates/viewport-shell-cef/Cargo.toml" \
-  "$(toml_version crates/viewport-shell-cef/Cargo.toml package version)"
-check_one "crates/viewport-shell-servo/Cargo.toml" \
-  "$(toml_version crates/viewport-shell-servo/Cargo.toml package version)"
-
-# The two derivations spell their version identically, so both literals
-# are taken — each via the `pname` in its own attrset, which also skips
-# the WPE WebKit overlay's own version — and both are checked: checking
-# the first twice would let the second drift.
-mapfile -t flake_found < <(flake_versions)
-if [ "${#flake_found[@]}" -ne 2 ]; then
-  echo "check-versions: expected 2 versions in flake.nix, found ${#flake_found[@]}" >&2
-  status=1
-else
-  for version in "${flake_found[@]}"; do
-    check_one "flake.nix" "$version"
-  done
-fi
+check_one "workspace.blood (exists)" "$([ -f workspace.blood ] && echo "$expected" || echo missing)"
+check_one "flake.nix (workspaceVersion)" "$(flake_workspace_version)"
 
 check_one "package.json" \
   "$(json_version package.json version)"

@@ -1,0 +1,278 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Shared harness helpers for `artery` native Blood integration test suites.
+///
+/// Safety rules enforced by this harness:
+/// - Never kills any live `viewport` process (never shells out to `pkill`).
+/// - Uses ephemeral per-test `$XDG_RUNTIME_DIR` directories keyed by PID + counter.
+/// - Captures tail lines of startup logs on failure for diagnostics.
+/// - Tracks spawned child PIDs explicitly inside `TestCompositor`.
+namespace artery.tests
+
+/// Ephemeral test runtime directory owning only the files it creates.
+pub struct TestRuntimeDir {
+    pub path: str
+    pub seq: u64
+}
+
+/// Tail the last `max_lines` lines of a log buffer for startup failure reporting.
+pub fn tail_log_lines(log: str, max_lines: u64) -> str {
+    if log.is_empty() || max_lines == 0 {
+        return ""
+    }
+    let lines = log.split("\n")
+    let total = lines.len()
+    let start = if total > max_lines { total - max_lines } else { 0 }
+    let out = std.bytes.Bytes.new()
+    for i in start..total {
+        if i > start {
+            out.push_byte('\n')
+        }
+        out.push_str(lines[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Create an ephemeral runtime directory path under `/tmp/artery-test-<pid>-<tag>-<ns>`.
+pub fn make_runtime_dir_path(tag: str) -> str needs { artery.sys.ArterySys } {
+    let pid = artery.sys.ArterySys.getpid()
+    let ns = artery.sys.ArterySys.monotonic_ns()
+    "/tmp/artery-test-$pid-$tag-$ns"
+}
+
+/// Create an ephemeral runtime directory on disk (`mkdir -p` semantics via `std.sys.Fs`).
+pub fn create_runtime_dir(tag: str) -> Result<TestRuntimeDir, str> needs { std.sys.Fs, artery.sys.ArterySys } {
+    let path = make_runtime_dir_path(tag)
+    let _ = std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => return .Err("create_dir_all($path) failed")
+    }
+    .Ok(TestRuntimeDir { path, seq: 0 })
+}
+
+/// Build a unique socket path inside this ephemeral runtime directory.
+pub fn TestRuntimeDir.next_socket_path(mut r#self: TestRuntimeDir, name: str) -> str {
+    r#self.seq += 1
+    std.path.join(r#self.path, "artery-$name-${r#self.seq}.sock")
+}
+
+/// Clean up a socket file inside the runtime directory (never touches outside paths).
+pub fn cleanup_socket(path: str) needs { artery.sys.ArterySys } {
+    if !path.is_empty() {
+        let _ = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.unlink(cp) }
+    }
+}
+
+/// Tracked headless compositor process descriptor (never uses `pkill`).
+pub struct TestCompositor {
+    pub pid: i32 = -1
+    pub socket_path: str = ""
+    pub runtime_dir: str = ""
+    pub log_buf: str = ""
+}
+
+pub fn TestCompositor.is_running(r#self: TestCompositor) -> bool needs { artery.sys.ArterySys } {
+    if r#self.pid <= 0 {
+        return false
+    }
+    let (rc, _) = artery.sys.try_wait_child(r#self.pid)
+    rc == 0
+}
+
+pub fn TestCompositor.stop(mut r#self: TestCompositor) needs { artery.sys.ArterySys } {
+    if r#self.pid > 0 {
+        let _ = artery.sys.ArterySys.kill(r#self.pid, artery.sys.SIGTERM)
+        let _ = artery.sys.try_wait_child(r#self.pid)
+        r#self.pid = -1
+    }
+    cleanup_socket(r#self.socket_path)
+}
+
+pub fn TestCompositor.failure_report(r#self: TestCompositor, reason: str) -> str {
+    let tail = tail_log_lines(r#self.log_buf, 40)
+    if tail.is_empty() {
+        "compositor failure: $reason (no log output)"
+    } else {
+        "compositor failure: $reason\n--- log tail ---\n$tail"
+    }
+}
+
+/// Minimal AF_UNIX control-socket client for talking to a live `IpcServer` listener.
+pub struct TestSocketClient {
+    pub fd: i32 = -1
+    pub rx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn TestSocketClient.connect(path: str) -> Result<TestSocketClient, str> needs { artery.sys.ArterySys } {
+    let fd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err("socket path contains NUL") }; artery.sys.ArterySys.unix_connect(cp, 0) }
+    if fd < 0 {
+        return .Err("unix_connect($path) failed (errno ${0 - fd})")
+    }
+    .Ok(TestSocketClient { fd, rx_buf: std.bytes.Bytes.new() })
+}
+
+pub fn TestSocketClient.send_line(r#self: TestSocketClient, line: str) -> Result<(), str> needs { artery.sys.ArterySys } {
+    let payload = if line.ends_with("\n") { line } else { "$line\n" }
+    let raw = std.bytes.of_str(payload)
+    let bytes = raw.view_of()
+    loop (off: u64 = 0) {
+        if off >= bytes.len() {
+            return .Ok(())
+        }
+        let n = artery.sys.ArterySys.fd_write(r#self.fd, bytes[off..], bytes.len() - off)
+        if n < 0 {
+            let err = 0 - n
+            if err == 11 {
+                let _ = artery.sys.ArterySys.fd_poll(r#self.fd, artery.sys.POLL_OUT, 500)
+                continue(off)
+            }
+            return .Err("fd_write failed (errno $err)")
+        }
+        continue(off + n.to_u64())
+    }
+}
+
+pub fn TestSocketClient.recv_line(mut r#self: TestSocketClient, timeout_ms: i32) -> Result<str, str> needs { artery.sys.ArterySys } {
+    let scratch: [u8; 4096] = [0; 4096]
+    loop {
+        let vb = r#self.rx_buf.view_of()
+        let nl = loop (i: u64 = 0) {
+            if i >= vb.len() { break vb.len() }
+            if vb[i] == '\n' { break i }
+            continue(i + 1)
+        }
+        if nl < vb.len() {
+            let line = std.text.from_utf8_lossy(vb[0..nl])
+            let tail = vb[nl + 1..].to_vec()
+            r#self.rx_buf = std.bytes.Bytes.from_vec(move tail)
+            return .Ok(line)
+        }
+        let ready = artery.sys.ArterySys.fd_poll(r#self.fd, artery.sys.POLL_IN, timeout_ms)
+        if ready <= 0 {
+            return .Err("timed out waiting for control socket line")
+        }
+        let n = artery.sys.ArterySys.fd_read(r#self.fd, mut scratch, 4096)
+        if n <= 0 {
+            return .Err("control socket closed before newline")
+        }
+        r#self.rx_buf.push_bytes(scratch[0..n.to_u64()])
+    }
+}
+
+pub fn TestSocketClient.close(mut r#self: TestSocketClient) needs { artery.sys.ArterySys } {
+    if r#self.fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(r#self.fd)
+        r#self.fd = -1
+    }
+}
+
+/// Construct a deterministic headless `ArteryState` (1920x1080 default output).
+pub fn new_test_state() -> artery.state.ArteryState {
+    artery.state.ArteryState.new(1920, 1080)
+}
+
+/// Register a synthetic in-memory IPC client on `state.ipc` (no socket fd required).
+pub fn add_mock_ipc_client(
+    mut state: artery.state.ArteryState,
+    trusted: bool,
+    is_shell: bool,
+) -> u64 {
+    let id = state.ipc.next_client_id
+    state.ipc.next_client_id += 1
+    state.ipc.clients.push(artery.ipc.server.IpcClient {
+        id,
+        fd: -1,
+        pid: if is_shell { 1001 } else { 2002 },
+        exe: if trusted { .Some("/usr/bin/artery") } else { .Some("/usr/bin/other") },
+        trusted,
+        is_shell,
+    })
+    id
+}
+
+/// Read and clear all queued outbound JSON lines for a mock IPC client.
+pub fn take_client_lines(mut state: artery.state.ArteryState, client_id: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..state.ipc.clients.len() {
+        if state.ipc.clients[i].id == client_id {
+            let raw = state.ipc.clients[i].tx_buf.to_str() ?? ""
+            state.ipc.clients[i].tx_buf = std.bytes.Bytes.new()
+            if raw.is_empty() {
+                return lines
+            }
+            let parts = raw.split("\n")
+            for j in 0..parts.len() {
+                let p = parts[j]
+                if !p.is_empty() {
+                    lines.push(p.clone())
+                }
+            }
+            return lines
+        }
+    }
+    lines
+}
+
+/// Map a synthetic Wayland or X11 window directly into `state`, place it, and add it to `stack_order`.
+pub fn add_placed_view(
+    mut state: artery.state.ArteryState,
+    surface_id: u64,
+    app_id: str,
+    title: str,
+    rect: artery.state.views.Rect,
+    is_x11: bool,
+) -> u32 {
+    let id = state.views.insert(surface_id, is_x11, .None)
+    if state.views.find_index(id) is .Some(idx) {
+        state.views.items[idx].app_id = app_id.clone()
+        state.views.items[idx].title = title.clone()
+        state.views.items[idx].mapped = true
+        state.views.items[idx].placed = true
+        state.views.items[idx].visible = true
+        state.views.items[idx].output_name = "HEADLESS-1"
+        state.views.items[idx].box_rect = rect
+    }
+    state.stack_order.push(id)
+    id
+}
+
+/// Dispatch one JSON line through the real `artery.ipc.server.dispatch_line` pipeline.
+pub fn dispatch_json(
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    line: str,
+) needs { artery.sys.ArterySys } {
+    artery.ipc.server.dispatch_line(mut state, client_id, line)
+}
+
+/// Check whether a frame contains at least one element in `band`.
+pub fn frame_has_band(
+    frame: artery.state.render_frame.OutputFrame,
+    band: artery.state.render_frame.RenderBand,
+) -> bool {
+    for i in 0..frame.elements.len() {
+        if frame.elements[i].band == band {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the index of the first element in `frame` matching `band`.
+pub fn frame_band_index(
+    frame: artery.state.render_frame.OutputFrame,
+    band: artery.state.render_frame.RenderBand,
+) -> Option<u64> {
+    for i in 0..frame.elements.len() {
+        if frame.elements[i].band == band {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "common harness tail_log_lines bounds output" {
+    assert tail_log_lines("", 5) == ""
+    let sample = "line1\nline2\nline3\nline4\nline5"
+    assert tail_log_lines(sample, 2) == "line4\nline5"
+    assert tail_log_lines(sample, 10) == sample
+    assert tail_log_lines(sample, 0) == ""
+}

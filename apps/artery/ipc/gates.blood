@@ -1,0 +1,102 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.ipc.gates
+
+/// Read-only queries allowed for any same-UID client on the control socket.
+pub fn reads_only(req_type: str) -> bool {
+    match req_type {
+        "view.query"
+        | "clipboard.query"
+        | "notification.list"
+        | "output.query"
+        | "extensions.query"
+        | "session.lock.query"
+        | "config.query" => true
+        _ => false,
+    }
+}
+
+/// Requests that move keyboard focus (refused while session is locked).
+pub fn moves_focus(req_type: str) -> bool {
+    match req_type {
+        "view.focus" | "background.focus" | "shell.focus" | "shell.overview" => true
+        _ => false,
+    }
+}
+
+/// Requests that act on the host/session (refused while locked).
+/// `power.action` is intentionally allowed so the lock screen can suspend/reboot/poweroff.
+pub fn acts_while_locked(req_type: str) -> bool {
+    match req_type {
+        "shell.exec"
+        | "input.key"
+        | "input.button"
+        | "input.pointer"
+        | "input.scroll"
+        | "bind.add"
+        | "ai.login"
+        | "launcher.launch"
+        | "quit"
+        | "view.close"
+        | "output.configure"
+        | "tray.activate"
+        | "tray.menu.click"
+        | "tray.menu.key"
+        | "notification.action"
+        | "extensions.reload"
+        | "config.extensions"
+        | "clipboard.paste"
+        | "clipboard.forget" => true
+        _ => false,
+    }
+}
+
+/// Return the wire error context when a locked-state synthetic input request is refused.
+pub fn locked_input_context(req_type: str) -> Option<str> {
+    match req_type {
+        "input.key" => .Some("input.key")
+        "input.button" => .Some("input.button")
+        "input.pointer" => .Some("input.pointer")
+        "input.scroll" => .Some("input.scroll")
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GateVerdict {
+    Allow
+    DropLocked
+    RejectUntrusted
+    RejectLockedInput
+    RejectLockedOsk
+}
+
+/// Combined trust + lock authorization gate matching `crates/viewport/src/apply.rs::apply`.
+pub fn authorize_request(
+    req_type: str,
+    client_id: u64,
+    client_trusted: bool,
+    client_is_shell: bool,
+    locked: bool,
+    lock_owned_by_shell: bool,
+    lock_screen_drawing: bool
+) -> GateVerdict {
+    if client_id != 0 && !reads_only(req_type) && !client_trusted {
+        return .RejectUntrusted
+    }
+    if locked && moves_focus(req_type) {
+        return .DropLocked
+    }
+    if locked && acts_while_locked(req_type) {
+        if locked_input_context(req_type).is_some() {
+            return .RejectLockedInput
+        }
+        return .DropLocked
+    }
+    if locked && req_type == "osk.key" {
+        let from_shell = client_id == 0 || client_is_shell
+        if !from_shell || !lock_owned_by_shell || !lock_screen_drawing {
+            return .RejectLockedOsk
+        }
+    }
+    .Allow
+}

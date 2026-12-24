@@ -1,0 +1,821 @@
+/// SPDX-License-Identifier: MIT
+/// Outbound IPC events: compositor to shell. Ports `crates/viewport-ipc/src/event.rs`.
+namespace artery_ipc
+
+/// A message from the compositor to the shell (48 variants).
+@derive(std.Eq)
+pub enum Event {
+    ViewAdded(ViewAdded),
+    ViewRemoved { id: u32 },
+    ViewAnr { id: u32, app_id: str, title: str },
+    ViewAnrResolved { id: u32 },
+    ViewProps {
+        id: u32,
+        title: str,
+        app_id: str,
+        tag: Option<str>,
+        icon: Option<str>,
+        content: str,
+    },
+    ViewParent { id: u32, parent: Option<u32> },
+    ViewConfigured { id: u32, width: i32, height: i32 },
+    ViewFocused { id: u32 },
+    SnapshotComplete(SnapshotComplete),
+    WorkspaceRequest {
+        action: str,
+        id: Option<str>,
+        name: Option<str>,
+        output: Option<str>,
+    },
+    Config(std.Box<Config>),
+    ConfigSaved { path: str },
+    Modifiers { logo: bool },
+    SessionRestore { state: str },
+    SessionLockState { locked: bool },
+    SessionLock { generation: u64, can_authenticate: bool },
+    SessionLockError { generation: u64, message: str },
+    SessionUnlock,
+    NotificationAdd(Notification),
+    NotificationClose { id: u32 },
+    NotificationHistory { entries: Vec<Notification> },
+    TrayUpdate { items: Vec<TrayItem> },
+    TrayMenu { id: str, x: i32, y: i32, items: Vec<TrayMenuItem> },
+    TrayMenuClosed { id: str },
+    ClipboardHistory { entries: Vec<ClipboardEntry> },
+    LauncherList { generation: u64, apps: Vec<LauncherApp> },
+    MprisUpdate { player: Option<MprisPlayer> },
+    PowerUpdate(PowerSnapshot),
+    OskWanted { wanted: bool },
+    NetworkUpdate(NetworkSnapshot),
+    BluetoothUpdate(BluetoothSnapshot),
+    StatusUpdate {
+        cpu: f64,
+        memory: f64,
+        load: f64,
+        net_rx: f64,
+        net_tx: f64,
+        disk_free: f64,
+        disk_total: f64,
+        mounts: Vec<MountUsage>,
+        volume: f64,
+        muted: bool,
+        mic_volume: f64,
+        mic_muted: bool,
+        brightness: f64,
+        osd: Option<StatusOsd>,
+    },
+    AiUsage { usage: Vec<AiUsage> },
+    AiAuth {
+        provider: str,
+        state: str,
+        url: Option<str>,
+        code: Option<str>,
+        message: Option<str>,
+    },
+    OutputLayout { outputs: Vec<OutputInfo> },
+    ShellCommand { command: str, args: Vec<str> },
+    GestureBegin { kind: GestureKind, fingers: u32 },
+    GestureUpdate {
+        kind: GestureKind,
+        dx: f64,
+        dy: f64,
+        scale: Option<f64>,
+        rotation: Option<f64>,
+    },
+    GestureEnd { kind: GestureKind, cancelled: bool },
+    ScreencastPick {
+        id: u32,
+        sources: Vec<CastSource>,
+        selected: u32,
+        devices: Vec<str>,
+        purpose: str,
+    },
+    ScreencastPickDone { id: u32 },
+    ScreencastActive { active: bool },
+    ShortcutsPick { id: u32, app: str, shortcuts: Vec<ShortcutRow> },
+    ShortcutsPickDone { id: u32 },
+    ShellReload,
+    ExtensionsList { extensions: Vec<ShellExtension> },
+    ExtensionsChanged {
+        extensions: Vec<ShellExtension>,
+        changed: Vec<str>,
+        removed: Vec<str>,
+    },
+    Error { context: str, message: str },
+}
+
+/// Returns the wire `"type"` name for `e`.
+pub fn Event.wire_name(e: Event) -> str {
+    match e {
+        .ViewAdded(_) => "view.added",
+        .ViewRemoved { .. } => "view.removed",
+        .ViewAnr { .. } => "view.anr",
+        .ViewAnrResolved { .. } => "view.anr_resolved",
+        .ViewProps { .. } => "view.props",
+        .ViewParent { .. } => "view.parent",
+        .ViewConfigured { .. } => "view.configured",
+        .ViewFocused { .. } => "view.focused",
+        .SnapshotComplete(_) => "viewport.snapshot.complete",
+        .WorkspaceRequest { .. } => "workspace.request",
+        .Config(_) => "config",
+        .ConfigSaved { .. } => "config.saved",
+        .Modifiers { .. } => "modifiers",
+        .SessionRestore { .. } => "session.restore",
+        .SessionLockState { .. } => "session.lock.state",
+        .SessionLock { .. } => "session.lock",
+        .SessionLockError { .. } => "session.lock.error",
+        .SessionUnlock => "session.unlock",
+        .NotificationAdd(_) => "notification.add",
+        .NotificationClose { .. } => "notification.close",
+        .NotificationHistory { .. } => "notification.history",
+        .TrayUpdate { .. } => "tray.update",
+        .TrayMenu { .. } => "tray.menu",
+        .TrayMenuClosed { .. } => "tray.menu.closed",
+        .ClipboardHistory { .. } => "clipboard.history",
+        .LauncherList { .. } => "launcher.list",
+        .MprisUpdate { .. } => "mpris.update",
+        .PowerUpdate(_) => "power.update",
+        .OskWanted { .. } => "osk.wanted",
+        .NetworkUpdate(_) => "network.update",
+        .BluetoothUpdate(_) => "bluetooth.update",
+        .StatusUpdate { .. } => "status.update",
+        .AiUsage { .. } => "ai.usage",
+        .AiAuth { .. } => "ai.auth",
+        .OutputLayout { .. } => "output.layout",
+        .ShellCommand { .. } => "shell.command",
+        .GestureBegin { .. } => "gesture.begin",
+        .GestureUpdate { .. } => "gesture.update",
+        .GestureEnd { .. } => "gesture.end",
+        .ScreencastPick { .. } => "screencast.pick",
+        .ScreencastPickDone { .. } => "screencast.pick.done",
+        .ScreencastActive { .. } => "screencast.active",
+        .ShortcutsPick { .. } => "shortcuts.pick",
+        .ShortcutsPickDone { .. } => "shortcuts.pick.done",
+        .ShellReload => "shell.reload",
+        .ExtensionsList { .. } => "extensions.list",
+        .ExtensionsChanged { .. } => "extensions.changed",
+        .Error { .. } => "error",
+    }
+}
+
+/// Returns true iff `e` carries private user content kept off untrusted broadcasts.
+pub fn Event.is_private(e: Event) -> bool {
+    match e {
+        .ClipboardHistory { .. }
+        | .NotificationAdd(_)
+        | .NotificationHistory { .. }
+        | .SessionRestore { .. }
+        | .AiAuth { .. }
+        | .AiUsage { .. } => true,
+        _ => false,
+    }
+}
+
+/// Writes `e` as a compact single-line JSON object into `w`.
+pub fn Event.write_json(e: Event, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", e.wire_name())
+    match e {
+        .ViewAdded(a) => a.write_fields(mut w),
+        .ViewRemoved { id } => w.field_u64("id", id.to_u64()),
+        .ViewAnr { id, app_id, title } => {
+            w.field_u64("id", id.to_u64())
+            w.field_str("app_id", app_id)
+            w.field_str("title", title)
+        },
+        .ViewAnrResolved { id } => w.field_u64("id", id.to_u64()),
+        .ViewProps { id, title, app_id, tag, icon, content } => {
+            w.field_u64("id", id.to_u64())
+            w.field_str("title", title)
+            w.field_str("app_id", app_id)
+            j_write_opt_str(mut w, "tag", tag)
+            j_write_opt_str(mut w, "icon", icon)
+            w.field_str("content", content)
+        },
+        .ViewParent { id, parent } => {
+            w.field_u64("id", id.to_u64())
+            j_write_opt_u32(mut w, "parent", parent)
+        },
+        .ViewConfigured { id, width, height } => {
+            w.field_u64("id", id.to_u64())
+            w.field_i64("width", width.to_i64())
+            w.field_i64("height", height.to_i64())
+        },
+        .ViewFocused { id } => w.field_u64("id", id.to_u64()),
+        .SnapshotComplete(s) => s.write_fields(mut w),
+        .WorkspaceRequest { action, id, name, output } => {
+            w.field_str("action", action)
+            j_write_opt_str(mut w, "id", id)
+            j_write_opt_str(mut w, "name", name)
+            j_write_opt_str(mut w, "output", output)
+        },
+        .Config(cfg) => cfg.view().write_fields(mut w),
+        .ConfigSaved { path } => w.field_str("path", path),
+        .Modifiers { logo } => w.field_bool("logo", logo),
+        .SessionRestore { state } => w.field_str("state", state),
+        .SessionLockState { locked } => w.field_bool("locked", locked),
+        .SessionLock { generation, can_authenticate } => {
+            w.field_u64("generation", generation)
+            w.field_bool("can_authenticate", can_authenticate)
+        },
+        .SessionLockError { generation, message } => {
+            w.field_u64("generation", generation)
+            w.field_str("message", message)
+        },
+        .SessionUnlock => (),
+        .NotificationAdd(n) => {
+            w.field_u64("id", n.id.to_u64())
+            w.field_str("app_name", n.app_name)
+            w.field_str("icon", n.icon)
+            w.field_str("summary", n.summary)
+            w.field_str("body", n.body)
+            w.field_u64("urgency", n.urgency.to_u64())
+            w.field_i64("timeout", n.timeout.to_i64())
+            w.key("actions")
+            w.begin_array()
+            for i in 0..n.actions.len() { n.actions[i].write_json(mut w) }
+            w.end_array()
+            w.field_u64("at", n.at)
+        },
+        .NotificationClose { id } => w.field_u64("id", id.to_u64()),
+        .NotificationHistory { entries } => {
+            w.key("entries")
+            w.begin_array()
+            for i in 0..entries.len() { entries[i].write_json(mut w) }
+            w.end_array()
+        },
+        .TrayUpdate { items } => {
+            w.key("items")
+            w.begin_array()
+            for i in 0..items.len() { items[i].write_json(mut w) }
+            w.end_array()
+        },
+        .TrayMenu { id, x, y, items } => {
+            w.field_str("id", id)
+            w.field_i64("x", x.to_i64())
+            w.field_i64("y", y.to_i64())
+            w.key("items")
+            w.begin_array()
+            for i in 0..items.len() { items[i].write_json(mut w) }
+            w.end_array()
+        },
+        .TrayMenuClosed { id } => w.field_str("id", id),
+        .ClipboardHistory { entries } => {
+            w.key("entries")
+            w.begin_array()
+            for i in 0..entries.len() { entries[i].write_json(mut w) }
+            w.end_array()
+        },
+        .LauncherList { generation, apps } => {
+            w.field_u64("generation", generation)
+            w.key("apps")
+            w.begin_array()
+            for i in 0..apps.len() { apps[i].write_json(mut w) }
+            w.end_array()
+        },
+        .MprisUpdate { player } => {
+            if player is .Some(p) {
+                w.key("player")
+                p.write_json(mut w)
+            }
+        },
+        .PowerUpdate(p) => p.write_fields(mut w),
+        .OskWanted { wanted } => w.field_bool("wanted", wanted),
+        .NetworkUpdate(n) => n.write_fields(mut w),
+        .BluetoothUpdate(b) => b.write_fields(mut w),
+        .StatusUpdate { cpu, memory, load, net_rx, net_tx, disk_free, disk_total, mounts, volume, muted, mic_volume, mic_muted, brightness, osd } => {
+            w.field_f64("cpu", cpu)
+            w.field_f64("memory", memory)
+            w.field_f64("load", load)
+            w.field_f64("net_rx", net_rx)
+            w.field_f64("net_tx", net_tx)
+            w.field_f64("disk_free", disk_free)
+            w.field_f64("disk_total", disk_total)
+            if !mounts.is_empty() {
+                w.key("mounts")
+                w.begin_array()
+                for i in 0..mounts.len() { mounts[i].write_json(mut w) }
+                w.end_array()
+            }
+            w.field_f64("volume", volume)
+            w.field_bool("muted", muted)
+            w.field_f64("mic_volume", mic_volume)
+            w.field_bool("mic_muted", mic_muted)
+            w.field_f64("brightness", brightness)
+            if osd is .Some(o) { w.field_str("osd", o.wire_name()) }
+        },
+        .AiUsage { usage } => {
+            w.key("usage")
+            w.begin_array()
+            for i in 0..usage.len() { usage[i].write_json(mut w) }
+            w.end_array()
+        },
+        .AiAuth { provider, state, url, code, message } => {
+            w.field_str("provider", provider)
+            w.field_str("state", state)
+            j_write_opt_str(mut w, "url", url)
+            j_write_opt_str(mut w, "code", code)
+            j_write_opt_str(mut w, "message", message)
+        },
+        .OutputLayout { outputs } => {
+            w.key("outputs")
+            w.begin_array()
+            for i in 0..outputs.len() { outputs[i].write_json(mut w) }
+            w.end_array()
+        },
+        .ShellCommand { command, args } => {
+            w.field_str("command", command)
+            j_write_str_vec(mut w, "args", args)
+        },
+        .GestureBegin { kind, fingers } => {
+            w.field_str("kind", kind.wire_name())
+            w.field_u64("fingers", fingers.to_u64())
+        },
+        .GestureUpdate { kind, dx, dy, scale, rotation } => {
+            w.field_str("kind", kind.wire_name())
+            w.field_f64("dx", dx)
+            w.field_f64("dy", dy)
+            j_write_opt_f64(mut w, "scale", scale)
+            j_write_opt_f64(mut w, "rotation", rotation)
+        },
+        .GestureEnd { kind, cancelled } => {
+            w.field_str("kind", kind.wire_name())
+            w.field_bool("cancelled", cancelled)
+        },
+        .ScreencastPick { id, sources, selected, devices, purpose } => {
+            w.field_u64("id", id.to_u64())
+            w.key("sources")
+            w.begin_array()
+            for i in 0..sources.len() { sources[i].write_json(mut w) }
+            w.end_array()
+            w.field_u64("selected", selected.to_u64())
+            if !devices.is_empty() { j_write_str_vec(mut w, "devices", devices) }
+            if !purpose.is_empty() { w.field_str("purpose", purpose) }
+        },
+        .ScreencastPickDone { id } => w.field_u64("id", id.to_u64()),
+        .ScreencastActive { active } => w.field_bool("active", active),
+        .ShortcutsPick { id, app, shortcuts } => {
+            w.field_u64("id", id.to_u64())
+            w.field_str("app", app)
+            w.key("shortcuts")
+            w.begin_array()
+            for i in 0..shortcuts.len() { shortcuts[i].write_json(mut w) }
+            w.end_array()
+        },
+        .ShortcutsPickDone { id } => w.field_u64("id", id.to_u64()),
+        .ShellReload => (),
+        .ExtensionsList { extensions } => {
+            w.key("extensions")
+            w.begin_array()
+            for i in 0..extensions.len() { extensions[i].write_json(mut w) }
+            w.end_array()
+        },
+        .ExtensionsChanged { extensions, changed, removed } => {
+            w.key("extensions")
+            w.begin_array()
+            for i in 0..extensions.len() { extensions[i].write_json(mut w) }
+            w.end_array()
+            if !changed.is_empty() { j_write_str_vec(mut w, "changed", changed) }
+            if !removed.is_empty() { j_write_str_vec(mut w, "removed", removed) }
+        },
+        .Error { context, message } => {
+            w.field_str("context", context)
+            w.field_str("message", message)
+        },
+    }
+    w.end_object()
+}
+
+/// Serializes `e` to a single-line JSON string without a trailing newline.
+pub fn Event.to_json_line(e: Event) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    e.write_json(mut w)
+    w.finish()
+}
+
+/// Serializes `e` to a redacted string safe for logs.
+pub fn Event.redacted_debug(e: Event) -> str {
+    let raw: str = e.to_json_line()
+    if !e.is_private() { return raw }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => {
+            if e is .SessionRestore { .. } {
+                let s: [str; 1] = ["state"]
+                std.json.Value.encode(redact_secrets_value(v, s))
+            } else {
+                std.json.Value.encode(redact_secrets_value(v, PRIVATE_PAYLOADS))
+            }
+        },
+        .None => "<event>",
+    }
+}
+
+impl std.Show for Event {
+    fn show(x: Self, mut s: str) {
+        s.push(x.redacted_debug())
+    }
+}
+
+/// Decodes an `Event` from a parsed JSON object.
+pub fn Event.from_json_value(v: std.json.Value) -> Result<Event, str> {
+    if !v.is_object() { return .Err("JSON root is not an object") }
+    let tag: str = match j_req_str(v, "type") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if tag == "view.added" {
+        return match ViewAdded.from_json_value(v) { .Ok(a) => .Ok(.ViewAdded(a)), .Err(e) => .Err(e) }
+    }
+    if tag == "view.removed" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewRemoved { id })
+    }
+    if tag == "view.anr" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let app_id: str = match j_def_str(v, "app_id", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let title: str = match j_def_str(v, "title", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewAnr { id, app_id, title })
+    }
+    if tag == "view.anr_resolved" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewAnrResolved { id })
+    }
+    if tag == "view.props" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let title: str = match j_req_str(v, "title") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let app_id: str = match j_req_str(v, "app_id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let tag_f: Option<str> = match j_opt_str(v, "tag") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let icon: Option<str> = match j_opt_str(v, "icon") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let content: str = match j_def_str(v, "content", "none") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewProps { id, title, app_id, tag: tag_f, icon, content })
+    }
+    if tag == "view.parent" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let parent: Option<u32> = match j_opt_u32(v, "parent") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewParent { id, parent })
+    }
+    if tag == "view.configured" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let width: i32 = match j_req_i32(v, "width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let height: i32 = match j_req_i32(v, "height") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewConfigured { id, width, height })
+    }
+    if tag == "view.focused" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ViewFocused { id })
+    }
+    if tag == "viewport.snapshot.complete" {
+        return match SnapshotComplete.from_json_value(v) { .Ok(s) => .Ok(.SnapshotComplete(s)), .Err(e) => .Err(e) }
+    }
+    if tag == "workspace.request" {
+        let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let id: Option<str> = match j_opt_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let name: Option<str> = match j_opt_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let output: Option<str> = match j_opt_str(v, "output") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.WorkspaceRequest { action, id, name, output })
+    }
+    if tag == "config" {
+        return match Config.from_json_value(v) { .Ok(c) => .Ok(.Config(std.Box.new(move c))), .Err(e) => .Err(e) }
+    }
+    if tag == "config.saved" {
+        let path: str = match j_req_str(v, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ConfigSaved { path })
+    }
+    if tag == "modifiers" {
+        let logo: bool = match j_req_bool(v, "logo") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.Modifiers { logo })
+    }
+    if tag == "session.restore" {
+        let state: str = match j_req_str(v, "state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionRestore { state })
+    }
+    if tag == "session.lock.state" {
+        let locked: bool = match j_req_bool(v, "locked") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionLockState { locked })
+    }
+    if tag == "session.lock" {
+        let generation: u64 = match j_req_u64(v, "generation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let can_authenticate: bool = match j_req_bool(v, "can_authenticate") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionLock { generation, can_authenticate })
+    }
+    if tag == "session.lock.error" {
+        let generation: u64 = match j_req_u64(v, "generation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let message: str = match j_req_str(v, "message") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.SessionLockError { generation, message })
+    }
+    if tag == "session.unlock" { return .Ok(.SessionUnlock) }
+    if tag == "notification.add" {
+        return match Notification.from_json_value(v) { .Ok(n) => .Ok(.NotificationAdd(n)), .Err(e) => .Err(e) }
+    }
+    if tag == "notification.close" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.NotificationClose { id })
+    }
+    if tag == "notification.history" {
+        let entries: Vec<Notification> = []
+        match j_get(v, "entries") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let n: Notification = match Notification.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    entries.push(n)
+                }
+            },
+            _ => return .Err("missing field `entries`"),
+        }
+        return .Ok(.NotificationHistory { entries })
+    }
+    if tag == "tray.update" {
+        let items_out: Vec<TrayItem> = []
+        match j_get(v, "items") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let it: TrayItem = match TrayItem.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    items_out.push(it)
+                }
+            },
+            _ => return .Err("missing field `items`"),
+        }
+        return .Ok(.TrayUpdate { items: items_out })
+    }
+    if tag == "tray.menu" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let x: i32 = match j_req_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let y: i32 = match j_req_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+        let items_out: Vec<TrayMenuItem> = []
+        match j_get(v, "items") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let it: TrayMenuItem = match TrayMenuItem.from_json_value(s[i].clone()) { .Ok(m) => m, .Err(e) => return .Err(e) }
+                    items_out.push(it)
+                }
+            },
+            _ => return .Err("missing field `items`"),
+        }
+        return .Ok(.TrayMenu { id, x, y, items: items_out })
+    }
+    if tag == "tray.menu.closed" {
+        let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.TrayMenuClosed { id })
+    }
+    if tag == "clipboard.history" {
+        let entries: Vec<ClipboardEntry> = []
+        match j_get(v, "entries") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let it: ClipboardEntry = match ClipboardEntry.from_json_value(s[i].clone()) { .Ok(m) => m, .Err(e) => return .Err(e) }
+                    entries.push(it)
+                }
+            },
+            _ => return .Err("missing field `entries`"),
+        }
+        return .Ok(.ClipboardHistory { entries })
+    }
+    if tag == "launcher.list" {
+        let generation: u64 = match j_req_u64(v, "generation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let apps: Vec<LauncherApp> = []
+        match j_get(v, "apps") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let it: LauncherApp = match LauncherApp.from_json_value(s[i].clone()) { .Ok(m) => m, .Err(e) => return .Err(e) }
+                    apps.push(it)
+                }
+            },
+            _ => return .Err("missing field `apps`"),
+        }
+        return .Ok(.LauncherList { generation, apps })
+    }
+    if tag == "mpris.update" {
+        let player: Option<MprisPlayer> = match j_get(v, "player") {
+            .None | .Some(.Null) => .None,
+            .Some(pv) => match MprisPlayer.from_json_value(pv) { .Ok(p) => .Some(p), .Err(e) => return .Err(e) },
+        }
+        return .Ok(.MprisUpdate { player })
+    }
+    if tag == "power.update" {
+        return match PowerSnapshot.from_json_value(v) { .Ok(p) => .Ok(.PowerUpdate(p)), .Err(e) => .Err(e) }
+    }
+    if tag == "osk.wanted" {
+        let wanted: bool = match j_req_bool(v, "wanted") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.OskWanted { wanted })
+    }
+    if tag == "network.update" {
+        return match NetworkSnapshot.from_json_value(v) { .Ok(n) => .Ok(.NetworkUpdate(n)), .Err(e) => .Err(e) }
+    }
+    if tag == "bluetooth.update" {
+        return match BluetoothSnapshot.from_json_value(v) { .Ok(b) => .Ok(.BluetoothUpdate(b)), .Err(e) => .Err(e) }
+    }
+    if tag == "status.update" {
+        let cpu: f64 = match j_req_f64(v, "cpu") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let memory: f64 = match j_req_f64(v, "memory") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let load: f64 = match j_req_f64(v, "load") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let net_rx: f64 = match j_req_f64(v, "net_rx") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let net_tx: f64 = match j_req_f64(v, "net_tx") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let disk_free: f64 = match j_req_f64(v, "disk_free") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let disk_total: f64 = match j_req_f64(v, "disk_total") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let mounts: Vec<MountUsage> = []
+        match j_get(v, "mounts") {
+            .None => (),
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let m: MountUsage = match MountUsage.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    mounts.push(m)
+                }
+            },
+            _ => return .Err("invalid type for `mounts`"),
+        }
+        let volume: f64 = match j_def_f64(v, "volume", 0.0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let muted: bool = match j_def_bool(v, "muted", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let mic_volume: f64 = match j_def_f64(v, "mic_volume", 0.0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let mic_muted: bool = match j_def_bool(v, "mic_muted", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let brightness: f64 = match j_def_f64(v, "brightness", 0.0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let osd: Option<StatusOsd> = match j_opt_str(v, "osd") {
+            .Ok(.None) => .None,
+            .Ok(.Some(os)) => match StatusOsd.from_wire_name(os) {
+                .Some(o) => .Some(o),
+                .None => return .Err("unknown status osd '${os}'"),
+            },
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.StatusUpdate { cpu, memory, load, net_rx, net_tx, disk_free, disk_total, mounts, volume, muted, mic_volume, mic_muted, brightness, osd })
+    }
+    if tag == "ai.usage" {
+        let usage: Vec<AiUsage> = []
+        match j_get(v, "usage") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let u: AiUsage = match AiUsage.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    usage.push(u)
+                }
+            },
+            _ => return .Err("missing field `usage`"),
+        }
+        return .Ok(.AiUsage { usage })
+    }
+    if tag == "ai.auth" {
+        let provider: str = match j_req_str(v, "provider") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let state: str = match j_req_str(v, "state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let url: Option<str> = match j_opt_str(v, "url") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let code: Option<str> = match j_opt_str(v, "code") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let message: Option<str> = match j_opt_str(v, "message") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.AiAuth { provider, state, url, code, message })
+    }
+    if tag == "output.layout" {
+        let outputs: Vec<OutputInfo> = []
+        match j_get(v, "outputs") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let o: OutputInfo = match OutputInfo.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    outputs.push(o)
+                }
+            },
+            _ => return .Err("missing field `outputs`"),
+        }
+        return .Ok(.OutputLayout { outputs })
+    }
+    if tag == "shell.command" {
+        let command: str = match j_req_str(v, "command") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let args: Vec<str> = match j_get(v, "args") {
+            .Some(av) => match j_parse_str_vec(av, "args", 4096) { .Ok(x) => x, .Err(e) => return .Err(e) },
+            .None => return .Err("missing field `args`"),
+        }
+        return .Ok(.ShellCommand { command, args })
+    }
+    if tag == "gesture.begin" {
+        let ks: str = match j_req_str(v, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let kind: GestureKind = match GestureKind.from_wire_name(ks) {
+            .Some(k) => k,
+            .None => return .Err("unknown gesture kind '${ks}'"),
+        }
+        let fingers: u32 = match j_req_u32(v, "fingers") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.GestureBegin { kind, fingers })
+    }
+    if tag == "gesture.update" {
+        let ks: str = match j_req_str(v, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let kind: GestureKind = match GestureKind.from_wire_name(ks) {
+            .Some(k) => k,
+            .None => return .Err("unknown gesture kind '${ks}'"),
+        }
+        let dx: f64 = match j_req_f64(v, "dx") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let dy: f64 = match j_req_f64(v, "dy") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let scale: Option<f64> = match j_opt_f64(v, "scale") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let rotation: Option<f64> = match j_opt_f64(v, "rotation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.GestureUpdate { kind, dx, dy, scale, rotation })
+    }
+    if tag == "gesture.end" {
+        let ks: str = match j_req_str(v, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let kind: GestureKind = match GestureKind.from_wire_name(ks) {
+            .Some(k) => k,
+            .None => return .Err("unknown gesture kind '${ks}'"),
+        }
+        let cancelled: bool = match j_req_bool(v, "cancelled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.GestureEnd { kind, cancelled })
+    }
+    if tag == "screencast.pick" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let sources: Vec<CastSource> = []
+        match j_get(v, "sources") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let src: CastSource = match CastSource.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    sources.push(src)
+                }
+            },
+            _ => return .Err("missing field `sources`"),
+        }
+        let selected: u32 = match j_req_u32(v, "selected") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let devices: Vec<str> = match j_get(v, "devices") {
+            .None => [],
+            .Some(dv) => match j_parse_str_vec(dv, "devices", 64) { .Ok(x) => x, .Err(e) => return .Err(e) },
+        }
+        let purpose: str = match j_def_str(v, "purpose", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ScreencastPick { id, sources, selected, devices, purpose })
+    }
+    if tag == "screencast.pick.done" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ScreencastPickDone { id })
+    }
+    if tag == "screencast.active" {
+        let active: bool = match j_req_bool(v, "active") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ScreencastActive { active })
+    }
+    if tag == "shortcuts.pick" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let app: str = match j_req_str(v, "app") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let shortcuts: Vec<ShortcutRow> = []
+        match j_get(v, "shortcuts") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let row: ShortcutRow = match ShortcutRow.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    shortcuts.push(row)
+                }
+            },
+            _ => return .Err("missing field `shortcuts`"),
+        }
+        return .Ok(.ShortcutsPick { id, app, shortcuts })
+    }
+    if tag == "shortcuts.pick.done" {
+        let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.ShortcutsPickDone { id })
+    }
+    if tag == "shell.reload" { return .Ok(.ShellReload) }
+    if tag == "extensions.list" {
+        let extensions: Vec<ShellExtension> = []
+        match j_get(v, "extensions") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let ex: ShellExtension = match ShellExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    extensions.push(ex)
+                }
+            },
+            _ => return .Err("missing field `extensions`"),
+        }
+        return .Ok(.ExtensionsList { extensions })
+    }
+    if tag == "extensions.changed" {
+        let extensions: Vec<ShellExtension> = []
+        match j_get(v, "extensions") {
+            .Some(.List { items }) => {
+                let s: [std.json.Value] = items.slice(0, items.len())
+                for i in 0..s.len() {
+                    let ex: ShellExtension = match ShellExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                    extensions.push(ex)
+                }
+            },
+            _ => return .Err("missing field `extensions`"),
+        }
+        let changed: Vec<str> = match j_get(v, "changed") {
+            .None => [],
+            .Some(cv) => match j_parse_str_vec(cv, "changed", 4096) { .Ok(x) => x, .Err(e) => return .Err(e) },
+        }
+        let removed: Vec<str> = match j_get(v, "removed") {
+            .None => [],
+            .Some(rv) => match j_parse_str_vec(rv, "removed", 4096) { .Ok(x) => x, .Err(e) => return .Err(e) },
+        }
+        return .Ok(.ExtensionsChanged { extensions, changed, removed })
+    }
+    if tag == "error" {
+        let context: str = match j_req_str(v, "context") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let message: str = match j_req_str(v, "message") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.Error { context, message })
+    }
+    .Err("unknown event type '${tag}'")
+}
+
+/// Decodes an `Event` from a JSON string.
+pub fn Event.from_json_str(text: str) -> Result<Event, str> {
+    let parsed: Result<std.json.Value, str> = try { .Ok(std.json.Value.parse(text)?) } catch { b => .Err(b.format()) }
+    let v: std.json.Value = match parsed {
+        .Ok(val) => val,
+        .Err(e) => return .Err(e),
+    }
+    Event.from_json_value(v)
+}

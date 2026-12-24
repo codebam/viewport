@@ -1,0 +1,147 @@
+namespace vein.handlers
+
+// ext_session_lock_manager_v1, ext_session_lock_v1, ext_session_lock_surface_v1
+
+pub struct LockSurfaceState {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub output_id: u64
+    pub last_serial: u32
+    pub acked: bool
+    pub width: u32
+    pub height: u32
+}
+
+pub struct SessionLockState {
+    pub locked: bool
+    pub active_lock_obj: u64
+    pub next_serial: u32
+    pub surfaces: Vec<LockSurfaceState>
+}
+
+pub fn SessionLockState.new() -> SessionLockState {
+    SessionLockState {
+        locked: false,
+        active_lock_obj: 0u64,
+        next_serial: 1u32,
+        surfaces: [],
+    }
+}
+
+pub fn SessionLockState.handle_event(
+    mut s: SessionLockState,
+    ev: vein.wl.WlEvent,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_SESSION_LOCK_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_MANAGER_V1_LOCK {
+            if s.locked {
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_EXT_SESSION_LOCK_V1_FINISHED, [], [])
+            } else {
+                s.locked = true
+                s.active_lock_obj = r.new_obj_id
+                vein.wl.post_event(r.new_obj_id, vein.proto.EV_EXT_SESSION_LOCK_V1_LOCKED, [], [])
+            }
+        } else if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_SESSION_LOCK_V1 {
+        if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE {
+            let surf_id = r.args[1].obj_id
+            let out_id = r.args[2].obj_id
+            for ls in s.surfaces {
+                if ls.output_id == out_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT,
+                        "lock surface already exists for output",
+                    )
+                    return true
+                }
+            }
+            let w: u32 = 1920u32
+            let h: u32 = 1080u32
+            for o in space.outputs {
+                if o.id == out_id {
+                    let (lw, lh) = o.logical_size()
+                    w = std.num.max(lw, 1i32).to_u32()
+                    h = std.num.max(lh, 1i32).to_u32()
+                }
+            }
+            let serial = s.next_serial
+            s.next_serial += 1u32
+            s.surfaces.push(LockSurfaceState {
+                obj_id: r.new_obj_id,
+                surface_id: surf_id,
+                output_id: out_id,
+                last_serial: serial,
+                acked: false,
+                width: w,
+                height: h,
+            })
+            vein.wl.post_event(
+                r.new_obj_id,
+                vein.proto.EV_EXT_SESSION_LOCK_SURFACE_V1_CONFIGURE,
+                [vein.wl.RawArg.uint(serial), vein.wl.RawArg.uint(w), vein.wl.RawArg.uint(h)],
+                [],
+            )
+        } else if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_V1_UNLOCK_AND_DESTROY {
+            if !s.locked || s.active_lock_obj != r.obj_id {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK,
+                    "session is not locked by this object",
+                )
+                return true
+            }
+            s.locked = false
+            s.active_lock_obj = 0u64
+            s.surfaces = []
+            vein.wl.destroy_resource(r.obj_id)
+        } else if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_V1_DESTROY {
+            if s.locked && s.active_lock_obj == r.obj_id {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_EXT_SESSION_LOCK_V1_ERROR_INVALID_DESTROY,
+                    "cannot destroy active session lock without unlock_and_destroy",
+                )
+                return true
+            }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_SESSION_LOCK_SURFACE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_SURFACE_V1_ACK_CONFIGURE {
+            let serial = r.args[0].u
+            for i in 0..s.surfaces.len() {
+                if s.surfaces[i].obj_id == r.obj_id {
+                    if serial != s.surfaces[i].last_serial {
+                        vein.wl.post_error(
+                            r.obj_id,
+                            vein.proto.ENUM_EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL,
+                            "invalid lock surface configure serial",
+                        )
+                        return true
+                    }
+                    s.surfaces[i].acked = true
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_SURFACE_V1_DESTROY {
+            s.surfaces.retain { ls => ls.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

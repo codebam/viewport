@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.render_frame
+
+// 7-band output frame composition matching `crates/viewport/src/state/render_frame.rs`:
+// 1. Shell DMA-BUF backdrop
+// 2. Background & Bottom layer-shell surfaces
+// 3. WindowFrame stack (Crop / Rounded staircase / Rescale / BackgroundEffect / Redaction `!capture_allowed` / floating borders)
+// 4. Ghost (`windowsOut` kept-frame fades)
+// 5. `shell.overlay` rects + glass blur
+// 6. Top & Overlay layer-shell surfaces
+// 7. Cursor (+ Magnified output pass when zoom > 1.0)
+//
+// Lock override: fail-closed solid black until `session.lock.drawn` + 1 rendered frame,
+// or external `ext-session-lock-v1` lock surface.
+
+@derive(Copy, Eq)
+pub enum RenderBand {
+    ShellBackdrop
+    LayerBackground
+    LayerBottom
+    WindowCornerWedge
+    WindowSurface
+    WindowBorder
+    WindowRedaction
+    Ghost
+    ShellOverlayBlur
+    ShellOverlayRect
+    LayerTop
+    LayerOverlay
+    LockBlack
+    LockSurface
+    Cursor
+    Magnifier
+}
+pub struct DrawElement {
+    pub band: RenderBand
+    pub target_id: u64 = 0
+    pub rect: artery.state.views.Rect
+    pub clip_bands: Vec<artery.state.views.Rect> = []
+    pub opacity: f32 = 1.0
+    pub scale: f64 = 1.0
+    pub blur: bool = false
+    pub redacted: bool = false
+}
+
+/// Complete frame description emitted for one output per vblank.
+pub struct OutputFrame {
+    pub output_name: str
+    pub lock_override: bool = false
+    pub fail_closed_black: bool = false
+    pub magnified: bool = false
+    pub magnifier_zoom: f64 = 1.0
+    pub elements: Vec<DrawElement> = []
+}
+
+/// Layer-shell surface entry for Background/Bottom/Top/Overlay bands.
+pub struct LayerSurfaceItem {
+    pub surface_id: u64
+    pub output_name: str
+    pub namespace_name: str
+    /// 0=Background, 1=Bottom, 2=Top, 3=Overlay
+    pub level: u8
+    pub rect: artery.state.views.Rect
+    pub blur: bool = false
+    pub mapped: bool = true
+}
+
+/// Shell overlay rect (e.g. dock/launcher/bar popups composited over windows).
+pub struct ShellOverlayRect {
+    pub rect: artery.state.views.Rect
+    pub blur: bool = false
+    pub keep_focus: bool = false
+}
+
+pub fn effective_opacity(
+    base: f32,
+    rule: f32,
+    active: bool,
+    fullscreen: bool,
+    policy: artery.config.OpacityConfig
+) -> f32 {
+    let global = if fullscreen {
+        policy.fullscreen
+    } else if active {
+        policy.active
+    } else {
+        policy.inactive
+    }
+    let b = if base.is_nan() || base < 0.0 { 1.0 } else if base > 1.0 { 1.0 } else { base }
+    let r = if rule.is_nan() || rule < 0.0 { 1.0 } else { rule }
+    let g = if global.is_nan() || global < 0.0 { 1.0 } else { global.to_f32() }
+    let prod = b * r * g
+    if prod.is_nan() { 1.0 } else if prod < 0.0 { 0.0 } else if prod > 1.0 { 1.0 } else { prod }
+}
+
+/// Compute output-local redaction bounds for `!capture_allowed` windows using i64 arithmetic.
+pub fn redaction_bounds(
+    bbox: artery.state.views.Rect,
+    clip: Option<artery.state.views.Rect>,
+    frame: Option<artery.state.views.Rect>,
+    output_geom: artery.state.views.Rect,
+    scale: f64
+) -> artery.state.views.Rect {
+    let x1 = bbox.x.to_i64()
+    let y1 = bbox.y.to_i64()
+    let x2 = x1 + std.num.max(bbox.width.to_i64(), 0)
+    let y2 = y1 + std.num.max(bbox.height.to_i64(), 0)
+    if clip is .Some(c) {
+        x1 = std.num.max(x1, c.x.to_i64())
+        y1 = std.num.max(y1, c.y.to_i64())
+        x2 = std.num.min(x2, c.x.to_i64() + std.num.max(c.width.to_i64(), 0))
+        y2 = std.num.min(y2, c.y.to_i64() + std.num.max(c.height.to_i64(), 0))
+    }
+    if frame is .Some(f) {
+        if f.width > 0 && f.height > 0 {
+            let fx1 = f.x.to_i64()
+            let fy1 = f.y.to_i64()
+            let fx2 = fx1 + f.width.to_i64()
+            let fy2 = fy1 + f.height.to_i64()
+            if x2 <= x1 || y2 <= y1 {
+                x1 = fx1
+                y1 = fy1
+                x2 = fx2
+                y2 = fy2
+            } else {
+                x1 = std.num.min(x1, fx1)
+                y1 = std.num.min(y1, fy1)
+                x2 = std.num.max(x2, fx2)
+                y2 = std.num.max(y2, fy2)
+            }
+        }
+    }
+    if x2 <= x1 || y2 <= y1 {
+        return artery.state.views.Rect {}
+    }
+    let s = if scale > 0.0 && !scale.is_nan() { scale } else { 1.0 }
+    let ox = output_geom.x.to_i64()
+    let oy = output_geom.y.to_i64()
+    let px1 = ((x1 - ox).to_f64() * s).floor().to_i64()
+    let py1 = ((y1 - oy).to_f64() * s).floor().to_i64()
+    let px2 = ((x2 - ox).to_f64() * s).ceil().to_i64()
+    let py2 = ((y2 - oy).to_f64() * s).ceil().to_i64()
+    artery.state.views.Rect {
+        x: artery.state.views.clamp_i32(px1),
+        y: artery.state.views.clamp_i32(py1),
+        width: artery.state.views.clamp_i32(std.num.max(px2 - px1, 0)),
+        height: artery.state.views.clamp_i32(std.num.max(py2 - py1, 0)),
+    }
+}
+
+/// Assemble one output frame following the exact 7-band ordering and lock override.
+pub fn frame_for(
+    output: artery.state.outputs.OutputInfo,
+    views: [artery.state.views.View],
+    stack_order: [u32],
+    layers: [LayerSurfaceItem],
+    overlays: [ShellOverlayRect],
+    ghosts: [artery.state.ghost.Ghost],
+    focused_view_id: u32,
+    opacity_policy: artery.config.OpacityConfig,
+    corner_radius: i32,
+    locked: bool,
+    lock_owned_by_shell: bool,
+    lock_drawn_frames: u64,
+    external_lock_surface_id: Option<u64>,
+    capture_pass: bool,
+    cursor_rect: Option<artery.state.views.Rect>,
+    magnifier_zoom: f64,
+    now_ms: u64
+) -> OutputFrame {
+    let out_geom = output.logical_rect()
+    let frame: OutputFrame = OutputFrame { output_name: output.name.clone() }
+    let budget = artery.state.background_effect.BackgroundEffectBudget.new()
+
+    // Lock override: fail-closed black until lock screen draws >= 1 frame after `session.lock.drawn`.
+    if locked {
+        frame.lock_override = true
+        if !lock_owned_by_shell {
+            match external_lock_surface_id {
+                .Some(sid) => {
+                    frame.elements.push(DrawElement { band: .LockSurface, target_id: sid, rect: out_geom })
+                }
+                .None => {
+                    frame.fail_closed_black = true
+                    frame.elements.push(DrawElement { band: .LockBlack, rect: out_geom })
+                }
+            }
+        } else if lock_drawn_frames == 0 {
+            frame.fail_closed_black = true
+            frame.elements.push(DrawElement { band: .LockBlack, rect: out_geom })
+        } else {
+            frame.elements.push(DrawElement { band: .LockSurface, rect: out_geom })
+        }
+        if cursor_rect is .Some(cr) {
+            frame.elements.push(DrawElement { band: .Cursor, rect: cr })
+        }
+        return frame
+    }
+
+    // Band 1: Shell DMA-BUF backdrop.
+    frame.elements.push(DrawElement { band: .ShellBackdrop, rect: out_geom })
+
+    // Band 2: Background (0) and Bottom (1) layer-shell surfaces.
+    for i in 0..layers.len() {
+        let l = layers[i]
+        if l.mapped && l.output_name == output.name && (l.level == 0 || l.level == 1) {
+            let b: RenderBand = if l.level == 0 { .LayerBackground } else { .LayerBottom }
+            let use_blur = l.blur && budget.admit(l.rect)
+            frame.elements.push(DrawElement { band: b, target_id: l.surface_id, rect: l.rect, blur: use_blur })
+        }
+    }
+
+    // Band 3: WindowFrame stack (Crop / Rounded / Rescale / BackgroundEffect / Redaction / Border).
+    for s_idx in 0..stack_order.len() {
+        let vid = stack_order[s_idx]
+        let found: Option<u64> = .None
+        for v_idx in 0..views.len() {
+            if views[v_idx].id == vid {
+                found = .Some(v_idx)
+                break
+            }
+        }
+        let idx = match found {
+            .Some(k) => k
+            .None => continue,
+        }
+        let v = views[idx]
+        if !v.mapped || !v.placed || !v.visible || v.minimized {
+            continue
+        }
+        if v.box_rect.intersection(out_geom) is .None {
+            continue
+        }
+        let eff_r = if v.square { 0 } else { corner_radius }
+        let draw_rect = match v.clip {
+            .Some(c) => v.box_rect.intersection(c) ?? artery.state.views.Rect {}
+            .None => v.box_rect
+        }
+        if draw_rect.is_empty() {
+            continue
+        }
+        if capture_pass && !v.capture_allowed {
+            let red = redaction_bounds(v.box_rect, v.clip, v.frame, out_geom, output.scale)
+            frame.elements.push(DrawElement {
+                band: .WindowRedaction,
+                target_id: v.id.to_u64(),
+                rect: red,
+                redacted: true,
+            })
+            continue
+        }
+        let eff_op = effective_opacity(
+            v.opacity,
+            v.rule_opacity,
+            v.id == focused_view_id,
+            v.acked_fullscreen,
+            opacity_policy
+        )
+        let wedges = if eff_r > 0 { artery.state.rounded.cutaway(draw_rect, eff_r) } else { [] }
+        if !wedges.is_empty() {
+            frame.elements.push(DrawElement {
+                band: .WindowCornerWedge,
+                target_id: v.id.to_u64(),
+                rect: draw_rect,
+                clip_bands: wedges,
+            })
+        }
+        let shape: Vec<artery.state.views.Rect> = if eff_r > 0 { artery.state.rounded.bands(draw_rect, eff_r) } else { [draw_rect] }
+        let use_blur = v.rule_blur && budget.admit(draw_rect)
+        frame.elements.push(DrawElement {
+            band: .WindowSurface,
+            target_id: v.id.to_u64(),
+            rect: draw_rect,
+            clip_bands: shape,
+            opacity: eff_op,
+            scale: v.scale,
+            blur: use_blur,
+        })
+        if v.floating {
+            if v.frame is .Some(fr) {
+                if !fr.is_empty() {
+                    frame.elements.push(DrawElement {
+                        band: .WindowBorder,
+                        target_id: v.id.to_u64(),
+                        rect: fr,
+                    })
+                }
+            }
+        }
+    }
+
+    // Band 4: Ghost (`windowsOut` kept-frame fade).
+    for i in 0..ghosts.len() {
+        let g = ghosts[i]
+        if g.output_name == output.name && !g.is_done(now_ms) {
+            frame.elements.push(DrawElement {
+                band: .Ghost,
+                target_id: g.view_id.to_u64(),
+                rect: g.rect,
+                opacity: g.alpha(now_ms),
+                scale: g.scale(now_ms),
+            })
+        }
+    }
+
+    // Band 5: `shell.overlay` rects + blur.
+    for i in 0..overlays.len() {
+        let ov = overlays[i]
+        if ov.rect.intersection(out_geom) is .Some(clipped) {
+            if ov.blur && budget.admit(clipped) {
+                frame.elements.push(DrawElement { band: .ShellOverlayBlur, rect: clipped, blur: true })
+            }
+            frame.elements.push(DrawElement { band: .ShellOverlayRect, rect: clipped })
+        }
+    }
+
+    // Band 6: Top (2) and Overlay (3) layer-shell surfaces.
+    for i in 0..layers.len() {
+        let l = layers[i]
+        if l.mapped && l.output_name == output.name && (l.level == 2 || l.level == 3) {
+            let b: RenderBand = if l.level == 2 { .LayerTop } else { .LayerOverlay }
+            let use_blur = l.blur && budget.admit(l.rect)
+            frame.elements.push(DrawElement { band: b, target_id: l.surface_id, rect: l.rect, blur: use_blur })
+        }
+    }
+
+    // Band 7: Cursor and optional magnified pass.
+    if cursor_rect is .Some(cr) {
+        frame.elements.push(DrawElement { band: .Cursor, rect: cr })
+    }
+    if magnifier_zoom > 1.001 {
+        frame.magnified = true
+        frame.magnifier_zoom = magnifier_zoom
+        frame.elements.push(DrawElement { band: .Magnifier, rect: out_geom, scale: magnifier_zoom })
+    }
+
+    frame
+}

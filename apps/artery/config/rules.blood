@@ -1,0 +1,81 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.config.rules
+
+/// Maximum compiled layer/window rules allowed from config.
+pub const MAX_RULES: u64 = 512
+
+/// Window rule effects matching `crates/viewport/src/views.rs` rule fields.
+pub struct WindowRule {
+    pub app_id_pattern: Option<str> = .None
+    pub title_pattern: Option<str> = .None
+    pub opacity: Option<f32> = .None
+    pub capture_allowed: Option<bool> = .None
+    pub tearing: Option<bool> = .None
+    pub blur: Option<bool> = .None
+    pub idle_inhibit: Option<bool> = .None
+    pub confine_pointer: Option<bool> = .None
+    pub decorate: Option<bool> = .None
+    pub floating: Option<bool> = .None
+}
+
+/// Layer-shell rule (namespace pattern + blur/ignore_alpha).
+pub struct LayerRule {
+    pub namespace_pattern: str = ""
+    pub blur: bool = false
+    pub ignore_alpha: f32 = 0.0
+    pub xray: bool = false
+}
+
+/// Match a pattern against a value using substring/glob fallback (or pkg/regex when linked).
+pub fn pattern_matches(pattern: str, value: str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return true
+    }
+    if pattern.starts_with("^") && pattern.ends_with("$") && pattern.len() >= 2 {
+        let inner: view str = pattern[1..pattern.len() - 1]
+        return value == inner
+    }
+    if pattern.starts_with("^") {
+        let inner: view str = pattern[1..]
+        return value.starts_with(inner)
+    }
+    if pattern.ends_with("$") {
+        let inner: view str = pattern[0..pattern.len() - 1]
+        return value.ends_with(inner)
+    }
+    value.contains(pattern)
+}
+
+pub fn window_rule_matches(rule: WindowRule, app_id: str, title: str) -> bool {
+    if rule.app_id_pattern is .Some(pat) {
+        if !pattern_matches(pat, app_id) {
+            return false
+        }
+    }
+    if rule.title_pattern is .Some(pat) {
+        if !pattern_matches(pat, title) {
+            return false
+        }
+    }
+    true
+}
+
+/// First-matching window rule resolver.
+pub fn find_window_rule(rules: [WindowRule], app_id: str, title: str) -> Option<WindowRule> {
+    for i in 0..rules.len() {
+        if window_rule_matches(rules[i], app_id, title) {
+            return .Some(rules[i].clone())
+        }
+    }
+    .None
+}
+
+/// Resolve blur rule for a layer-shell surface namespace.
+pub fn layer_blur_for(rules: [LayerRule], ns: str) -> Option<LayerRule> {
+    for i in 0..rules.len() {
+        if pattern_matches(rules[i].namespace_pattern, ns) {
+            return .Some(rules[i].clone())
+        }
+    }
+    .None
+}

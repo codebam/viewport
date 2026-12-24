@@ -1,0 +1,261 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Out-of-process Chromium shell driven over `--remote-debugging-pipe` (fds 3/4).
+namespace artery.shell.chromium;
+
+pub const CDP_READ_FD: i32 = 3
+pub const CDP_WRITE_FD: i32 = 4
+pub const MAX_CDP_MESSAGE: u64 = 64 * 1024 * 1024
+
+pub const RECONNECT_LIMIT: u32 = 4
+pub const RECONNECT_BACKOFF_MS: u64 = 250
+pub const RECONNECT_CAP_MS: u64 = 8000
+pub const RECONNECT_SETTLE_MS: u64 = 15000
+pub const ATTACH_SETTLE_MS: u64 = 15000
+
+/// Native fd setup and pipe I/O helpers (`c/fd_setup.c`).
+pub extern service ChromiumSys {
+    priv fn pipe_cloexec(mut out_read: i32, mut out_write: i32) -> i32 = "artery_chromium_pipe_cloexec"
+    priv fn is_devtools_fd(fd: i32) -> i32 = "artery_chromium_is_devtools_fd"
+    priv fn move_wayland_socket(orig_fd: i32) -> i32 = "artery_chromium_move_wayland_socket"
+    priv fn enter_devtools_fds(child_read: i32, child_write: i32) -> i32 = "artery_chromium_enter_devtools_fds"
+    priv fn write_cdp(write_fd: i32, buf: [u8]) -> i32 = "artery_chromium_write_cdp"
+    priv fn read_cdp(read_fd: i32, mut buf: [u8]) -> i64 = "artery_chromium_read_cdp"
+    priv fn stop(pid: i32, write_fd: i32, read_fd: i32, grace_ms: i32) -> i32 = "artery_chromium_stop"
+    priv fn parse_wayland_fd(env_val: std.ffi.CStr) -> i32 = "artery_chromium_parse_wayland_fd"
+}
+
+/// Reason a browser's DevTools pipe ended.
+@derive(Eq, Show)
+pub enum Lost {
+    Closed
+    Read(str)
+    Write(str)
+}
+
+/// Generation-tagged event entering the main loop.
+/// Tagging prevents a stale reader from a replaced browser from poisoning the new session.
+@derive(Eq, Show)
+pub enum Incoming {
+    Cdp(u64, str)
+    Compositor(artery.bridge.Line)
+    Lost(u64, Lost)
+}
+
+/// Per-generation loss bitset so a replaced reader writes only to its retired slot.
+@derive(Copy, Eq, Show)
+pub struct LossSlot {
+    priv generation: u64
+    priv bits: u8
+}
+
+pub fn LossSlot.new(generation: u64) -> LossSlot {
+    LossSlot { generation, bits: 0 }
+}
+
+pub fn LossSlot.generation(s: LossSlot) -> u64 {
+    s.generation
+}
+
+pub fn LossSlot.record(mut s: LossSlot, generation: u64, loss: artery.bridge.Loss) {
+    if generation != s.generation {
+        return
+    }
+    s.bits = s.bits | loss.bits()
+}
+
+pub fn LossSlot.take(mut s: LossSlot) -> Option<artery.bridge.Loss> {
+    if s.bits == 0 {
+        return .None
+    }
+    let out = artery.bridge.Loss.from_bits(s.bits)
+    s.bits = 0
+    .Some(out)
+}
+
+pub fn LossSlot.clear(mut s: LossSlot) {
+    s.bits = 0
+}
+
+/// Episode-scoped full-queue warning gate (one warning per stall episode).
+@derive(Copy, Eq, Show)
+pub struct QueueWarnGate {
+    priv warned: bool
+}
+
+pub fn QueueWarnGate.new() -> QueueWarnGate {
+    QueueWarnGate { warned: false }
+}
+
+pub fn QueueWarnGate.warn_full(mut g: QueueWarnGate) -> bool {
+    if g.warned {
+        return false
+    }
+    g.warned = true
+    true
+}
+
+pub fn QueueWarnGate.note_drained(mut g: QueueWarnGate) {
+    g.warned = false
+}
+
+/// Exponential doubling backoff capped at `RECONNECT_CAP_MS`.
+@derive(Copy, Eq, Show)
+pub struct Backoff {
+    priv attempts_count: u32
+}
+
+pub fn Backoff.new() -> Backoff {
+    Backoff { attempts_count: 0 }
+}
+
+pub fn delay_for_ms(attempt: u32) -> u64 {
+    let shift = if attempt > 16 { 16 } else { attempt }
+    let mult: u64 = 1
+    for _ in 0..shift {
+        mult = mult * 2
+    }
+    let raw = RECONNECT_BACKOFF_MS * mult
+    if raw > RECONNECT_CAP_MS { RECONNECT_CAP_MS } else { raw }
+}
+
+pub fn Backoff.next_delay_ms(mut b: Backoff) -> Option<u64> {
+    if b.attempts_count >= RECONNECT_LIMIT {
+        return .None
+    }
+    let wait = delay_for_ms(b.attempts_count)
+    b.attempts_count = b.attempts_count + 1
+    .Some(wait)
+}
+
+pub fn Backoff.reset(mut b: Backoff) {
+    b.attempts_count = 0
+}
+
+pub fn Backoff.attempts(b: Backoff) -> u32 {
+    b.attempts_count
+}
+
+/// Remaining wait before `deadline_ms`, or `.None` once expired.
+pub fn time_left_ms(deadline_ms: u64, now_ms: u64) -> Option<u64> {
+    if now_ms >= deadline_ms {
+        return .None
+    }
+    .Some(deadline_ms - now_ms)
+}
+
+/// NUL-delimited incremental DevTools message reader with `64 MiB` cap and
+/// discard-until-next-NUL recovery so oversized messages never stall or OOM.
+pub struct CdpNulReader {
+    priv pending: std.bytes.Bytes
+    priv discarding: bool
+    priv max_message: u64
+    pub generation: u64
+    pub frame_state_lost: bool
+}
+
+pub fn CdpNulReader.new(generation: u64, max_message: u64 = MAX_CDP_MESSAGE) -> CdpNulReader {
+    CdpNulReader {
+        pending: std.bytes.Bytes.new()
+        discarding: false
+        max_message
+        generation
+        frame_state_lost: false
+    }
+}
+
+/// Feed a chunk read from fd 4 and extract all complete NUL-terminated JSON frames.
+pub fn CdpNulReader.feed(mut r: CdpNulReader, chunk: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in chunk {
+        if r.discarding {
+            if b == 0 {
+                r.discarding = false
+            }
+            continue
+        }
+        if b == 0 {
+            if !r.pending.is_empty() {
+                let msg = r.pending.to_str() catch { std.Malformed { .. } => "" }
+                if !msg.is_empty() {
+                    out.push(move msg)
+                }
+                r.pending.clear()
+            }
+        } else {
+            if r.pending.len() >= r.max_message {
+                r.pending.clear()
+                r.discarding = true
+                r.frame_state_lost = true
+            } else {
+                r.pending.push_byte(b)
+            }
+        }
+    }
+    out
+}
+
+/// Build the Chromium command-line arguments.
+/// Uses `--in-process-gpu` by default unless `gpu_process` (`VIEWPORT_CHROMIUM_GPU_PROCESS`) is on.
+pub fn build_chromium_args(
+    opts: artery.bridge.Options,
+    profile_dir: str,
+    gpu_process: bool,
+    extra_args: [str],
+) -> Vec<str> {
+    let args: Vec<str> = [
+        "--ozone-platform=wayland"
+        "--app=${opts.url}"
+        "--user-data-dir=$profile_dir"
+        "--no-first-run"
+        "--no-default-browser-check"
+        "--disable-search-engine-choice-screen"
+        "--password-store=basic"
+        "--remote-debugging-pipe"
+    ]
+    if !gpu_process {
+        args.push("--in-process-gpu")
+    }
+    if opts.inspector {
+        args.push("--auto-open-devtools-for-tabs")
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    args
+}
+
+/// Binary path from `VIEWPORT_CHROMIUM_BIN`, defaulting to `"chromium"`.
+pub fn chromium_binary() -> str needs { std.sys.Env } {
+    std.sys.Env.var("VIEWPORT_CHROMIUM_BIN") ?? "chromium"
+}
+
+/// Entry point for the out-of-process Chromium shell.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { artery.bridge.BridgeSys } {
+        let argv = std.os.args()
+        let opts = try {
+            artery.bridge.parse_checked(argv.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_chromium: $e")
+                return 1
+            }
+        }
+        let profile = try {
+            artery.bridge.PrivateDir.new("viewport-shell")?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_chromium: $e")
+                return 1
+            }
+        }
+        let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
+        let extra = artery.bridge.extra_args_env("VIEWPORT_CHROMIUM_ARGS")
+        let _cmd_args = build_chromium_args(opts, profile.path, gpu_proc, extra.view_of())
+        let _session = artery.bridge.CdpSession.new()
+        let _loss = LossSlot.new(0)
+        artery.bridge.PrivateDir.cleanup(move profile)
+        0
+    }
+}

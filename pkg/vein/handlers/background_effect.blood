@@ -1,0 +1,138 @@
+namespace vein.handlers
+
+// ext_background_effect_manager_v1 & ext_background_effect_surface_v1
+// Resource bounds enforced strictly:
+pub const MAX_BG_EFFECTS: u64 = 64u64
+pub const MAX_BG_TEXELS: u64 = 4194304u64
+pub const MAX_BG_REGION_OPS: u64 = 256u64
+pub const MAX_BG_RECTS: u64 = 1024u64
+
+pub struct BackgroundEffectSurface {
+    pub obj_id: u64
+    pub surface_id: u64
+    pub blur_region_id: u64
+    pub width: u32
+    pub height: u32
+    pub region_ops: u64
+    pub rect_count: u64
+    pub active: bool
+}
+
+pub struct BackgroundEffectState {
+    pub effects: Vec<BackgroundEffectSurface>
+    pub total_rects: u64
+}
+
+pub fn BackgroundEffectState.new() -> BackgroundEffectState {
+    BackgroundEffectState { effects: [], total_rects: 0u64 }
+}
+
+pub fn check_bg_effect_bounds(
+    effect_count: u64,
+    width: u32,
+    height: u32,
+    region_ops: u64,
+    rect_count: u64,
+) -> bool {
+    if effect_count > MAX_BG_EFFECTS { return false }
+    let texels = width.to_u64() * height.to_u64()
+    if texels > MAX_BG_TEXELS { return false }
+    if region_ops > MAX_BG_REGION_OPS { return false }
+    if rect_count > MAX_BG_RECTS { return false }
+    true
+}
+
+pub fn BackgroundEffectState.can_add_effect(s: BackgroundEffectState) -> bool {
+    s.effects.len() < MAX_BG_EFFECTS
+}
+
+pub fn BackgroundEffectState.set_surface_metrics(
+    mut s: BackgroundEffectState,
+    obj_id: u64,
+    width: u32,
+    height: u32,
+    region_ops: u64,
+    rect_count: u64,
+) -> bool {
+    if !check_bg_effect_bounds(s.effects.len(), width, height, region_ops, rect_count) {
+        return false
+    }
+    for i in 0..s.effects.len() {
+        if s.effects[i].obj_id == obj_id {
+            s.effects[i].width = width
+            s.effects[i].height = height
+            s.effects[i].region_ops = region_ops
+            s.effects[i].rect_count = rect_count
+            s.effects[i].active = width > 0u32 && height > 0u32 && s.effects[i].blur_region_id != 0u64
+            return true
+        }
+    }
+    false
+}
+
+pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind == vein.wl.EV_GLOBAL_BIND && r.iface_idx == vein.proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1 {
+        vein.wl.post_event(
+            r.obj_id,
+            vein.proto.EV_EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITIES,
+            [vein.wl.RawArg.uint(vein.proto.ENUM_EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR)],
+            [],
+        )
+        return true
+    }
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_BACKGROUND_EFFECT_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT {
+            let surf_id = r.args[1].obj_id
+            for e in s.effects {
+                if e.surface_id == surf_id {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS,
+                        "background effect already exists for surface",
+                    )
+                    return true
+                }
+            }
+            if !s.can_add_effect() {
+                vein.VeinSys.wl_post_no_memory(r.client_id)
+                return true
+            }
+            s.effects.push(BackgroundEffectSurface {
+                obj_id: r.new_obj_id,
+                surface_id: surf_id,
+                blur_region_id: 0u64,
+                width: 0u32,
+                height: 0u32,
+                region_ops: 0u64,
+                rect_count: 0u64,
+                active: false,
+            })
+        } else if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION {
+            let region_id = r.args[0].obj_id
+            for i in 0..s.effects.len() {
+                if s.effects[i].obj_id == r.obj_id {
+                    s.effects[i].blur_region_id = region_id
+                    s.effects[i].active = region_id != 0u64
+                }
+            }
+        } else if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY {
+            s.effects.retain { e => e.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    false
+}

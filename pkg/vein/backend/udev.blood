@@ -1,0 +1,149 @@
+namespace vein.backend
+
+@derive(Copy, Eq, Show)
+pub enum UdevKind {
+    Unknown
+    Drm
+    Input
+}
+
+@derive(Copy, Eq, Show)
+pub enum UdevAction {
+    Unknown
+    Add
+    Remove
+    Change
+}
+
+pub struct UdevDevice {
+    pub devnum: u64
+    pub kind: UdevKind
+    pub boot_vga: bool
+    pub devnode: str
+    pub sysname: str
+    pub syspath: str
+}
+
+pub struct UdevEvent {
+    pub action: UdevAction
+    pub kind: UdevKind
+    pub devnum: u64
+    pub boot_vga: bool
+    pub devnode: str
+    pub sysname: str
+}
+
+priv fn udev_kind_from_u32(v: u32) -> UdevKind {
+    match v {
+        UDEV_DEV_DRM => .Drm,
+        UDEV_DEV_INPUT => .Input,
+        _ => .Unknown,
+    }
+}
+
+priv fn udev_action_from_u32(v: u32) -> UdevAction {
+    match v {
+        UDEV_ACT_ADD => .Add,
+        UDEV_ACT_REMOVE => .Remove,
+        UDEV_ACT_CHANGE => .Change,
+        _ => .Unknown,
+    }
+}
+
+priv fn raw_udev_dev_zero() -> RawUdevDevice {
+    RawUdevDevice {
+        devnum: 0u64,
+        kind: 0u32,
+        boot_vga: 0u32,
+        devnode: [0u8; 128],
+        sysname: [0u8; 64],
+        syspath: [0u8; 256],
+    }
+}
+
+pub fn enum_drm_cards() -> Vec<UdevDevice> needs { VeinBackendSys } {
+    let cap: u64 = 32u64
+    let buf: Vec<RawUdevDevice> = std.Vec.filled(cap, raw_udev_dev_zero())
+    let n = VeinBackendSys.udev_enum_drm(mut buf.slice_mut(0u64, cap), cap.to_u32())
+    let count = std.num.max(n.to_i64(), 0i64).to_u64()
+    let out: Vec<UdevDevice> = []
+    for i in 0..count {
+        let r = buf[i]
+        out.push(UdevDevice {
+            devnum: r.devnum,
+            kind: udev_kind_from_u32(r.kind),
+            boot_vga: r.boot_vga != 0u32,
+            devnode: c_bytes_to_str(r.devnode),
+            sysname: c_bytes_to_str(r.sysname),
+            syspath: c_bytes_to_str(r.syspath),
+        })
+    }
+    out
+}
+
+pub fn enum_input_devices() -> Vec<UdevDevice> needs { VeinBackendSys } {
+    let cap: u64 = 128u64
+    let buf: Vec<RawUdevDevice> = std.Vec.filled(cap, raw_udev_dev_zero())
+    let n = VeinBackendSys.udev_enum_input(mut buf.slice_mut(0u64, cap), cap.to_u32())
+    let count = std.num.max(n.to_i64(), 0i64).to_u64()
+    let out: Vec<UdevDevice> = []
+    for i in 0..count {
+        let r = buf[i]
+        out.push(UdevDevice {
+            devnum: r.devnum,
+            kind: udev_kind_from_u32(r.kind),
+            boot_vga: false,
+            devnode: c_bytes_to_str(r.devnode),
+            sysname: c_bytes_to_str(r.sysname),
+            syspath: c_bytes_to_str(r.syspath),
+        })
+    }
+    out
+}
+
+pub struct UdevMonitor {
+    pub handle: u64
+}
+
+pub fn UdevMonitor.open(subsystem: str) -> Option<UdevMonitor> needs { VeinBackendSys } {
+    let h: u64 = 0u64
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(subsystem) ?? c""
+        h = VeinBackendSys.udev_monitor_open(cs)
+    }
+    if h == 0u64 { .None } else { .Some(UdevMonitor { handle: h }) }
+}
+
+pub fn UdevMonitor.close(move m: UdevMonitor) needs { VeinBackendSys } {
+    VeinBackendSys.udev_monitor_close(m.handle)
+}
+
+pub fn UdevMonitor.fd(m: UdevMonitor) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.udev_monitor_get_fd(m.handle)
+}
+
+pub fn UdevMonitor.drain_events(m: UdevMonitor) -> Vec<UdevEvent> needs { VeinBackendSys } {
+    let out: Vec<UdevEvent> = []
+    loop {
+        let raw = RawUdevEvent {
+            action: 0u32,
+            kind: 0u32,
+            devnum: 0u64,
+            boot_vga: 0u32,
+            _pad: 0u32,
+            devnode: [0u8; 128],
+            sysname: [0u8; 64],
+        }
+        let got = VeinBackendSys.udev_monitor_pop_event(m.handle, mut raw)
+        if got <= 0i32 { break }
+        out.push(UdevEvent {
+            action: udev_action_from_u32(raw.action),
+            kind: udev_kind_from_u32(raw.kind),
+            devnum: raw.devnum,
+            boot_vga: raw.boot_vga != 0u32,
+            devnode: c_bytes_to_str(raw.devnode),
+            sysname: c_bytes_to_str(raw.sysname),
+        })
+    }
+    out
+}

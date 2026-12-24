@@ -1,0 +1,71 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/remote_desktop.rs`.
+/// Covers RemoteDesktop v2 fail-closed consent without live shell, XTEST shape_grant
+/// pointer narrowing, restore token vendor/version checks, zero-device refusal,
+/// and ConnectToEIS handoff authorization.
+namespace artery.tests
+
+test "remote desktop constants, restore token validation, and XTEST shape_grant" {
+    assert artery.services.REMOTE_DESKTOP_IFACE == "org.freedesktop.impl.portal.RemoteDesktop"
+    assert artery.services.SCREENCAST_IFACE == "org.freedesktop.impl.portal.ScreenCast"
+
+    let good = artery.services.RememberedSource {
+        vendor: "viewport", version: 2u32, app_id: "org.obsproject.Studio",
+        source_type: artery.services.SOURCE_MONITOR, target_name: "DP-1",
+    }
+    assert artery.services.valid_restore_token(good)
+
+    let wrong_vendor = artery.services.RememberedSource {
+        vendor: "other", version: 2u32, app_id: "app", source_type: 1u32, target_name: "DP-1",
+    }
+    assert !artery.services.valid_restore_token(wrong_vendor)
+
+    let wrong_ver = artery.services.RememberedSource {
+        vendor: "viewport", version: 1u32, app_id: "app", source_type: 1u32, target_name: "DP-1",
+    }
+    assert !artery.services.valid_restore_token(wrong_ver)
+
+    // Emulated XTEST (keyboard|pointer without screencast sources) narrows to pointer-only.
+    let kp = artery.services.DEVICE_KEYBOARD | artery.services.DEVICE_POINTER
+    assert artery.services.shape_grant(kp, false) == artery.services.DEVICE_POINTER
+    assert artery.services.shape_grant(kp, true) == kp
+    assert artery.services.is_finite_coord(10.5, 20.5)
+    assert !artery.services.is_finite_coord(0.0 / 0.0, 20.0)
+}
+
+test "remote desktop fails closed without shell and refuses zero-device or invented EIS" {
+    let no_shell = artery.services.ScreencastPortal.new(false)
+    assert no_shell.create_session("/rd/1", "app", ":1.1", true) is .Ok(())
+    assert no_shell.select_devices("/rd/1", artery.services.DEVICE_POINTER) is .Ok(())
+    assert no_shell.start("/rd/1", artery.services.DEVICE_POINTER, 0u32) == artery.services.PORTAL_RESPONSE_FAILED
+    assert no_shell.connect_to_eis("/rd/1") is .Err(_)
+
+    // With live shell: invented session and zero-device grant are refused.
+    let live = artery.services.ScreencastPortal.new(true)
+    assert live.connect_to_eis("/rd/invented") is .Err(_)
+    assert live.create_session("/rd/zero", "app", ":1.2", true) is .Ok(())
+    assert live.select_devices("/rd/zero", 0u32) is .Ok(())
+    assert live.start("/rd/zero", artery.services.ALL_DEVICES, 0u32) == artery.services.PORTAL_RESPONSE_CANCELLED
+    assert live.connect_to_eis("/rd/zero") is .Err(_)
+
+    // Granted session authorizes ConnectToEIS exactly with granted mask.
+    assert live.create_session("/rd/ok", "app", ":1.3", true) is .Ok(())
+    assert live.select_devices("/rd/ok", artery.services.DEVICE_POINTER) is .Ok(())
+    assert live.start("/rd/ok", artery.services.ALL_DEVICES, 42u32) == artery.services.PORTAL_RESPONSE_SUCCESS
+    let eis = live.connect_to_eis("/rd/ok")
+    assert eis is .Ok(_)
+    if eis is .Ok(mask) {
+        assert mask == artery.services.DEVICE_POINTER
+    }
+    let reply = artery.services.encode_eis_fd_reply(7i32)
+    assert reply.arg_count == 1u32
+    assert reply.fds.len() == 1 && reply.fds[0] == 7i32
+}
+
+test "remote desktop frontend owner check rejects strangers" {
+    let p = artery.services.ScreencastPortal.new(true)
+    p.frontend_owner = ":1.99"
+    assert p.is_frontend(":1.99")
+    assert !p.is_frontend(":1.100")
+    assert !p.is_frontend("")
+}

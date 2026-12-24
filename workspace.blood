@@ -1,0 +1,21 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Workspace for Artery (zero-Rust Blood Wayland compositor) and its IPC/web/shell packages.
+Workspace {
+    toolchain: "0.0.21"
+    members: [
+        "pkg/vein",
+        "pkg/artery_ipc",
+        "pkg/artery_web",
+        "pkg/artery_shell_bridge",
+        "apps/artery_shell_chromium",
+        "apps/artery_shell_gtk",
+        "apps/artery_shell_cef",
+        "apps/artery_shell_servoshell",
+        "apps/artery",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

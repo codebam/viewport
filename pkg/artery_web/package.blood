@@ -1,0 +1,37 @@
+/// SPDX-License-Identifier: MIT
+///
+/// `artery_web`: WPEPlatform DMA-BUF display shim and WebView abstraction (`namespace artery.web`).
+///
+/// The C shim (`c/artery_wpe_shim.c`) subclasses `WPEDisplay`/`WPEView`/`WPEToplevel` directly
+/// when compiled with `-DARTERY_HAS_WPE`, and otherwise probes `libWPEWebKit-2.0.so.1` /
+/// `libWPEPlatform-2.0.so.1` via `dlopen` so this package builds and runs tests cleanly in
+/// seconds without compiling WPE WebKit.
+Package {
+    name: "artery_web"
+    src: "."
+    deps: [
+        Dep { name: "artery_ipc" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "artery_shim_*",
+            "artery_wpe_*",
+        ]
+        linux: Link {
+            c_sources: ["c/artery_wpe_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+            libs: ["dl"]
+        }
+        macos: Link {
+            c_sources: ["c/artery_wpe_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+            libs: ["dl"]
+        }
+    }
+    batches: [
+        Batch { name: "artery_web", include: ["pkg/artery_web/*.blood"], exclude: ["pkg/artery_web/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/artery_web/*_tests.blood"] }
+    ]
+}

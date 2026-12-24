@@ -1,0 +1,283 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.config
+
+pub const MAX_CONFIG_VALUE_BYTES: u64 = 1_048_576
+pub const MAX_CONFIG_VALUE_DEPTH: u64 = 32
+
+/// Per-output config entry matching `crates/viewport/src/config.rs::OutputConfig`.
+pub struct OutputConfig {
+    pub enabled: Option<bool> = .None
+    pub max_refresh: Option<bool> = .None
+    pub mode: Option<str> = .None
+    pub scale: Option<f64> = .None
+    pub transform: Option<str> = .None
+    pub hdr: Option<bool> = .None
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    pub mirror: Option<str> = .None
+    pub vrr: Option<str> = .None
+    pub icc: Option<str> = .None
+    pub wallpaper_extension: Option<str> = .None
+}
+
+/// Keyboard xkb config.
+pub struct KeyboardConfig {
+    pub layout: Option<str> = .None
+    pub variant: Option<str> = .None
+    pub options: Option<str> = .None
+    pub rules: Option<str> = .None
+    pub model: Option<str> = .None
+    pub repeat_rate: Option<i32> = .None
+    pub repeat_delay: Option<i32> = .None
+    pub numlock_by_default: Option<bool> = .None
+}
+
+/// Idle and lock timing config.
+pub struct IdleConfig {
+    pub blank_after: Option<u64> = .None
+    pub lock_after: Option<u64> = .None
+    pub lock_delay: Option<u64> = .None
+    pub lock_command: Option<str> = .None
+}
+
+/// Motion/animation config (windowsOut, fadeDim, fadePopups).
+pub struct MotionConfig {
+    pub enabled: Option<bool> = .None
+    pub duration_ms: Option<f64> = .None
+    pub style: Option<str> = .None
+    pub bezier: Option<[f64; 4]> = .None
+    pub spring_mass: Option<f64> = .None
+    pub spring_stiffness: Option<f64> = .None
+    pub spring_damping: Option<f64> = .None
+    pub fade_dim_ms: Option<f64> = .None
+    pub fade_popups_ms: Option<f64> = .None
+}
+
+/// Opacity policy for active / inactive / fullscreen windows.
+pub struct OpacityConfig {
+    pub active: f64 = 1.0
+    pub inactive: f64 = 1.0
+    pub fullscreen: f64 = 1.0
+}
+
+/// Complete bootstrap config file. Absent fields never override CLI flags.
+pub struct ConfigFile {
+    pub layout: Option<str> = .None
+    pub renderer: Option<str> = .None
+    pub pixel_format: Option<str> = .None
+    pub gpu: Option<str> = .None
+    pub cross_gpu: Option<str> = .None
+    pub adaptive_sync: Option<bool> = .None
+    pub cm_auto_hdr: Option<bool> = .None
+    pub enable_anr_dialog: Option<bool> = .None
+    pub xwayland_scale: Option<f64> = .None
+    pub wallpaper: Option<str> = .None
+    pub wallpaper_mode: Option<str> = .None
+    pub wallpaper_extension: Option<str> = .None
+    pub cursor_theme: Option<str> = .None
+    pub cursor_size: Option<u32> = .None
+    pub shell_backend: Option<str> = .None
+    pub lid_action: Option<str> = .None
+    pub corner_radius: Option<i32> = .None
+    pub keyboard: KeyboardConfig = KeyboardConfig {}
+    pub idle: IdleConfig = IdleConfig {}
+    pub motion: MotionConfig = MotionConfig {}
+    pub opacity: OpacityConfig = OpacityConfig {}
+    pub outputs: Map<str, OutputConfig> = Map.new()
+    pub env: Map<str, str> = Map.new()
+    pub rules: Vec<artery.config.rules.WindowRule> = []
+    pub layer_rules: Vec<artery.config.rules.LayerRule> = []
+    pub binds: Vec<(str, str)> = []
+}
+
+/// Default config path: `~/.config/artery/config.json`, falling back to
+/// `~/.config/viewport/config.json` when the artery file does not yet exist.
+pub fn default_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let base = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(d) if !d.is_empty() => d
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.is_empty() => std.path.join(h, ".config")
+            _ => return .None,
+        }
+    }
+    let artery_path = std.path.join(std.path.join(base, "artery"), "config.json")
+    if (try { std.sys.Fs.exists(artery_path)? } catch { std.sys.IoError { .. } => false }) {
+        return .Some(artery_path)
+    }
+    let viewport_path = std.path.join(std.path.join(base, "viewport"), "config.json")
+    if (try { std.sys.Fs.exists(viewport_path)? } catch { std.sys.IoError { .. } => false }) {
+        return .Some(viewport_path)
+    }
+    .Some(artery_path)
+}
+
+/// Validate scanout pixel format string ("8", "10", or "auto").
+pub fn parse_pixel_format(s: str) -> Result<str, str> {
+    let t = s.trim()
+    if t == "8" || t == "10" || t == "auto" {
+        .Ok(t)
+    } else {
+        .Err("unknown pixel_format \"$s\" (expected 8, 10, or auto)")
+    }
+}
+
+priv fn read_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn read_opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let b = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(b)
+}
+
+priv fn read_opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_f64() catch { std.json.Bad { .. } => return .None }
+    if v.is_nan() { .None } else { .Some(v) }
+}
+
+priv fn read_opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn read_opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+/// Parse bootstrap config JSON string. Unknown keys are ignored for forward compat.
+pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
+    if text.len() > MAX_CONFIG_VALUE_BYTES {
+        return .Err("config exceeds maximum size of $MAX_CONFIG_VALUE_BYTES bytes")
+    }
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let cfg: ConfigFile = ConfigFile {}
+    cfg.layout = read_opt_str(root, "layout")
+    cfg.renderer = read_opt_str(root, "renderer")
+    cfg.pixel_format = read_opt_str(root, "pixel_format")
+    cfg.gpu = read_opt_str(root, "gpu")
+    cfg.cross_gpu = read_opt_str(root, "cross_gpu")
+    cfg.adaptive_sync = read_opt_bool(root, "adaptive_sync")
+    cfg.cm_auto_hdr = read_opt_bool(root, "cm_auto_hdr")
+    cfg.enable_anr_dialog = read_opt_bool(root, "enable_anr_dialog")
+    cfg.xwayland_scale = read_opt_f64(root, "xwayland_scale")
+    cfg.wallpaper = read_opt_str(root, "wallpaper")
+    cfg.wallpaper_mode = read_opt_str(root, "wallpaper_mode")
+    cfg.wallpaper_extension = read_opt_str(root, "wallpaper_extension")
+    cfg.cursor_theme = read_opt_str(root, "cursor_theme")
+    if read_opt_u64(root, "cursor_size") is .Some(cs) {
+        cfg.cursor_size = .Some(cs.to_u32())
+    }
+    cfg.shell_backend = read_opt_str(root, "shell_backend")
+    cfg.lid_action = read_opt_str(root, "lid_action")
+    if read_opt_i64(root, "corner_radius") is .Some(cr) {
+        cfg.corner_radius = .Some(cr.to_i32())
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("keyboard")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(kb) {
+        cfg.keyboard.layout = read_opt_str(kb, "layout")
+        cfg.keyboard.variant = read_opt_str(kb, "variant")
+        cfg.keyboard.options = read_opt_str(kb, "options")
+        cfg.keyboard.rules = read_opt_str(kb, "rules")
+        cfg.keyboard.model = read_opt_str(kb, "model")
+        if read_opt_i64(kb, "repeat_rate") is .Some(rr) { cfg.keyboard.repeat_rate = .Some(rr.to_i32()) }
+        if read_opt_i64(kb, "repeat_delay") is .Some(rd) { cfg.keyboard.repeat_delay = .Some(rd.to_i32()) }
+        cfg.keyboard.numlock_by_default = read_opt_bool(kb, "numlock_by_default")
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("idle")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(idle) {
+        cfg.idle.blank_after = read_opt_u64(idle, "blank_after")
+        cfg.idle.lock_after = read_opt_u64(idle, "lock_after")
+        cfg.idle.lock_delay = read_opt_u64(idle, "lock_delay")
+        cfg.idle.lock_command = read_opt_str(idle, "lock_command")
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("motion")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(m) {
+        cfg.motion.enabled = read_opt_bool(m, "enabled")
+        cfg.motion.duration_ms = read_opt_f64(m, "duration")
+        cfg.motion.style = read_opt_str(m, "style")
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("opacity")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(op) {
+        if read_opt_f64(op, "active") is .Some(a) { cfg.opacity.active = a }
+        if read_opt_f64(op, "inactive") is .Some(inact) { cfg.opacity.inactive = inact }
+        if read_opt_f64(op, "fullscreen") is .Some(fs) { cfg.opacity.fullscreen = fs }
+    }
+    .Ok(cfg)
+}
+
+/// Load bootstrap config file and overlay `settings.json` sibling if present.
+pub fn load_config_file(path: str) -> Result<Option<ConfigFile>, str> needs { std.sys.Fs } {
+    if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) {
+        return .Ok(.None)
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read $path")
+        std.Malformed { .. } => return .Err("config $path is not valid UTF-8")
+    }
+    let cfg = match parse_config_json(text) {
+        .Ok(c) => c
+        .Err(e) => return .Err("$path: $e")
+    }
+    // Overlay settings.json beside config.json if it exists.
+    let dir = std.path.parent(path) catch { NotFound => "" }
+    if !dir.is_empty() {
+        let settings_path = std.path.join(dir, "settings.json")
+        if (try { std.sys.Fs.exists(settings_path)? } catch { std.sys.IoError { .. } => false }) {
+            let patch = artery.config.settings.load_overlay(settings_path)
+            if patch is .Ok(ov) {
+                artery.config.settings.apply_overlay(mut cfg, ov)
+            }
+        }
+    }
+    .Ok(.Some(cfg))
+}
+
+/// Inotify watcher for live config reload (`--watch-config`).
+pub struct ConfigWatcher {
+    pub inotify_fd: i32 = -1
+    pub watch_fd: i32 = -1
+    pub path: Option<str> = .None
+}
+
+pub fn ConfigWatcher.new() -> ConfigWatcher {
+    ConfigWatcher {}
+}
+
+pub fn ConfigWatcher.watch(mut r#self: ConfigWatcher, path: str) -> bool needs { artery.sys.ArterySys } {
+    if r#self.inotify_fd < 0 {
+        let fd = artery.sys.ArterySys.inotify_init()
+        if fd < 0 {
+            return false
+        }
+        r#self.inotify_fd = fd
+    }
+    if r#self.watch_fd >= 0 {
+        let _ = artery.sys.ArterySys.inotify_rm_watch(r#self.inotify_fd, r#self.watch_fd)
+    }
+    let wd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }; artery.sys.ArterySys.inotify_add_watch(r#self.inotify_fd, cp) }
+    if wd < 0 {
+        return false
+    }
+    r#self.watch_fd = wd
+    r#self.path = .Some(path.clone())
+    true
+}
+
+pub fn ConfigWatcher.poll_changed(r#self: ConfigWatcher) -> bool needs { artery.sys.ArterySys } {
+    if r#self.inotify_fd < 0 {
+        return false
+    }
+    artery.sys.ArterySys.inotify_drain(r#self.inotify_fd) > 0
+}
+
+pub fn ConfigWatcher.close(mut r#self: ConfigWatcher) needs { artery.sys.ArterySys } {
+    if r#self.inotify_fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(r#self.inotify_fd)
+        r#self.inotify_fd = -1
+        r#self.watch_fd = -1
+    }
+}

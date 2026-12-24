@@ -1,0 +1,181 @@
+namespace vein
+
+test "layer map exclusive zones shrink usable rect and space hit-tests Z order" {
+    let space = desktop.Space.new()
+    let out = desktop.Output.new(1u64, "DP-1", "Test", "Monitor", "001", 600i32, 340i32, 1920i32, 1080i32, 60000i32)
+    space.add_output(move out)
+
+    let top_bar = desktop.LayerSurface.new(10u64, 100u64, 1u64, .Top, "bar")
+    top_bar.anchor = desktop.Anchor.new(desktop.ANCHOR_TOP | desktop.ANCHOR_LEFT | desktop.ANCHOR_RIGHT)
+    top_bar.desired_h = 32u32
+    top_bar.exclusive_zone = 32i32
+    top_bar.mapped = true
+    space.layer_maps[0].upsert(move top_bar)
+
+    let left_dock = desktop.LayerSurface.new(11u64, 101u64, 1u64, .Top, "dock")
+    left_dock.anchor = desktop.Anchor.new(desktop.ANCHOR_LEFT | desktop.ANCHOR_TOP | desktop.ANCHOR_BOTTOM)
+    left_dock.desired_w = 48u32
+    left_dock.exclusive_zone = 48i32
+    left_dock.mapped = true
+    space.layer_maps[0].upsert(move left_dock)
+
+    let bg = desktop.LayerSurface.new(12u64, 102u64, 1u64, .Background, "wallpaper")
+    bg.anchor = desktop.Anchor.new(desktop.ANCHOR_ALL)
+    bg.exclusive_zone = -1i32
+    bg.mapped = true
+    space.layer_maps[0].upsert(move bg)
+
+    space.arrange_layers()
+    let usable = space.outputs[0].usable_rect
+    assert usable.x == 48i32
+    assert usable.y == 32i32
+    assert usable.width == 1872i32
+    assert usable.height == 1048i32
+
+    // Map a window inside usable rect
+    let win = desktop.Window.new_wayland(1u64, 200u64)
+    win.set_geometry(100i32, 100i32, 800i32, 600i32)
+    space.map_window(move win, true)
+
+    // Hit-test top bar (layer wins over background)
+    assert space.element_under(500i32, 10i32) is .Some(desktop.HitElement.LayerSurf { surface_id: 100u64, .. })
+    // Hit-test window
+    assert space.element_under(200i32, 200i32) is .Some(desktop.HitElement.WindowSurf { surface_id: 200u64, .. })
+    // Hit-test background outside window and bars
+    assert space.element_under(1500i32, 900i32) is .Some(desktop.HitElement.LayerSurf { surface_id: 102u64, .. })
+}
+
+test "popup positioner unconstrain flips vertically and slides horizontally" {
+    let work = desktop.Rect.new(0i32, 0i32, 800i32, 600i32)
+
+    // Near bottom-right corner: should FLIP_Y above anchor and SLIDE_X inside right edge
+    let pos = desktop.PositionerState.new()
+    pos.width = 200i32
+    pos.height = 150i32
+    pos.anchor_rect = desktop.Rect.new(700i32, 560i32, 80i32, 20i32)
+    pos.anchor = proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM_LEFT
+    pos.gravity = proto.ENUM_XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT
+    pos.constraint_adjustment = proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y
+        | proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X
+
+    let rect = pos.unconstrain(work)
+    // Flipped above y=560 -> y = 560 - 150 = 410
+    assert rect.y == 410i32
+    // Slid left to fit x + 200 <= 800 -> x = 600
+    assert rect.x == 600i32
+    assert rect.width == 200i32
+    assert rect.height == 150i32
+
+    // Exceeds width: RESIZE_X clamps to work area
+    let wide = desktop.PositionerState.new()
+    wide.width = 1000i32
+    wide.height = 100i32
+    wide.anchor_rect = desktop.Rect.new(0i32, 0i32, 10i32, 10i32)
+    wide.anchor = proto.ENUM_XDG_POSITIONER_ANCHOR_BOTTOM_LEFT
+    wide.gravity = proto.ENUM_XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT
+    wide.constraint_adjustment = proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X
+    let wr = wide.unconstrain(work)
+    assert wr.x == 0i32
+    assert wr.width == 800i32
+}
+
+test "color management v3 feature advertisement and refusal rules" {
+    // Advertised features
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
+    assert handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_EXTENDED_TARGET_VOLUME)
+
+    // Forbidden features omitted & refused
+    assert !handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4)
+    assert !handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES)
+    assert !handlers.is_advertised_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER)
+    assert handlers.is_forbidden_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4)
+    assert handlers.is_forbidden_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES)
+    assert handlers.is_forbidden_feature(proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER)
+
+    // Creator requests set_primaries / set_tf_power refused
+    assert handlers.creator_request_refused(proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES)
+    assert handlers.creator_request_refused(proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_POWER)
+    assert !handlers.creator_request_refused(proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES_NAMED)
+    assert !handlers.creator_request_refused(proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_NAMED)
+
+    // get_information forbidden on Windows descriptions
+    assert handlers.desc_forbids_get_information(.WindowsScrgb)
+    assert handlers.desc_forbids_get_information(.WindowsBt2100)
+    assert !handlers.desc_forbids_get_information(.Parametric)
+
+    // HDR target max 1000 cd/m^2 > 203 cd/m^2 ref white
+    assert handlers.HDR_TARGET_MAX_CDM2 == 1000u32
+    assert handlers.HDR_REF_WHITE_CDM2 == 203u32
+    assert handlers.HDR_TARGET_MAX_CDM2 > handlers.HDR_REF_WHITE_CDM2
+}
+
+test "color representation matrix support and RGB+YCbCr protocol error rule" {
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY)
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601)
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709)
+    assert handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020)
+    assert !handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_FCC)
+    assert !handlers.is_supported_matrix(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_ICTCP)
+
+    // YCbCr coefficients on RGB buffer -> invalid (protocol error)
+    assert !handlers.check_color_repr_commit_valid(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709, false)
+    assert !handlers.check_color_repr_commit_valid(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020, false)
+    // YCbCr coefficients on YCbCr buffer -> valid
+    assert handlers.check_color_repr_commit_valid(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709, true)
+    // IDENTITY on RGB buffer -> valid
+    assert handlers.check_color_repr_commit_valid(proto.ENUM_WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY, false)
+}
+
+test "background effect resource bounds enforce 64 effects, 4M texels, 256 ops, 1024 rects" {
+    assert handlers.check_bg_effect_bounds(64u64, 2048u32, 2048u32, 256u64, 1024u64)
+    assert !handlers.check_bg_effect_bounds(65u64, 128u32, 128u32, 1u64, 1u64)
+    assert !handlers.check_bg_effect_bounds(1u64, 2049u32, 2048u32, 1u64, 1u64)
+    assert !handlers.check_bg_effect_bounds(1u64, 128u32, 128u32, 257u64, 1u64)
+    assert !handlers.check_bg_effect_bounds(1u64, 128u32, 128u32, 1u64, 1025u64)
+}
+
+test "idle inhibitor counts only while surface is mapped" {
+    let space = desktop.Space.new()
+    let win = desktop.Window.new_wayland(1u64, 42u64)
+    win.set_geometry(0i32, 0i32, 640i32, 480i32)
+    win.mapped = false
+    space.windows.push(move win)
+
+    let input_ext = handlers.InputExtState.new()
+    input_ext.idle_inhibitors.push(handlers.IdleInhibitorRecord { obj_id: 99u64, surface_id: 42u64 })
+
+    // Unmapped surface must NOT inhibit idle
+    assert !input_ext.is_idle_inhibited(space)
+
+    // Mapping surface enables inhibitor
+    space.windows[0].mapped = true
+    assert input_ext.is_idle_inhibited(space)
+
+    // Unmapping again disables inhibitor
+    space.unmap_window(1u64)
+    assert !input_ext.is_idle_inhibited(space)
+}
+
+test "x11wm hidpi client scale math and xsettings encoding" {
+    assert xwayland.scale_x11_to_logical(1920i32, 2i32) == 960i32
+    assert xwayland.scale_x11_to_logical(-200i32, 2i32) == -100i32
+    assert xwayland.scale_logical_to_x11(960i32, 2i32) == 1920i32
+    assert xwayland.scale_x11_size_to_logical(1921u32, 2i32) == 961u32
+    assert xwayland.unscaled_dpi_constant() == 98304i32
+    assert xwayland.xft_dpi_for_scale(2i32) == 196608i32
+
+    let blob = xwayland.encode_xsettings_hidpi(7u32, 2i32)
+    // Header: byte_order=0 (LSBFirst), 3 pad bytes, serial=7, n_settings=3
+    assert blob.len() > 12u64
+    assert blob[0] == 0u8
+    assert blob[4] == 7u8
+    assert blob[5] == 0u8
+    assert blob[8] == 3u8
+    assert blob[9] == 0u8
+    // First entry type = INT (0), name length = 23 ("Gdk/WindowScalingFactor")
+    assert blob[12] == 0u8
+    assert blob[14] == 23u8
+}

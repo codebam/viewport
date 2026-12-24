@@ -1,0 +1,85 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit tests for `artery.shell.chromium`.
+namespace artery.shell.chromium;
+
+test "build_chromium_args enables --in-process-gpu by default" {
+    let opts = artery.bridge.Options {
+        url: "file:///shell/index.html"
+        socket: "/tmp/s.sock"
+        inspector: false
+    }
+    let none: Vec<str> = []
+    let args = build_chromium_args(opts.clone(), "/tmp/prof", false, none.view_of())
+    assert args.contains("--remote-debugging-pipe")
+    assert args.contains("--in-process-gpu")
+    assert !args.contains("--auto-open-devtools-for-tabs")
+
+    let extra: Vec<str> = ["--force-renderer-accessibility"]
+    let opts_insp = artery.bridge.Options {
+        url: opts.url
+        socket: opts.socket
+        inspector: true
+    }
+    let args_gpu = build_chromium_args(opts_insp, "/tmp/prof", true, extra.view_of())
+    assert !args_gpu.contains("--in-process-gpu")
+    assert args_gpu.contains("--auto-open-devtools-for-tabs")
+    assert args_gpu.contains("--force-renderer-accessibility")
+}
+
+test "stale reader loss cannot poison a new generation slot" {
+    let slot = LossSlot.new(1)
+    slot.record(0, artery.bridge.LOSS_LOAD_EVENT)
+    assert slot.take().is_none()
+
+    slot.record(1, artery.bridge.LOSS_REPLY)
+    let .Some(taken) = slot.take() else { assert false; return }
+    assert taken.contains(artery.bridge.LOSS_REPLY)
+    assert slot.take().is_none()
+}
+
+test "backoff doubles up to cap and resets" {
+    assert delay_for_ms(0) == 250
+    assert delay_for_ms(1) == 500
+    assert delay_for_ms(2) == 1000
+    assert delay_for_ms(100) == RECONNECT_CAP_MS
+
+    let b = Backoff.new()
+    assert b.next_delay_ms() == .Some(250)
+    assert b.next_delay_ms() == .Some(500)
+    assert b.next_delay_ms() == .Some(1000)
+    assert b.next_delay_ms() == .Some(2000)
+    assert b.next_delay_ms() == .None
+    assert b.attempts() == RECONNECT_LIMIT
+    b.reset()
+    assert b.next_delay_ms() == .Some(250)
+}
+
+test "cdp nul reader frames messages and recovers from overrun" {
+    let r = CdpNulReader.new(7, 16)
+    let bytes = std.bytes.of_str("{\"id\":1}\0{\"id\":2}\0")
+    let msgs = r.feed(bytes.view_of())
+    assert msgs.len() == 2
+    assert msgs[0] == "{\"id\":1}"
+    assert msgs[1] == "{\"id\":2}"
+
+    let big = std.bytes.of_str("0123456789abcdefghijklmnopqrstuvwxyz\0{\"ok\":true}\0")
+    let recovered = r.feed(big.view_of())
+    assert r.frame_state_lost
+    assert recovered.len() == 1
+    assert recovered[0] == "{\"ok\":true}"
+}
+
+test "time_left_ms reports None once deadline expires" {
+    assert time_left_ms(1000, 400) == .Some(600)
+    assert time_left_ms(1000, 1000) == .None
+    assert time_left_ms(1000, 1500) == .None
+}
+
+test "queue warn gate emits once per stall episode" {
+    let g = QueueWarnGate.new()
+    assert g.warn_full()
+    assert !g.warn_full()
+    g.note_drained()
+    assert g.warn_full()
+}

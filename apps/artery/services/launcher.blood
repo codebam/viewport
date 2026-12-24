@@ -1,0 +1,305 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// XDG `.desktop` entry scanner, parser, field-code expander, and `pkg/fuzzy` matcher.
+namespace artery.services
+
+pub const LAUNCHER_ICON_SIZE: u32 = 48
+pub const MAX_SCAN_DEPTH: u64 = 16
+pub const MAX_DESKTOP_FILES: u64 = 8192
+pub struct DesktopApp {
+    pub name: str
+    pub exec: str
+    pub icon: str
+    pub detail: str
+    pub app_id: str
+    pub terminal: bool
+}
+
+/// Split a `;`-separated Desktop Entry list preserving escaped `\;` literals.
+pub fn split_desktop_list(value: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '\\' {
+            cur.push_byte('\\')
+            if i + 1 < value.len() {
+                cur.push_byte(value.byte(i + 1))
+                i += 1
+            }
+        } else if b == ';' {
+            let s = (cur.to_str() ?? "").trim()
+            if !s.is_empty() {
+                items.push(unescape_desktop(s))
+            }
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    let last = (cur.to_str() ?? "").trim()
+    if !last.is_empty() {
+        items.push(unescape_desktop(last))
+    }
+    items
+}
+
+/// Unescape Desktop Entry string escapes (`\s`, `\n`, `\t`, `\r`, `\\`, `\;`).
+pub fn unescape_desktop(value: str) -> str {
+    if !value.contains("\\") { return value.clone() }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= value.len() {
+            out.push_byte('\\')
+            break
+        }
+        let next = value.byte(i + 1)
+        if next == 's' { out.push_byte(' ') }
+        else if next == 'n' { out.push_byte('\n') }
+        else if next == 't' { out.push_byte('\t') }
+        else if next == 'r' { out.push_byte('\r') }
+        else if next == '\\' { out.push_byte('\\') }
+        else if next == ';' { out.push_byte(';') }
+        else {
+            out.push_byte('\\')
+            out.push_byte(next)
+        }
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+/// Split an `Exec=` line into tokens, stripping standalone `%f`/`%F`/`%u`/`%U`/`%d`/`%D`/`%n`/`%N`/`%v`/`%m`.
+pub fn exec_strip_field_codes(exec: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quote: u8 = 0
+    let i: u64 = 0
+    while i < exec.len() {
+        let b = exec.byte(i)
+        if in_quote != 0 {
+            if b == '\\' && in_quote == '"' && i + 1 < exec.len() {
+                cur.push_byte(exec.byte(i + 1))
+                i += 2
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+        } else if b == ' ' || b == '\t' {
+            if !cur.is_empty() {
+                let tok = cur.to_str() ?? ""
+                if !is_dropped_field_code(tok) {
+                    tokens.push(tok)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    if !cur.is_empty() {
+        let tok = cur.to_str() ?? ""
+        if !is_dropped_field_code(tok) {
+            tokens.push(tok)
+        }
+    }
+    tokens
+}
+
+priv fn is_dropped_field_code(tok: str) -> bool {
+    tok == "%f" || tok == "%F" || tok == "%u" || tok == "%U"
+        || tok == "%d" || tok == "%D" || tok == "%n" || tok == "%N"
+        || tok == "%v" || tok == "%m"
+}
+
+/// Shell-quote tokens into a command line safe for `/bin/sh -c`.
+pub fn sh_quote_line(tokens: [str]) -> str {
+    let parts: Vec<str> = []
+    for t in tokens {
+        let q = std.bytes.Bytes.new()
+        q.push_byte('\'')
+        for i in 0..t.len() {
+            let b = t.byte(i)
+            if b == '\'' {
+                q.push_str("'\\''")
+            } else {
+                q.push_byte(b)
+            }
+        }
+        q.push_byte('\'')
+        parts.push(q.to_str() ?? "")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn list_contains_ci(list: [str], desktop: [str]) -> bool {
+    for item in list {
+        for d in desktop {
+            if ascii_eq_ci(item, d) { return true }
+        }
+    }
+    false
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Parse one `[Desktop Entry]` document into a `DesktopApp`, or `None` if hidden/invalid.
+pub fn parse_desktop_entry(text: str, desktop: [str]) -> Option<DesktopApp> {
+    let in_entry = false
+    let r#type = ""
+    let name = ""
+    let exec = ""
+    let icon = ""
+    let categories: Vec<str> = []
+    let keywords: Vec<str> = []
+    let not_show_in: Vec<str> = []
+    let only_show_in: Vec<str> = []
+    let startup_wm_class = ""
+    let terminal = false
+    let hidden = false
+    let no_display = false
+    let has_url = false
+
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let section: view str = line[1..line.len() - 1]
+            in_entry = section == "Desktop Entry"
+            continue
+        }
+        if !in_entry { continue }
+        let eq = try { line.find("=")? } catch { NotFound { .. } => continue }
+        let key: view str = line[..eq]
+        let key_t = key.trim()
+        if key_t.contains("[") { continue }
+        let val: view str = line[eq + 1..]
+        let val_t = val.trim()
+        if key_t == "Type" { r#type = unescape_desktop(val_t) }
+        else if key_t == "Name" { name = unescape_desktop(val_t) }
+        else if key_t == "Exec" { exec = unescape_desktop(val_t) }
+        else if key_t == "Icon" { icon = unescape_desktop(val_t) }
+        else if key_t == "Categories" { categories = split_desktop_list(val_t) }
+        else if key_t == "Keywords" { keywords = split_desktop_list(val_t) }
+        else if key_t == "Terminal" { terminal = ascii_eq_ci(val_t, "true") }
+        else if key_t == "Hidden" { hidden = ascii_eq_ci(val_t, "true") }
+        else if key_t == "NoDisplay" { no_display = ascii_eq_ci(val_t, "true") }
+        else if key_t == "NotShowIn" { not_show_in = split_desktop_list(val_t) }
+        else if key_t == "OnlyShowIn" { only_show_in = split_desktop_list(val_t) }
+        else if key_t == "StartupWMClass" { startup_wm_class = unescape_desktop(val_t) }
+        else if key_t == "URL" { has_url = true }
+    }
+
+    let eff_type = if r#type.is_empty() {
+        if exec.trim().is_empty() && has_url { "Link" } else { "Application" }
+    } else {
+        r#type.clone()
+    }
+    if !ascii_eq_ci(eff_type, "application") { return .None }
+    if hidden || no_display { return .None }
+    let tname = name.trim()
+    if tname.is_empty() || exec.trim().is_empty() { return .None }
+    if list_contains_ci(not_show_in.view_of(), desktop) { return .None }
+    if !only_show_in.is_empty() && !list_contains_ci(only_show_in.view_of(), desktop) {
+        return .None
+    }
+
+    let tokens = exec_strip_field_codes(exec)
+    if tokens.is_empty() || tokens[0].is_empty() { return .None }
+
+    let app_id = if !startup_wm_class.trim().is_empty() {
+        startup_wm_class.trim()
+    } else {
+        let cmd = tokens[0]
+        let slash = cmd.len()
+        let i = cmd.len()
+        while i > 0 {
+            i -= 1
+            if cmd.byte(i) == '/' {
+                slash = i + 1
+                break
+            }
+        }
+        if slash < cmd.len() {
+            let base: view str = cmd[slash..]
+            base.to_owned()
+        } else {
+            cmd.clone()
+        }
+    }
+
+    let detail = if !keywords.is_empty() {
+        let take = if keywords.len() < 3 { keywords.len() } else { 3 }
+        std.text.join(keywords.slice(0, take), ", ")
+    } else if !categories.is_empty() {
+        let cat = categories[0]
+        if cat.starts_with("X-") {
+            let rest: view str = cat[2..]
+            rest.to_owned()
+        } else {
+            cat.clone()
+        }
+    } else {
+        ""
+    }
+
+    .Some(DesktopApp {
+        name: tname,
+        exec: sh_quote_line(tokens.view_of()),
+        icon: icon.trim(),
+        detail,
+        app_id,
+        terminal,
+    })
+}
+
+/// Fuzzy-rank desktop applications using `pkg/fuzzy`.
+pub fn rank_apps(query: str, apps: [DesktopApp], limit: u64) -> Vec<u64> {
+    if query.is_empty() {
+        let all: Vec<u64> = []
+        let n = if limit == 0 || apps.len() < limit { apps.len() } else { limit }
+        for i in 0..n { all.push(i) }
+        return all
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<(u64, i64)> = []
+    let q_bytes: [u8] = query
+    for i in 0..apps.len() {
+        let hay = "${apps[i].name} ${apps[i].detail} ${apps[i].app_id}"
+        let h_bytes: [u8] = hay
+        if m.score_only(q_bytes, h_bytes) is .Some(score) {
+            scored.push((i, score))
+        }
+    }
+    scored.sort_by { a, b => b.1.cmp(a.1) }
+    let out: Vec<u64> = []
+    let n = if limit == 0 || scored.len() < limit { scored.len() } else { limit }
+    for i in 0..n { out.push(scored[i].0) }
+    out
+}

@@ -1,0 +1,193 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// UPower battery/lid state, power-profiles-daemon, logind `PrepareForSleep` +
+/// delay inhibitor, and strict power action gate.
+namespace artery.services
+
+pub const UPOWER_BUS: str = "org.freedesktop.UPower"
+pub const UPOWER_DISPLAY_DEVICE: str = "/org/freedesktop/UPower/devices/DisplayDevice"
+pub const PPD_BUS: str = "net.hadess.PowerProfiles"
+pub const PPD_PATH: str = "/net/hadess/PowerProfiles"
+pub const LOGIND_BUS: str = "org.freedesktop.login1"
+pub const LOGIND_PATH: str = "/org/freedesktop/login1"
+pub const LOGIND_MANAGER_IFACE: str = "org.freedesktop.login1.Manager"
+
+@derive(Copy, Eq)
+pub enum LidAction {
+    Ignore
+    Lock
+    Blank
+    Suspend
+}
+
+pub fn LidAction.parse(value: str) -> Option<LidAction> {
+    let t = value.trim()
+    if t == "ignore" { .Some(.Ignore) }
+    else if t == "lock" { .Some(.Lock) }
+    else if t == "blank" { .Some(.Blank) }
+    else if t == "suspend" { .Some(.Suspend) }
+    else { .None }
+}
+
+pub fn LidAction.default_for(has_lock_command: bool) -> LidAction {
+    if has_lock_command { .Lock } else { .Blank }
+}
+
+/// Strict allowlist of power actions forwarded to logind.
+@derive(Copy, Eq)
+pub enum PowerAction {
+    Suspend
+    Reboot
+    Poweroff
+}
+
+pub fn PowerAction.parse(value: str) -> Option<PowerAction> {
+    if value == "suspend" { .Some(.Suspend) }
+    else if value == "reboot" { .Some(.Reboot) }
+    else if value == "poweroff" { .Some(.Poweroff) }
+    else { .None }
+}
+
+pub fn PowerAction.method(a: PowerAction) -> str {
+    match a {
+        .Suspend => "Suspend",
+        .Reboot => "Reboot",
+        .Poweroff => "PowerOff",
+    }
+}
+
+pub fn PowerAction.can_method(a: PowerAction) -> str {
+    match a {
+        .Suspend => "CanSuspend",
+        .Reboot => "CanReboot",
+        .Poweroff => "CanPowerOff",
+    }
+}
+
+@derive(Eq)
+pub enum PowerRefusal {
+    UnknownAction(str)
+    AlreadyInFlight
+    Unavailable
+    NotPermitted
+    Failed(str)
+}
+pub struct PowerBattery {
+    pub present: bool
+    pub percentage: f64
+    pub state: u32
+    pub time_to_empty: i64
+    pub time_to_full: i64
+    pub on_battery: bool
+}
+pub struct PowerSnapshot {
+    pub available: bool
+    pub battery: PowerBattery
+    pub lid_closed: bool
+    pub profile: str
+}
+
+/// Single-in-flight power gate preventing duplicate suspend/reboot/poweroff calls.
+pub struct PowerState {
+    pub action_in_flight: bool
+    pub inhibitor_fd: i32
+    pub last_snapshot: PowerSnapshot
+}
+
+pub fn PowerState.new() -> PowerState {
+    PowerState {
+        action_in_flight: false,
+        inhibitor_fd: -1,
+        last_snapshot: PowerSnapshot {
+            available: false,
+            battery: PowerBattery {
+                present: false,
+                percentage: 0.0,
+                state: 0,
+                time_to_empty: 0,
+                time_to_full: 0,
+                on_battery: false,
+            },
+            lid_closed: false,
+            profile: "balanced",
+        },
+    }
+}
+
+pub fn PowerState.begin_action(mut s: PowerState, verb: str) -> Result<PowerAction, PowerRefusal> {
+    let .Some(action) = PowerAction.parse(verb) else {
+        return .Err(.UnknownAction(verb.clone()))
+    }
+    if s.action_in_flight {
+        return .Err(.AlreadyInFlight)
+    }
+    s.action_in_flight = true
+    .Ok(action)
+}
+
+pub fn PowerState.complete_action(mut s: PowerState) {
+    s.action_in_flight = false
+}
+
+/// Acquire a logind sleep delay inhibitor fd (`Inhibit("sleep", "viewport", ...)`).
+pub fn acquire_sleep_inhibitor(conn: DbusConn) -> Option<i32> needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let args = TlvEncoder.new()
+    args.push_str("sleep")
+    args.push_str("viewport")
+    args.push_str("Lock session before suspend")
+    args.push_str("delay")
+    let reply = try {
+        conn.call(
+            LOGIND_BUS,
+            LOGIND_PATH,
+            LOGIND_MANAGER_IFACE,
+            "Inhibit",
+            args,
+            SHORT_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        DbusError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if reply.fds.is_empty() { .None } else { .Some(reply.fds[0]) }
+}
+
+/// Invoke `Can<Verb>` then `<Verb>(true)` on `org.freedesktop.login1.Manager`.
+pub fn execute_power_action(
+    conn: DbusConn,
+    action: PowerAction,
+) -> Result<(), PowerRefusal> needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let can_reply = try {
+        conn.call(
+            LOGIND_BUS,
+            LOGIND_PATH,
+            LOGIND_MANAGER_IFACE,
+            action.can_method(),
+            TlvEncoder.new(),
+            SHORT_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        DbusError { message } => return .Err(.Failed(message)),
+        std.Malformed { .. } => return .Err(.Unavailable),
+    }
+    let dec = TlvDecoder.new(can_reply.body)
+    let answer = try { dec.read_str()? } catch { std.Malformed { .. } => "" }
+    if answer != "yes" && answer != "challenge" {
+        return .Err(.NotPermitted)
+    }
+    let call_args = TlvEncoder.new()
+    call_args.push_bool(true)
+    try {
+        let _ = conn.call(
+            LOGIND_BUS,
+            LOGIND_PATH,
+            LOGIND_MANAGER_IFACE,
+            action.method(),
+            call_args,
+            SHORT_CALL_TIMEOUT_MS,
+        )?
+    } catch {
+        DbusError { message } => return .Err(.Failed(message)),
+        std.Malformed { .. } => return .Err(.Unavailable),
+    }
+    .Ok(())
+}

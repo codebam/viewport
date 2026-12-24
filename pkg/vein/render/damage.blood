@@ -1,0 +1,115 @@
+namespace vein.render
+
+// Age-tracked damage ring buffer per output.
+pub struct DamageTracker {
+    pub output_width: i32
+    pub output_height: i32
+    pub max_age: u64
+    pub pending: Vec<vein.desktop.Rect>
+    pub history: Vec<Vec<vein.desktop.Rect>>
+    pub full_reset: bool
+}
+
+pub fn DamageTracker.new(width: i32, height: i32, max_age: u64) -> DamageTracker {
+    let cap = if max_age == 0u64 { 4u64 } else { max_age }
+    DamageTracker {
+        output_width: width,
+        output_height: height,
+        max_age: cap,
+        pending: [],
+        history: [],
+        full_reset: true,
+    }
+}
+
+pub fn DamageTracker.output_rect(dt: DamageTracker) -> vein.desktop.Rect {
+    vein.desktop.Rect.new(0i32, 0i32, dt.output_width, dt.output_height)
+}
+
+pub fn DamageTracker.resize(mut dt: DamageTracker, width: i32, height: i32) {
+    if dt.output_width != width || dt.output_height != height {
+        dt.output_width = width
+        dt.output_height = height
+        dt.reset()
+    }
+}
+
+pub fn DamageTracker.reset(mut dt: DamageTracker) {
+    dt.pending = []
+    dt.history = []
+    dt.full_reset = true
+}
+
+pub fn union_rects(a: vein.desktop.Rect, b: vein.desktop.Rect) -> vein.desktop.Rect {
+    if a.width <= 0i32 || a.height <= 0i32 { return b }
+    if b.width <= 0i32 || b.height <= 0i32 { return a }
+    let x0 = std.num.min(a.x, b.x)
+    let y0 = std.num.min(a.y, b.y)
+    let x1 = std.num.max(a.x + a.width, b.x + b.width)
+    let y1 = std.num.max(a.y + a.height, b.y + b.height)
+    vein.desktop.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+pub fn DamageTracker.add_damage(mut dt: DamageTracker, r: vein.desktop.Rect) {
+    if r.width <= 0i32 || r.height <= 0i32 { return }
+    let bounds = dt.output_rect()
+    if bounds.intersection(r) is .Some(clipped) {
+        // Merge overlapping/adjacent rects into existing entry to keep the list compact.
+        for i in 0..dt.pending.len() {
+            let cur = dt.pending[i]
+            if cur.intersects(clipped) {
+                dt.pending[i] = union_rects(cur, clipped)
+                return
+            }
+        }
+        dt.pending.push(clipped)
+    }
+}
+
+pub fn DamageTracker.damage_for_age(dt: DamageTracker, age: u64) -> Vec<vein.desktop.Rect> {
+    if dt.full_reset || age == 0u64 || age > dt.max_age || age > dt.history.len() {
+        return [dt.output_rect()]
+    }
+    let out: Vec<vein.desktop.Rect> = []
+    // Include current pending damage
+    for r in dt.pending {
+        out.push(r)
+    }
+    // Include the most recent (age - 1) committed frames
+    let hist_len = dt.history.len()
+    let lookback = if age > 0u64 { age - 1u64 } else { 0u64 }
+    for step in 0..lookback {
+        if step >= hist_len { break }
+        let idx = hist_len - 1u64 - step
+        let frame_dmg = dt.history[idx]
+        for r in frame_dmg {
+            out.push(r)
+        }
+    }
+    out
+}
+
+pub fn DamageTracker.union_for_age(dt: DamageTracker, age: u64) -> Option<vein.desktop.Rect> {
+    let rects = dt.damage_for_age(age)
+    if rects.len() == 0u64 { return .None }
+    let acc = rects[0]
+    for i in 1..rects.len() {
+        acc = union_rects(acc, rects[i])
+    }
+    .Some(acc)
+}
+
+pub fn DamageTracker.commit_frame(mut dt: DamageTracker) -> Vec<vein.desktop.Rect> {
+    let committed: Vec<vein.desktop.Rect> = if dt.full_reset {
+        [dt.output_rect()]
+    } else {
+        dt.pending.clone()
+    }
+    dt.history.push(committed.clone())
+    if dt.history.len() > dt.max_age {
+        let _ = (try dt.history.remove(0u64)).ok()
+    }
+    dt.pending = []
+    dt.full_reset = false
+    committed
+}

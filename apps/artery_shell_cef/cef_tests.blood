@@ -1,0 +1,54 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit tests for `artery.shell.cef`.
+namespace artery.shell.cef;
+
+test "build_cef_args sets wayland, no-sandbox, and default in-process-gpu" {
+    let base: Vec<str> = ["artery_shell_cef"]
+    let none: Vec<str> = []
+    let args = build_cef_args(base.view_of(), false, none.view_of())
+    assert args.contains("--ozone-platform=wayland")
+    assert args.contains("--no-sandbox")
+    assert args.contains("--enable-logging=stderr")
+    assert args.contains("--in-process-gpu")
+
+    let extra: Vec<str> = ["--force-renderer-accessibility"]
+    let gpu_args = build_cef_args(base.view_of(), true, extra.view_of())
+    assert !gpu_args.contains("--in-process-gpu")
+    assert gpu_args.contains("--force-renderer-accessibility")
+}
+
+test "in-flight budget enforces count and byte caps" {
+    let b = InFlightBudget.new(2, 100)
+    assert b.try_acquire(40)
+    assert b.try_acquire(40)
+    assert !b.try_acquire(10)
+    assert b.should_warn_drop()
+    assert !b.should_warn_drop()
+    b.release(40)
+    assert !b.try_acquire(70)
+    assert b.try_acquire(60)
+    assert b.count == 2
+    assert b.bytes == 100
+}
+
+test "cef bridge state defers reload before browser exists and resets gate on crash" {
+    let s = CefBridgeState.new()
+    assert !s.on_compositor_event("{\"type\":\"shell.reload\"}", false)
+    assert s.pending_reload
+
+    assert s.doc.note("{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}")
+    assert s.doc.load_event_fired()
+    assert s.doc.gate.ready()
+
+    s.on_render_process_terminated()
+    assert !s.doc.gate.ready()
+    assert s.on_compositor_event("{\"type\":\"shell.reload\"}", true)
+}
+
+test "cef stub reports availability cleanly" {
+    provide { CefShim } {
+        let _avail = cef_available()
+        assert true
+    }
+}

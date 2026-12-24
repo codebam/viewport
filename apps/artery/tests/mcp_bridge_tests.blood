@@ -1,0 +1,79 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/mcp_bridge.rs`.
+/// Covers MCP snapshot/token validation, selector conflict refusal, locked-session
+/// synthetic input refusal, screenshot scale strict refusal, wait_for bounds,
+/// capture_after parsing, and run_steps pre-validation.
+namespace artery.tests
+
+priv fn mcpb_json(src: str) -> std.json.Value {
+    (try std.json.decode<std.json.Value>(src)).ok() ?? .Null
+}
+
+test "mcp bridge refuses stale snapshot ids and stale window tokens" {
+    let b = artery.mcp.McpBridge.new()
+    let id = artery.mcp.format_snapshot_id(0x00abcdef)
+    assert id == "s00abcdef"
+    b.current_tag = .Some(0x00abcdef)
+    b.history.insert(0x00abcdef, 12)
+    assert b.check_window_token("s00abcdef:7") is .Ok(7)
+    assert b.resolve_since("s00abcdef") is .Ok(12)
+    assert b.check_window_token("s00000001:7") is .Err(artery.mcp.ToolError { code: "stale_token", .. })
+    assert b.resolve_since("s00000001") is .Err(artery.mcp.ToolError { code: "stale_snapshot", .. })
+}
+
+test "mcp bridge rejects locked synthetic input via compositor gate" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let mcp = add_mock_ipc_client(mut state, true, false)
+        state.lock_session_now()
+        dispatch_json(mut state, mcp, "{\"type\":\"input.key\",\"keycode\":30,\"state\":\"pressed\"}")
+        let lines = take_client_lines(mut state, mcp)
+        assert lines.len() == 1
+        assert lines[0].contains("session locked")
+        assert lines[0].contains("input.key")
+
+        let lock_err = artery.mcp.session_locked_err()
+        assert lock_err.code == "session_locked"
+    }
+}
+
+test "mcp bridge validates action arguments, click selectors, and screenshot scale" {
+    let ok_local = mcpb_json(r#"{"token":"s00000001:3","x":12,"y":24}"#)
+    assert artery.mcp.validate_action_arguments("click", ok_local) is .Ok(())
+    let bad_scroll = mcpb_json(r#"{"token":"s00000001:3","x":12,"y":24,"dy":-1}"#)
+    assert artery.mcp.validate_action_arguments("scroll", bad_scroll) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+    let bad_move = mcpb_json(r#"{"token":"s00000001:3","x":12,"y":24}"#)
+    assert artery.mcp.validate_action_arguments("move", bad_move) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+
+    assert (match artery.mcp.validate_screenshot_scale(1.0) { .Ok(v) => v == 1.0, _ => false })
+    assert (match artery.mcp.validate_screenshot_scale(0.25) { .Ok(v) => v == 0.25, _ => false })
+    assert artery.mcp.validate_screenshot_scale(0.0) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+    assert artery.mcp.validate_screenshot_scale(1.5) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+    assert artery.mcp.validate_screenshot_scale(-0.5) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+}
+
+test "mcp bridge enforces wait_for timeout cap, capture_after enum, and run_steps limit" {
+    assert artery.mcp.validate_wait_for_timeout(60000) is .Ok(60000)
+    assert artery.mcp.validate_wait_for_timeout(60001) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+    assert artery.mcp.parse_capture_after_val(.Bool(true)) is .Ok(.Diff)
+    assert artery.mcp.parse_capture_after_val(.Str("summary")) is .Ok(.Summary)
+    assert artery.mcp.parse_capture_after_val(.Str("bogus")) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+
+    let step_bad = mcpb_json(r#"{"action":"click","token":"s00000001:1","capture_after":"full"}"#)
+    let b1: Vec<std.json.Value> = [step_bad]
+    assert artery.mcp.prevalidate_run_steps(b1.view_of()) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+
+    let step_ok = mcpb_json(r#"{"action":"click","token":"s00000001:1"}"#)
+    let big: Vec<std.json.Value> = []
+    for _ in 0..65 { big.push(step_ok.clone()) }
+    assert artery.mcp.prevalidate_run_steps(big.view_of()) is .Err(artery.mcp.ToolError { code: "invalid_argument", .. })
+}
+
+test "mcp bridge pretty formatting and tool identity constants match contract" {
+    assert artery.mcp.MCP_SERVER_NAME == "viewport"
+    assert artery.mcp.MCP_TOOL_NAME == "viewport"
+    let compact = "{\"ok\":true}"
+    let pretty = artery.mcp.format_mcp_json(compact, true)
+    assert pretty.contains("ok")
+    assert pretty.contains("true")
+}

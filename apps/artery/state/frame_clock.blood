@@ -1,0 +1,74 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.frame_clock
+
+/// Vblank barrier interval (1s safety tick for wp-fifo-v1 / wp-commit-timing-v1).
+pub const BARRIER_TICK_MS: u64 = 1000
+
+/// Surface barrier registered via `wp-fifo-v1` or `wp-commit-timing-v1`.
+pub struct FrameBarrier {
+    pub surface_id: u64
+    pub output_name: str
+    pub queued_ms: u64
+    pub target_present_ms: u64
+    pub is_fifo: bool
+}
+
+/// Per-output vblank clock and pending commit barrier queue.
+pub struct FrameClock {
+    pub last_vblank_by_output: Map<str, u64> = Map.new()
+    pub barriers: Vec<FrameBarrier> = []
+    pub last_barrier_tick_ms: u64 = 0
+    pub released_count: u64 = 0
+}
+
+pub fn FrameClock.new() -> FrameClock {
+    FrameClock {}
+}
+
+pub fn FrameClock.record_vblank(mut r#self: FrameClock, output_name: str, now_ms: u64) {
+    r#self.last_vblank_by_output.insert(output_name.clone(), now_ms)
+}
+
+pub fn FrameClock.enqueue_barrier(mut r#self: FrameClock, b: FrameBarrier) {
+    r#self.barriers.push(b.clone())
+}
+
+/// Release all barriers satisfied by a vblank on `output_name` (or expired by the 1s tick).
+pub fn FrameClock.release_frame_barriers(mut r#self: FrameClock, output_name: str, now_ms: u64) -> Vec<u64> {
+    let released: Vec<u64> = []
+    let remaining: Vec<FrameBarrier> = []
+    for i in 0..r#self.barriers.len() {
+        let same_output = r#self.barriers[i].output_name == output_name
+        let timing_ready = r#self.barriers[i].target_present_ms <= now_ms
+        let fifo_ready = r#self.barriers[i].is_fifo && same_output
+        let timed_out = now_ms > r#self.barriers[i].queued_ms && (now_ms - r#self.barriers[i].queued_ms) >= BARRIER_TICK_MS
+        if (same_output && (fifo_ready || timing_ready)) || timed_out {
+            released.push(r#self.barriers[i].surface_id)
+            r#self.released_count += 1
+        } else {
+            remaining.push(r#self.barriers[i].clone())
+        }
+    }
+    r#self.barriers = remaining
+    released
+}
+
+/// Periodic 1s barrier tick preventing stalled FIFO/commit-timing clients when outputs are blank/idle.
+pub fn FrameClock.tick_barriers(mut r#self: FrameClock, now_ms: u64) -> Vec<u64> {
+    if now_ms <= r#self.last_barrier_tick_ms || (now_ms - r#self.last_barrier_tick_ms) < BARRIER_TICK_MS {
+        return []
+    }
+    r#self.last_barrier_tick_ms = now_ms
+    let released: Vec<u64> = []
+    let remaining: Vec<FrameBarrier> = []
+    for i in 0..r#self.barriers.len() {
+        if now_ms > r#self.barriers[i].queued_ms && (now_ms - r#self.barriers[i].queued_ms) >= BARRIER_TICK_MS {
+            released.push(r#self.barriers[i].surface_id)
+            r#self.released_count += 1
+        } else {
+            remaining.push(r#self.barriers[i].clone())
+        }
+    }
+    r#self.barriers = remaining
+    released
+}

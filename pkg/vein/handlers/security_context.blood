@@ -1,0 +1,129 @@
+namespace vein.handlers
+
+// wp_security_context_manager_v1 & wp_security_context_v1
+// Forbids nested security contexts and tags accepted clients with CAP_SANDBOXED.
+
+pub struct SecurityContextListener {
+    pub obj_id: u64
+    pub listen_fd: i32
+    pub close_fd: i32
+    pub sandbox_engine: str
+    pub app_id: str
+    pub instance_id: str
+    pub has_engine: bool
+    pub has_app_id: bool
+    pub has_instance_id: bool
+    pub committed: bool
+}
+
+pub struct SecurityContextState {
+    pub listeners: Vec<SecurityContextListener>
+}
+
+pub fn SecurityContextState.new() -> SecurityContextState {
+    SecurityContextState { listeners: [] }
+}
+
+pub fn SecurityContextState.tag_accepted_client(client_id: u64) needs { vein.VeinSys } {
+    if vein.wl.client_creds(client_id) is .Some(creds) {
+        vein.VeinSys.wl_client_set_caps(client_id, creds.cap_mask | vein.wl.CAP_SANDBOXED)
+    } else {
+        vein.VeinSys.wl_client_set_caps(client_id, vein.wl.CAP_DEFAULT | vein.wl.CAP_SANDBOXED)
+    }
+}
+
+pub fn SecurityContextState.handle_event(mut s: SecurityContextState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_SECURITY_CONTEXT_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_CREATE_LISTENER {
+            // Forbid nested security contexts
+            if vein.wl.client_creds(r.client_id) is .Some(creds) {
+                if (creds.cap_mask & vein.wl.CAP_SANDBOXED) != 0u32 {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_NESTED,
+                        "nested security contexts are forbidden",
+                    )
+                    return true
+                }
+            }
+            let lfd = r.args[1].fd
+            let cfd = r.args[2].fd
+            if lfd < 0i32 || cfd < 0i32 {
+                vein.wl.post_error(
+                    r.obj_id,
+                    vein.proto.ENUM_WP_SECURITY_CONTEXT_MANAGER_V1_ERROR_INVALID_LISTEN_FD,
+                    "invalid listen_fd or close_fd",
+                )
+                return true
+            }
+            s.listeners.push(SecurityContextListener {
+                obj_id: r.new_obj_id,
+                listen_fd: lfd,
+                close_fd: cfd,
+                sandbox_engine: "",
+                app_id: "",
+                instance_id: "",
+                has_engine: false,
+                has_app_id: false,
+                has_instance_id: false,
+                committed: false,
+            })
+        } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_MANAGER_V1_DESTROY {
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WP_SECURITY_CONTEXT_V1 {
+        for i in 0..s.listeners.len() {
+            if s.listeners[i].obj_id == r.obj_id {
+                if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_DESTROY {
+                    s.listeners.retain { l => l.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                    return true
+                }
+                if s.listeners[i].committed {
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_USED,
+                        "security context already committed",
+                    )
+                    return true
+                }
+                if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_SANDBOX_ENGINE {
+                    if s.listeners[i].has_engine {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "sandbox_engine already set")
+                        return true
+                    }
+                    s.listeners[i].sandbox_engine = ev.arg_str(0u64)
+                    s.listeners[i].has_engine = true
+                } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_APP_ID {
+                    if s.listeners[i].has_app_id {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "app_id already set")
+                        return true
+                    }
+                    s.listeners[i].app_id = ev.arg_str(0u64)
+                    s.listeners[i].has_app_id = true
+                } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_SET_INSTANCE_ID {
+                    if s.listeners[i].has_instance_id {
+                        vein.wl.post_error(r.obj_id, vein.proto.ENUM_WP_SECURITY_CONTEXT_V1_ERROR_ALREADY_SET, "instance_id already set")
+                        return true
+                    }
+                    s.listeners[i].instance_id = ev.arg_str(0u64)
+                    s.listeners[i].has_instance_id = true
+                } else if r.opcode == vein.proto.REQ_WP_SECURITY_CONTEXT_V1_COMMIT {
+                    s.listeners[i].committed = true
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    false
+}

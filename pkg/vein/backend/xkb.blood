@@ -1,0 +1,116 @@
+namespace vein.backend
+
+pub const XKB_MAX_KEYMAP_SIZE: u64 = 16777216u64
+
+@derive(Eq, Show)
+pub struct XkbConfig {
+    pub rules: str
+    pub model: str
+    pub layout: str
+    pub variant: str
+    pub options: str
+}
+
+pub fn XkbConfig.default() -> XkbConfig {
+    XkbConfig {
+        rules: "",
+        model: "",
+        layout: "us",
+        variant: "",
+        options: "",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModifiersState {
+    pub depressed: u32
+    pub latched: u32
+    pub locked: u32
+    pub group: u32
+}
+
+pub fn ModifiersState.zero() -> ModifiersState {
+    ModifiersState { depressed: 0u32, latched: 0u32, locked: 0u32, group: 0u32 }
+}
+
+pub struct XkbKeyOutput {
+    pub keysym: u32
+    pub mods: ModifiersState
+    pub utf8: str
+}
+
+pub struct XkbState {
+    pub handle: u64
+}
+
+pub fn XkbState.from_config(cfg: XkbConfig) -> Option<XkbState> needs { VeinBackendSys } {
+    let h: u64 = 0u64
+    provide { std.mem.Arena } {
+        let rules = std.ffi.CStr.from_str(cfg.rules) ?? c""
+        let model = std.ffi.CStr.from_str(cfg.model) ?? c""
+        let layout = std.ffi.CStr.from_str(cfg.layout) ?? c""
+        let variant = std.ffi.CStr.from_str(cfg.variant) ?? c""
+        let options = std.ffi.CStr.from_str(cfg.options) ?? c""
+        h = VeinBackendSys.xkb_create_rmlvo(rules, model, layout, variant, options)
+    }
+    if h == 0u64 { .None } else { .Some(XkbState { handle: h }) }
+}
+
+/// Hostile-client-safe loader: verifies regular file, size <= 16 MiB, st_size >= claimed_size,
+/// and reads into a bounded heap buffer rather than mmap'ing past st_size.
+pub fn XkbState.from_fd_safe(fd: i32, claimed_size: u64) -> Option<XkbState> needs { VeinBackendSys } {
+    if fd < 0i32 || claimed_size == 0u64 || claimed_size > XKB_MAX_KEYMAP_SIZE {
+        return .None
+    }
+    let h = VeinBackendSys.xkb_keymap_from_fd_safe(fd, claimed_size)
+    if h == 0u64 { .None } else { .Some(XkbState { handle: h }) }
+}
+
+pub fn XkbState.destroy(move x: XkbState) needs { VeinBackendSys } {
+    VeinBackendSys.xkb_destroy(x.handle)
+}
+
+pub fn XkbState.feed_key(x: XkbState, evdev_keycode: u32, pressed: bool) -> Option<XkbKeyOutput> needs { VeinBackendSys } {
+    let res = RawXkbKeyResult {
+        keysym: 0u32,
+        mods_depressed: 0u32,
+        mods_latched: 0u32,
+        mods_locked: 0u32,
+        group: 0u32,
+        utf8_len: 0u32,
+        utf8: [0u8; 32],
+    }
+    let rc = VeinBackendSys.xkb_feed_key(x.handle, evdev_keycode, if pressed { 1u32 } else { 0u32 }, mut res)
+    if rc < 0i32 { return .None }
+    let ulen = std.num.min(res.utf8_len.to_u64(), 32u64)
+    let text = if ulen > 0u64 {
+        std.text.from_utf8_slice(res.utf8[0..ulen]) ?? ""
+    } else {
+        ""
+    }
+    .Some(XkbKeyOutput {
+        keysym: res.keysym,
+        mods: ModifiersState {
+            depressed: res.mods_depressed,
+            latched: res.mods_latched,
+            locked: res.mods_locked,
+            group: res.group,
+        },
+        utf8: text,
+    })
+}
+
+pub fn XkbState.modifiers(x: XkbState) -> ModifiersState needs { VeinBackendSys } {
+    let dep: u32 = 0u32
+    let lat: u32 = 0u32
+    let lock: u32 = 0u32
+    let grp: u32 = 0u32
+    let _ = VeinBackendSys.xkb_get_mods(x.handle, mut dep, mut lat, mut lock, mut grp)
+    ModifiersState { depressed: dep, latched: lat, locked: lock, group: grp }
+}
+
+pub fn XkbState.export_keymap_memfd(x: XkbState) -> Option<(i32, u64)> needs { VeinBackendSys } {
+    let size: u64 = 0u64
+    let fd = VeinBackendSys.xkb_export_keymap_memfd(x.handle, mut size)
+    if fd < 0i32 || size == 0u64 { .None } else { .Some((fd, size)) }
+}

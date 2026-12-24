@@ -1,0 +1,203 @@
+namespace vein.desktop
+
+@derive(Copy, Eq, Show)
+pub enum HitElement {
+    WindowSurf { window_id: u64, surface_id: u64, local_x: i32, local_y: i32 }
+    LayerSurf { layer_id: u64, surface_id: u64, local_x: i32, local_y: i32 }
+    PopupSurf { popup_id: u64, surface_id: u64, local_x: i32, local_y: i32 }
+}
+
+pub struct Space {
+    pub outputs: Vec<Output>
+    pub windows: Vec<Window>
+    pub layer_maps: Vec<LayerMap>
+    pub popups: PopupManager
+    pub active_window_id: u64
+}
+
+pub fn Space.new() -> Space {
+    Space {
+        outputs: [],
+        windows: [],
+        layer_maps: [],
+        popups: PopupManager.new(),
+        active_window_id: 0u64,
+    }
+}
+
+pub fn Space.add_output(mut s: Space, move o: Output) {
+    let oid = o.id
+    s.outputs.push(move o)
+    s.layer_maps.push(LayerMap.new(oid))
+}
+
+pub fn Space.remove_output(mut s: Space, output_id: u64) {
+    s.outputs.retain { o => o.id != output_id }
+    s.layer_maps.retain { lm => lm.output_id != output_id }
+}
+
+pub fn Space.output_by_id(s: Space, output_id: u64) -> Option<view Output> {
+    for o in s.outputs {
+        if o.id == output_id {
+            return .Some(o)
+        }
+    }
+    .None
+}
+
+pub fn Space.map_window(mut s: Space, move win: Window, activate: bool) {
+    let wid = win.id
+    win.mapped = true
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == wid {
+            s.windows[i] = move win
+            if activate { s.raise_window(wid) }
+            return
+        }
+    }
+    s.windows.push(move win)
+    if activate {
+        s.raise_window(wid)
+    }
+}
+
+pub fn Space.unmap_window(mut s: Space, window_id: u64) {
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == window_id {
+            s.windows[i].mapped = false
+            s.windows[i].activated = false
+        }
+    }
+    if s.active_window_id == window_id {
+        s.active_window_id = 0u64
+    }
+}
+
+pub fn Space.remove_window(mut s: Space, window_id: u64) {
+    s.windows.retain { w => w.id != window_id }
+    if s.active_window_id == window_id {
+        s.active_window_id = 0u64
+    }
+}
+
+pub fn Space.raise_window(mut s: Space, window_id: u64) {
+    let found_idx: Option<u64> = .None
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == window_id {
+            found_idx = .Some(i)
+            s.windows[i].activated = true
+        } else {
+            s.windows[i].activated = false
+        }
+    }
+    if found_idx is .Some(idx) {
+        if idx + 1u64 < s.windows.len() {
+            if s.windows.try_remove(idx) is .Some(w) {
+                s.windows.push(move w)
+            }
+        }
+        s.active_window_id = window_id
+    }
+}
+
+pub fn Space.arrange_layers(mut s: Space) {
+    for i in 0..s.outputs.len() {
+        let oid = s.outputs[i].id
+        let orect = s.outputs[i].logical_rect()
+        for j in 0..s.layer_maps.len() {
+            if s.layer_maps[j].output_id == oid {
+                let usable = s.layer_maps[j].arrange(orect)
+                s.outputs[i].usable_rect = usable
+            }
+        }
+    }
+}
+
+pub fn Space.outputs_for_rect(s: Space, r: Rect) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for o in s.outputs {
+        if o.logical_rect().intersects(r) {
+            out.push(o.id)
+        }
+    }
+    out
+}
+
+pub fn Space.outputs_for_window(s: Space, window_id: u64) -> Vec<u64> {
+    for w in s.windows {
+        if w.id == window_id {
+            return s.outputs_for_rect(w.geometry)
+        }
+    }
+    []
+}
+
+pub fn Space.element_under(s: Space, px: i32, py: i32) -> Option<HitElement> {
+    // 1. Popups on top
+    let pn = s.popups.popups.len()
+    for rev in 0..pn {
+        let p = s.popups.popups[pn - 1u64 - rev]
+        if p.mapped && p.geometry.contains(px, py) {
+            return .Some(HitElement.PopupSurf {
+                popup_id: p.id,
+                surface_id: p.surface_id,
+                local_x: px - p.geometry.x,
+                local_y: py - p.geometry.y,
+            })
+        }
+    }
+
+    // 2. Overlay & Top layers
+    let top_levels: [LayerLevel; 2] = [.Overlay, .Top]
+    for lvl in top_levels {
+        for lm in s.layer_maps {
+            let ln = lm.layers.len()
+            for rev in 0..ln {
+                let ls = lm.layers[ln - 1u64 - rev]
+                if ls.level == lvl && ls.mapped && ls.configured_rect.contains(px, py) {
+                    return .Some(HitElement.LayerSurf {
+                        layer_id: ls.id,
+                        surface_id: ls.surface_id,
+                        local_x: px - ls.configured_rect.x,
+                        local_y: py - ls.configured_rect.y,
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Mapped windows top-to-bottom (Z-order: end of Vec is topmost)
+    let wn = s.windows.len()
+    for rev in 0..wn {
+        let w = s.windows[wn - 1u64 - rev]
+        if w.contains_point(px, py) {
+            return .Some(HitElement.WindowSurf {
+                window_id: w.id,
+                surface_id: w.surface_id,
+                local_x: px - w.geometry.x,
+                local_y: py - w.geometry.y,
+            })
+        }
+    }
+
+    // 4. Bottom & Background layers
+    let bot_levels: [LayerLevel; 2] = [.Bottom, .Background]
+    for lvl in bot_levels {
+        for lm in s.layer_maps {
+            let ln = lm.layers.len()
+            for rev in 0..ln {
+                let ls = lm.layers[ln - 1u64 - rev]
+                if ls.level == lvl && ls.mapped && ls.configured_rect.contains(px, py) {
+                    return .Some(HitElement.LayerSurf {
+                        layer_id: ls.id,
+                        surface_id: ls.surface_id,
+                        local_x: px - ls.configured_rect.x,
+                        local_y: py - ls.configured_rect.y,
+                    })
+                }
+            }
+        }
+    }
+
+    .None
+}

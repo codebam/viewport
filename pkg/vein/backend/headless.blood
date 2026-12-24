@@ -1,0 +1,203 @@
+namespace vein.backend
+
+@derive(Copy, Eq, Show)
+pub enum HeadlessRendererKind {
+    Gles
+    Vulkan
+    Mock
+}
+
+pub struct HeadlessOutput {
+    pub output: vein.desktop.Output
+    pub damage: vein.render.DamageTracker
+    pub render_target: u64
+    pub frame_interval_ns: u64
+    pub next_vblank_ns: u64
+    pub last_vblank_ns: u64
+    pub frame_count: u64
+}
+
+pub fn HeadlessOutput.new(move output: vein.desktop.Output, render_target: u64, start_ns: u64) -> HeadlessOutput {
+    let m = output.physical_mode()
+    let refresh_mhz = if m.refresh_mhz > 0i32 { m.refresh_mhz.to_u64() } else { 60000u64 }
+    let interval_ns = 1000000000000u64 / refresh_mhz
+    let dt = vein.render.DamageTracker.new(m.width, m.height, 4u64)
+    HeadlessOutput {
+        output,
+        damage: dt,
+        render_target,
+        frame_interval_ns: interval_ns,
+        next_vblank_ns: start_ns + interval_ns,
+        last_vblank_ns: start_ns,
+        frame_count: 0u64,
+    }
+}
+
+pub fn HeadlessOutput.is_vblank_due(ho: HeadlessOutput, now_ns: u64) -> bool {
+    now_ns >= ho.next_vblank_ns
+}
+
+pub fn HeadlessOutput.mark_presented(mut ho: HeadlessOutput, now_ns: u64) {
+    ho.last_vblank_ns = now_ns
+    ho.frame_count += 1u64
+    // Advance monotonically without drifting backwards.
+    let target = ho.next_vblank_ns + ho.frame_interval_ns
+    ho.next_vblank_ns = if target > now_ns { target } else { now_ns + ho.frame_interval_ns }
+}
+
+pub struct HeadlessBackend {
+    pub kind: HeadlessRendererKind
+    pub gles_handle: u64
+    pub vk_handle: u64
+    pub mock: vein.render.MockRenderer
+    pub outputs: Vec<HeadlessOutput>
+    pub next_output_id: u64
+}
+
+pub fn HeadlessBackend.create(prefer: HeadlessRendererKind) -> HeadlessBackend needs { vein.render.VeinRenderSys } {
+    let gles_h: u64 = 0u64
+    let vk_h: u64 = 0u64
+    let actual: HeadlessRendererKind = .Mock
+
+    match prefer {
+        .Gles => {
+            gles_h = vein.render.VeinRenderSys.gles_create_surfaceless()
+            if gles_h != 0u64 {
+                actual = .Gles
+            }
+        }
+        .Vulkan => {
+            vk_h = vein.render.VeinRenderSys.vk_create(0u64, 1i32)
+            if vk_h != 0u64 {
+                actual = .Vulkan
+            }
+        }
+        .Mock => {
+            actual = .Mock
+        }
+    }
+
+    HeadlessBackend {
+        kind: actual,
+        gles_handle: gles_h,
+        vk_handle: vk_h,
+        mock: vein.render.MockRenderer.new(1280i32, 720i32),
+        outputs: [],
+        next_output_id: 1u64,
+    }
+}
+
+pub fn HeadlessBackend.destroy(move b: HeadlessBackend) needs { vein.render.VeinRenderSys } {
+    for ho in b.outputs {
+        if ho.render_target != 0u64 {
+            match b.kind {
+                .Gles => vein.render.VeinRenderSys.gles_destroy_fbo(b.gles_handle, ho.render_target),
+                .Vulkan => vein.render.VeinRenderSys.vk_destroy_target(b.vk_handle, ho.render_target),
+                .Mock => {}
+            }
+        }
+    }
+    if b.gles_handle != 0u64 {
+        vein.render.VeinRenderSys.gles_destroy(b.gles_handle)
+    }
+    if b.vk_handle != 0u64 {
+        vein.render.VeinRenderSys.vk_destroy(b.vk_handle)
+    }
+}
+
+pub fn HeadlessBackend.add_output(
+    mut b: HeadlessBackend,
+    name: str,
+    width: i32,
+    height: i32,
+    refresh_mhz: i32,
+    now_ns: u64,
+) -> u64 needs { vein.render.VeinRenderSys } {
+    let oid = b.next_output_id
+    b.next_output_id += 1u64
+    let out = vein.desktop.Output.new(
+        oid,
+        name,
+        "Vein",
+        "Headless",
+        "virtual-${oid}",
+        width,
+        height,
+        width,
+        height,
+        refresh_mhz,
+    )
+    let tgt: u64 = 0u64
+    match b.kind {
+        .Gles => {
+            tgt = vein.render.VeinRenderSys.gles_create_fbo(b.gles_handle, width, height, vein.render.FOURCC_ABGR8888)
+        }
+        .Vulkan => {
+            tgt = vein.render.VeinRenderSys.vk_create_target(b.vk_handle, width, height, vein.render.FOURCC_ABGR8888)
+        }
+        .Mock => {}
+    }
+    b.outputs.push(HeadlessOutput.new(move out, tgt, now_ns))
+    oid
+}
+
+pub fn HeadlessBackend.remove_output(mut b: HeadlessBackend, output_id: u64) -> bool needs { vein.render.VeinRenderSys } {
+    let removed = false
+    let keep: Vec<HeadlessOutput> = []
+    for ho in b.outputs {
+        if ho.output.id == output_id {
+            if ho.render_target != 0u64 {
+                match b.kind {
+                    .Gles => vein.render.VeinRenderSys.gles_destroy_fbo(b.gles_handle, ho.render_target),
+                    .Vulkan => vein.render.VeinRenderSys.vk_destroy_target(b.vk_handle, ho.render_target),
+                    .Mock => {}
+                }
+            }
+            removed = true
+        } else {
+            keep.push(ho.clone())
+        }
+    }
+    b.outputs = keep
+    removed
+}
+
+pub fn HeadlessBackend.poll_vblanks(b: HeadlessBackend, now_ns: u64) -> Vec<u64> {
+    let due: Vec<u64> = []
+    for ho in b.outputs {
+        if ho.is_vblank_due(now_ns) {
+            due.push(ho.output.id)
+        }
+    }
+    due
+}
+
+pub fn HeadlessBackend.render_output(
+    mut b: HeadlessBackend,
+    output_id: u64,
+    frame: vein.render.OutputFrame,
+    now_ns: u64,
+) needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    for i in 0..b.outputs.len() {
+        if b.outputs[i].output.id == output_id {
+            let tgt = b.outputs[i].render_target
+            match b.kind {
+                .Gles => {
+                    let g = vein.render.GlesRenderer { handle: b.gles_handle }
+                    g.render_frame(tgt, frame)?
+                }
+                .Vulkan => {
+                    let v = vein.render.VulkanRenderer { handle: b.vk_handle }
+                    let _ = v.render_frame(tgt, frame, -1i32)?
+                }
+                .Mock => {
+                    b.mock.render_frame(frame)
+                }
+            }
+            let _ = b.outputs[i].damage.commit_frame()
+            b.outputs[i].mark_presented(now_ns)
+            return
+        }
+    }
+    fail vein.render.RenderError.TargetFailed { msg: "unknown headless output id" }
+}

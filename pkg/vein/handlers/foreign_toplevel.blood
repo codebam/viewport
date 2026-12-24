@@ -1,0 +1,185 @@
+namespace vein.handlers
+
+// ext_foreign_toplevel_list_v1 & zwlr_foreign_toplevel_management_v1
+
+pub struct ForeignToplevelHandle {
+    pub obj_id: u64
+    pub window_id: u64
+    pub is_ext: bool
+}
+
+pub struct ForeignToplevelState {
+    pub ext_lists: Vec<u64>
+    pub wlr_managers: Vec<u64>
+    pub handles: Vec<ForeignToplevelHandle>
+}
+
+pub fn ForeignToplevelState.new() -> ForeignToplevelState {
+    ForeignToplevelState {
+        ext_lists: [],
+        wlr_managers: [],
+        handles: [],
+    }
+}
+
+priv fn ft_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    payload.push_str(s)
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_STR
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+priv fn ft_push_u32_array(mut payload: Vec<u8>, vals: Vec<u32>) -> vein.wl.RawArg {
+    let off = payload.len().to_u32()
+    for v in vals {
+        payload.push((v & 0xffu32).to_u8())
+        payload.push(((v >> 8u32) & 0xffu32).to_u8())
+        payload.push(((v >> 16u32) & 0xffu32).to_u8())
+        payload.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_ARRAY
+    a.offset = off
+    a.len = payload.len().to_u32() - off
+    a
+}
+
+pub fn ForeignToplevelState.sync_window_to_handle(handle_obj: u64, is_ext: bool, w: vein.desktop.Window) needs { vein.VeinSys } {
+    if is_ext {
+        let p1: Vec<u8> = []
+        let ta = ft_push_str(mut p1, w.title)
+        vein.wl.post_event(handle_obj, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_TITLE, [ta], p1.view_of())
+
+        let p2: Vec<u8> = []
+        let aa = ft_push_str(mut p2, w.app_id)
+        vein.wl.post_event(handle_obj, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_APP_ID, [aa], p2.view_of())
+
+        let p3: Vec<u8> = []
+        let id_str = "vein-tl-${w.id}"
+        let ia = ft_push_str(mut p3, id_str)
+        vein.wl.post_event(handle_obj, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_IDENTIFIER, [ia], p3.view_of())
+
+        vein.wl.post_event(handle_obj, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_DONE, [], [])
+    } else {
+        let p1: Vec<u8> = []
+        let ta = ft_push_str(mut p1, w.title)
+        vein.wl.post_event(handle_obj, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_TITLE, [ta], p1.view_of())
+
+        let p2: Vec<u8> = []
+        let aa = ft_push_str(mut p2, w.app_id)
+        vein.wl.post_event(handle_obj, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_APP_ID, [aa], p2.view_of())
+
+        let st: Vec<u32> = []
+        if w.maximized { st.push(vein.proto.ENUM_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED) }
+        if w.minimized { st.push(vein.proto.ENUM_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) }
+        if w.activated { st.push(vein.proto.ENUM_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) }
+        if w.fullscreen { st.push(vein.proto.ENUM_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) }
+        let p3: Vec<u8> = []
+        let sa = ft_push_u32_array(mut p3, st)
+        vein.wl.post_event(handle_obj, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE, [sa], p3.view_of())
+
+        vein.wl.post_event(handle_obj, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DONE, [], [])
+    }
+}
+
+pub fn ForeignToplevelState.handle_event(
+    mut s: ForeignToplevelState,
+    ev: vein.wl.WlEvent,
+    mut space: vein.desktop.Space,
+) -> bool needs { vein.VeinSys } {
+    let r = ev.raw
+
+    if r.kind == vein.wl.EV_GLOBAL_BIND {
+        if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_LIST_V1 {
+            s.ext_lists.push(r.obj_id)
+            for w in space.windows {
+                if !w.mapped { continue }
+                let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1, 1u32)
+                if h == 0u64 { continue }
+                vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_LIST_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
+                s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: true })
+                ForeignToplevelState.sync_window_to_handle(h, true, w)
+            }
+            return true
+        } else if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 {
+            s.wlr_managers.push(r.obj_id)
+            for w in space.windows {
+                if !w.mapped { continue }
+                let h = vein.wl.create_server_resource(r.client_id, vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 3u32)
+                if h == 0u64 { continue }
+                vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_TOPLEVEL, [vein.wl.RawArg.obj(h)], [])
+                s.handles.push(ForeignToplevelHandle { obj_id: h, window_id: w.id, is_ext: false })
+                ForeignToplevelState.sync_window_to_handle(h, false, w)
+            }
+            return true
+        }
+        return false
+    }
+
+    if r.kind != vein.wl.EV_REQUEST {
+        return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_LIST_V1 {
+        if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_LIST_V1_STOP {
+            s.ext_lists.retain { id => id != r.obj_id }
+            vein.wl.post_event(r.obj_id, vein.proto.EV_EXT_FOREIGN_TOPLEVEL_LIST_V1_FINISHED, [], [])
+        } else if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_LIST_V1_DESTROY {
+            s.ext_lists.retain { id => id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_FOREIGN_TOPLEVEL_HANDLE_V1 {
+        if r.opcode == vein.proto.REQ_EXT_FOREIGN_TOPLEVEL_HANDLE_V1_DESTROY {
+            s.handles.retain { h => h.obj_id != r.obj_id }
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_STOP {
+            s.wlr_managers.retain { id => id != r.obj_id }
+            vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1_FINISHED, [], [])
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 {
+        for h in s.handles {
+            if h.obj_id == r.obj_id {
+                let wid = h.window_id
+                if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MAXIMIZED {
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = true } }
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MAXIMIZED {
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].maximized = false } }
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_MINIMIZED {
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = true } }
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_MINIMIZED {
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].minimized = false } }
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_SET_FULLSCREEN {
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = true } }
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_UNSET_FULLSCREEN {
+                    for i in 0..space.windows.len() { if space.windows[i].id == wid { space.windows[i].fullscreen = false } }
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ACTIVATE {
+                    space.raise_window(wid)
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSE {
+                    space.remove_window(wid)
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_CLOSED, [], [])
+                } else if r.opcode == vein.proto.REQ_ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_DESTROY {
+                    s.handles.retain { x => x.obj_id != r.obj_id }
+                    vein.wl.destroy_resource(r.obj_id)
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    false
+}

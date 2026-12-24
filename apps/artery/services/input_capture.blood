@@ -1,0 +1,240 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.freedesktop.impl.portal.InputCapture` barrier crossing and EIS handoff.
+/// Fails closed whenever there is no live shell consent.
+namespace artery.services
+
+pub const INPUT_CAPTURE_IFACE: str = "org.freedesktop.impl.portal.InputCapture"
+pub const IC_CAP_KEYBOARD: u32 = 1
+pub const IC_CAP_POINTER: u32 = 2
+pub const IC_SUPPORTED_CAPS: u32 = IC_CAP_KEYBOARD | IC_CAP_POINTER
+pub const MAX_BARRIERS_PER_REQUEST: u64 = 64
+pub const MAX_PORTAL_SESSIONS: u64 = 32
+
+pub const PORTAL_RESPONSE_SUCCESS: u32 = 0
+pub const PORTAL_RESPONSE_CANCELLED: u32 = 1
+pub const PORTAL_RESPONSE_FAILED: u32 = 2
+
+@derive(Copy, Eq)
+pub struct CaptureZone {
+    pub width: u32
+    pub height: u32
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy, Eq)
+pub struct CaptureBarrier {
+    pub id: u32
+    pub x1: i32
+    pub y1: i32
+    pub x2: i32
+    pub y2: i32
+}
+pub struct InputCaptureSession {
+    pub path: str
+    pub app_id: str
+    pub generation: u64
+    pub started: bool
+    pub capabilities: u32
+    pub enabled: bool
+    pub eis_connected: bool
+    pub barriers: Vec<CaptureBarrier>
+}
+pub struct InputCaptureState {
+    pub sessions: Map<str, InputCaptureSession>
+    pub zones: Vec<CaptureZone>
+    pub zone_set: u32
+    pub next_generation: u64
+    pub shell_live: bool
+}
+
+pub fn InputCaptureState.new(shell_live: bool) -> InputCaptureState {
+    InputCaptureState {
+        sessions: Map.new(),
+        zones: [],
+        zone_set: 1,
+        next_generation: 0,
+        shell_live,
+    }
+}
+
+/// Update active output zones, incrementing `zone_set` and clearing stale barriers.
+pub fn InputCaptureState.update_zones(
+    mut state: InputCaptureState,
+    zones: Vec<CaptureZone>,
+) -> Vec<str> {
+    if state.zones.len() == zones.len() {
+        let same = true
+        for i in 0..zones.len() {
+            if state.zones[i] != zones[i] {
+                same = false
+                break
+            }
+        }
+        if same { return [] }
+    }
+    state.zones = zones.clone()
+    state.zone_set = state.zone_set.wrapping_add(1)
+    if state.zone_set == 0 { state.zone_set = 1 }
+    let affected: Vec<str> = []
+    state.sessions.for_each_mut { k, s =>
+        s.barriers.clear()
+        affected.push(k.clone())
+    }
+    affected
+}
+
+/// Create a new InputCapture session; enforces `MAX_PORTAL_SESSIONS`.
+pub fn InputCaptureState.create_session(
+    mut state: InputCaptureState,
+    path: str,
+    app_id: str,
+) -> Result<u64, str> {
+    if !state.sessions.contains_str(path) && state.sessions.len() >= MAX_PORTAL_SESSIONS {
+        return .Err("too many portal sessions")
+    }
+    state.next_generation = state.next_generation.wrapping_add(1)
+    if state.next_generation == 0 { state.next_generation = 1 }
+    let gen = state.next_generation
+    state.sessions.insert(path.clone(), InputCaptureSession {
+        path: path.clone(),
+        app_id: app_id.clone(),
+        generation: gen,
+        started: false,
+        capabilities: 0,
+        enabled: false,
+        eis_connected: false,
+        barriers: [],
+    })
+    .Ok(gen)
+}
+
+/// Start consent check: strictly fails closed if shell is not live.
+pub fn InputCaptureState.start_session(
+    mut state: InputCaptureState,
+    path: str,
+    wanted_caps: u32,
+    user_granted_caps: u32,
+) -> u32 {
+    if !state.shell_live {
+        return PORTAL_RESPONSE_FAILED
+    }
+    let allowed = wanted_caps & user_granted_caps & IC_SUPPORTED_CAPS
+    if allowed == 0 {
+        return PORTAL_RESPONSE_CANCELLED
+    }
+    if state.sessions.get_view(path) is .None {
+        return PORTAL_RESPONSE_FAILED
+    }
+    let updated = state.sessions.get_cloned(path)
+    if updated is .Some(s) {
+        s.started = true
+        s.capabilities = allowed
+        state.sessions.insert(path.clone(), s)
+        PORTAL_RESPONSE_SUCCESS
+    } else {
+        PORTAL_RESPONSE_FAILED
+    }
+}
+
+/// Validate a barrier lies on a zone boundary and is purely horizontal or vertical.
+pub fn is_valid_barrier(b: CaptureBarrier, zones: [CaptureZone]) -> bool {
+    let horiz = b.y1 == b.y2 && b.x1 != b.x2
+    let vert = b.x1 == b.x2 && b.y1 != b.y2
+    if !horiz && !vert { return false }
+    for z in zones {
+        let left = z.x
+        let top = z.y
+        let right = z.x + z.width.to_i32()
+        let bottom = z.y + z.height.to_i32()
+        if horiz {
+            let min_x = if b.x1 < b.x2 { b.x1 } else { b.x2 }
+            let max_x = if b.x1 > b.x2 { b.x1 } else { b.x2 }
+            let on_edge = b.y1 == top || b.y1 == bottom
+            if on_edge && min_x >= left && max_x <= right {
+                return true
+            }
+        } else {
+            let min_y = if b.y1 < b.y2 { b.y1 } else { b.y2 }
+            let max_y = if b.y1 > b.y2 { b.y1 } else { b.y2 }
+            let on_edge = b.x1 == left || b.x1 == right
+            if on_edge && min_y >= top && max_y <= bottom {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Install up to `MAX_BARRIERS_PER_REQUEST` valid barriers; returns failed barrier IDs.
+pub fn InputCaptureState.set_barriers(
+    mut state: InputCaptureState,
+    path: str,
+    zone_set: u32,
+    candidates: [CaptureBarrier],
+) -> Result<Vec<u32>, str> {
+    if zone_set != state.zone_set {
+        return .Err("stale zone_set")
+    }
+    let .Some(s) = state.sessions.get_cloned(path) else {
+        return .Err("unknown session")
+    }
+    if !s.started {
+        return .Err("session not started")
+    }
+    let accepted: Vec<CaptureBarrier> = []
+    let failed: Vec<u32> = []
+    for b in candidates {
+        if accepted.len() < MAX_BARRIERS_PER_REQUEST && is_valid_barrier(b, state.zones.view_of()) {
+            accepted.push(b)
+        } else {
+            failed.push(b.id)
+        }
+    }
+    s.barriers = accepted
+    state.sessions.insert(path.clone(), s)
+    .Ok(failed)
+}
+
+/// Test whether pointer segment `(x0, y0) -> (x1, y1)` crosses barrier `b`.
+pub fn barrier_crossed(b: CaptureBarrier, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    if b.y1 == b.y2 {
+        let by = b.y1.to_f64()
+        let lo_x = (if b.x1 < b.x2 { b.x1 } else { b.x2 }).to_f64()
+        let hi_x = (if b.x1 > b.x2 { b.x1 } else { b.x2 }).to_f64()
+        let straddles = (y0 < by && y1 >= by) || (y0 >= by && y1 < by)
+        if !straddles { return false }
+        let dy = y1 - y0
+        if dy == 0.0 { return false }
+        let t = (by - y0) / dy
+        let cx = x0 + (x1 - x0) * t
+        cx >= lo_x && cx <= hi_x
+    } else if b.x1 == b.x2 {
+        let bx = b.x1.to_f64()
+        let lo_y = (if b.y1 < b.y2 { b.y1 } else { b.y2 }).to_f64()
+        let hi_y = (if b.y1 > b.y2 { b.y1 } else { b.y2 }).to_f64()
+        let straddles = (x0 < bx && x1 >= bx) || (x0 >= bx && x1 < bx)
+        if !straddles { return false }
+        let dx = x1 - x0
+        if dx == 0.0 { return false }
+        let t = (bx - x0) / dx
+        let cy = y0 + (y1 - y0) * t
+        cy >= lo_y && cy <= hi_y
+    } else {
+        false
+    }
+}
+
+/// Reply to `ConnectToEIS` with a granted EIS socket fd (only when started and shell is live).
+pub fn InputCaptureState.authorize_eis(
+    mut state: InputCaptureState,
+    path: str,
+) -> Option<u32> {
+    if !state.shell_live { return .None }
+    let s = state.sessions.get_cloned(path)?
+    if !s.started || s.capabilities == 0 { return .None }
+    let caps = s.capabilities
+    s.eis_connected = true
+    state.sessions.insert(path.clone(), s)
+    .Some(caps)
+}

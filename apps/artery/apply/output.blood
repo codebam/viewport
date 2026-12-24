@@ -1,0 +1,125 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.apply.output
+
+priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let b = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(b)
+}
+
+priv fn opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_f64() catch { std.json.Bad { .. } => return .None }
+    if v.is_nan() { .None } else { .Some(v) }
+}
+
+priv fn opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_u64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+/// Answer `output.query` to the requesting client only (never broadcasts).
+pub fn answer_output_layout(mut state: artery.state.ArteryState, client_id: u64) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"output.layout\",\"outputs\":[")
+    for i in 0..state.outputs.list.len() {
+        if i > 0 { out.push_byte(',') }
+        let o = state.outputs.list[i]
+        let en = if o.enabled { "true" } else { "false" }
+        let hdr = if o.hdr { "true" } else { "false" }
+        out.push_str("{\"name\":\"${o.name}\",\"width\":${o.width},\"height\":${o.height},\"x\":${o.x},\"y\":${o.y},\"scale\":${o.scale},\"enabled\":$en,\"hdr\":$hdr}")
+    }
+    out.push_str("]}")
+    let msg = out.to_str() ?? "{\"type\":\"output.layout\",\"outputs\":[]}"
+    state.ipc.send_to(client_id, msg)
+}
+
+pub fn dispatch(
+    mut state: artery.state.ArteryState,
+    req_type: str,
+    cur: std.json.Cursor,
+    client_id: u64
+) needs { artery.sys.ArterySys } {
+    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
+    match req_type {
+        "output.query" => {
+            answer_output_layout(mut state, client_id)
+        }
+        "output.confirm" => {
+            let name = opt_str(cur, "name") ?? ""
+            let _ = state.outputs.confirm(name)
+        }
+        "output.revert" => {
+            let name = opt_str(cur, "name") ?? ""
+            if state.outputs.revert(name) {
+                state.auto_hdr_pending = true
+                state.needs_render = true
+            }
+        }
+        "output.test_add" => {
+            let name = opt_str(cur, "name") ?? "VIRTUAL-1"
+            let w = match opt_u64(cur, "width") { .Some(v) if v > 0 => v.to_u32(), _ => 1920 }
+            let h = match opt_u64(cur, "height") { .Some(v) if v > 0 => v.to_u32(), _ => 1080 }
+            let refresh = match opt_u64(cur, "refresh") { .Some(v) if v > 0 => v.to_u32() * 1000, _ => 60000 }
+            state.outputs.list.push(artery.state.outputs.OutputInfo { name, width: w, height: h, refresh_mhz: refresh })
+            // Hotplug transition path for cm_auto_hdr.
+            state.auto_hdr_pending = true
+            state.needs_render = true
+        }
+        "output.configure" => {
+            let name = match opt_str(cur, "name") {
+                .Some(n) => n
+                .None => return,
+            }
+            let idx = match state.outputs.find_index(name) {
+                .Some(i) => i
+                .None => {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.configure\",\"message\":\"unknown output $name\"}")
+                    return
+                }
+            }
+            if opt_bool(cur, "enabled") == .Some(false) && state.outputs.list[idx].enabled {
+                if state.outputs.enabled_count() <= 1 {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"output.configure\",\"message\":\"cannot disable the last enabled output\"}")
+                    return
+                }
+            }
+            state.outputs.begin_provisional(name, now_ms)
+            if opt_bool(cur, "enabled") is .Some(en) { state.outputs.list[idx].enabled = en }
+            if opt_bool(cur, "hdr") is .Some(hdr) { state.outputs.list[idx].hdr = hdr }
+            if opt_f64(cur, "scale") is .Some(sc) { if sc > 0.0 { state.outputs.list[idx].scale = sc } }
+            if opt_str(cur, "transform") is .Some(tr) { state.outputs.list[idx].transform = tr }
+            if opt_i64(cur, "x") is .Some(x) { state.outputs.list[idx].x = x.to_i32() }
+            if opt_i64(cur, "y") is .Some(y) { state.outputs.list[idx].y = y.to_i32() }
+            if opt_str(cur, "vrr") is .Some(v) { state.outputs.list[idx].vrr = artery.state.outputs.VrrMode.from_str(v) }
+            if opt_str(cur, "mirror") is .Some(m) {
+                state.outputs.list[idx].mirror_of = if m.is_empty() { .None } else { .Some(m) }
+            }
+            if opt_str(cur, "icc") is .Some(icc) {
+                state.outputs.list[idx].icc_path = if icc.is_empty() { .None } else { .Some(icc) }
+                state.outputs.list[idx].icc_generation += 1
+            }
+            if (try { Option<std.json.Cursor>.Some(cur.field("mode")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(mode_obj) {
+                if opt_u64(mode_obj, "width") is .Some(w) { if w > 0 { state.outputs.list[idx].width = w.to_u32() } }
+                if opt_u64(mode_obj, "height") is .Some(h) { if h > 0 { state.outputs.list[idx].height = h.to_u32() } }
+                if opt_u64(mode_obj, "refresh") is .Some(r) { if r > 0 { state.outputs.list[idx].refresh_mhz = r.to_u32() * 1000 } }
+            }
+            state.auto_hdr_pending = true
+            state.needs_render = true
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,111 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Command-line and environment option parsing shared by all out-of-process shells.
+namespace artery.bridge;
+
+/// Errors raised while parsing shell startup options or enforcing origin policy.
+@derive(Eq, Show)
+pub enum BridgeError {
+    MissingUrl
+    MissingSocket
+    DisallowedOrigin { url: str }
+    IoFailure { message: str }
+}
+
+/// Everything a shell process needs to know at startup.
+@derive(Eq, Show)
+pub struct Options {
+    pub url: str
+    pub socket: str
+    pub inspector: bool
+}
+
+/// Value half of `env_flag`: unset and exact `"0"` are off; every other value is on.
+/// Matches WebKit's `g_strcmp0(value, "0")` rule for `WEBKIT_DISABLE_DMABUF_RENDERER`,
+/// `VIEWPORT_SHELL_TRANSPARENT`, and `VIEWPORT_CHROMIUM_GPU_PROCESS`.
+pub fn flag_value(value: Option<str>) -> bool {
+    match value {
+        .None => false
+        .Some(v) => v != "0"
+    }
+}
+
+/// Read a boolean environment switch where `"0"` is off and unset is off.
+pub fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    flag_value(std.sys.Env.var(name))
+}
+
+/// Look up a flag written either as `--name=VALUE` or as `--name VALUE`.
+priv fn find_flag(args: [str], name: str) -> Option<str> {
+    let prefix = "$name="
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg.starts_with(prefix) {
+            return .Some(arg[prefix.len()..arg.len()].clone())
+        }
+        if arg == name && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for arg in args {
+        if arg == name {
+            return true
+        }
+    }
+    false
+}
+
+/// First non-empty env var among `primary` (`ARTERY_*`) and `legacy` (`VIEWPORT_*`).
+priv fn first_env(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(primary) {
+        .Some(v) => .Some(v)
+        .None => std.sys.Env.var(legacy)
+    }
+}
+
+/// Parse shell options from command-line arguments first, then `ARTERY_*` / `VIEWPORT_*` env.
+pub fn parse_options(args: [str]) -> Options needs { std.sys.Env } fails { BridgeError } {
+    let url = match find_flag(args, "--url") {
+        .Some(v) => v
+        .None => match first_env("ARTERY_SHELL_URL", "VIEWPORT_SHELL_URL") {
+            .Some(v) => v
+            .None => fail BridgeError.MissingUrl {}
+        }
+    }
+
+    let socket = match find_flag(args, "--socket") {
+        .Some(v) => v
+        .None => match first_env("ARTERY_IPC_SOCKET", "VIEWPORT_IPC_SOCKET") {
+            .Some(v) => v
+            .None => {
+                let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+                let display = std.sys.Env.var("WAYLAND_DISPLAY") ?? (fail BridgeError.MissingSocket {})
+                "$dir/viewport-$display.sock"
+            }
+        }
+    }
+
+    // Inspector opt-in requires `--inspector` or exact `"1"`.
+    let env_insp = match first_env("ARTERY_SHELL_INSPECTOR", "VIEWPORT_SHELL_INSPECTOR") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    let inspector = has_flag(args, "--inspector") || env_insp
+
+    Options { url, socket, inspector }
+}
+
+/// Parse options and enforce the local/loopback shell origin policy.
+pub fn parse_checked(args: [str]) -> Options needs { std.sys.Env } fails { BridgeError } {
+    let opts = parse_options(args)?
+    if !artery_ipc.shell_url_allowed(opts.url) {
+        fail BridgeError.DisallowedOrigin { url: opts.url }
+    }
+    opts
+}

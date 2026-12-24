@@ -1,0 +1,103 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// NetworkManager client model, security flag decoding, and SSID validation.
+namespace artery.services
+
+pub const NM_BUS: str = "org.freedesktop.NetworkManager"
+pub const NM_MANAGER_PATH: str = "/org/freedesktop/NetworkManager"
+pub const NM_SETTINGS_PATH: str = "/org/freedesktop/NetworkManager/Settings"
+
+pub const NM_DEVICE_ETHERNET: u32 = 1
+pub const NM_DEVICE_WIFI: u32 = 2
+pub const NM_DEVICE_ACTIVATED: u32 = 100
+
+pub const NM_STATE_CONNECTING: u32 = 40
+pub const NM_STATE_CONNECTED_LOCAL: u32 = 50
+pub const NM_STATE_CONNECTED_GLOBAL: u32 = 70
+
+pub const NM_AP_PRIVACY: u32 = 0x1
+pub const NM_KEY_MGMT_PSK: u32 = 0x100
+pub const NM_KEY_MGMT_802_1X: u32 = 0x200
+pub const NM_KEY_MGMT_SAE: u32 = 0x400
+pub const NM_KEY_MGMT_OWE: u32 = 0x800
+pub const NM_KEY_MGMT_OWE_TM: u32 = 0x1000
+pub const NM_KEY_MGMT_SUITE_B_192: u32 = 0x2000
+pub struct AccessPoint {
+    pub ssid: str
+    pub strength: u8
+    pub security: str
+    pub active: bool
+    pub saved: bool
+    pub path: str
+}
+pub struct NetworkSnapshot {
+    pub available: bool
+    pub wifi_enabled: bool
+    pub state: u32
+    pub wired_connected: bool
+    pub active_ssid: str
+    pub access_points: Vec<AccessPoint>
+    pub error: str
+}
+
+/// Classify AP security from `NM802_11ApFlags`, WPA flags, and RSN flags.
+pub fn classify_ap_security(flags: u32, wpa_flags: u32, rsn_flags: u32) -> str {
+    let key_mgmt = wpa_flags | rsn_flags
+    if (key_mgmt & (NM_KEY_MGMT_802_1X | NM_KEY_MGMT_SUITE_B_192)) != 0 {
+        return "enterprise"
+    }
+    if (key_mgmt & NM_KEY_MGMT_SAE) != 0 {
+        return "sae"
+    }
+    if (key_mgmt & NM_KEY_MGMT_PSK) != 0 {
+        return "psk"
+    }
+    if (key_mgmt & (NM_KEY_MGMT_OWE | NM_KEY_MGMT_OWE_TM)) != 0 {
+        return "owe"
+    }
+    if key_mgmt != 0 {
+        return "secured"
+    }
+    if (flags & NM_AP_PRIVACY) != 0 {
+        return "wep"
+    }
+    "open"
+}
+
+/// Validate an SSID before sending it to NetworkManager (1..=32 UTF-8 bytes).
+pub fn validate_ssid(ssid: str) -> Result<(), str> {
+    if ssid.is_empty() {
+        return .Err("SSID must not be empty")
+    }
+    if ssid.len() > 32 {
+        return .Err("SSID exceeds 32 bytes")
+    }
+    .Ok(())
+}
+
+/// Map NetworkManager global state code to display label.
+pub fn nm_state_label(state: u32) -> str {
+    if state == NM_STATE_CONNECTED_GLOBAL { "connected" }
+    else if state == NM_STATE_CONNECTED_LOCAL { "local" }
+    else if state == NM_STATE_CONNECTING { "connecting" }
+    else { "disconnected" }
+}
+
+/// Request a Wi-Fi scan on a NetworkManager wireless device object path.
+pub fn nm_request_scan(conn: DbusConn, device_path: str) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { std.Malformed } {
+    let enc = TlvEncoder.new()
+    enc.push_empty_array("{sv}")
+    try {
+        let _ = conn.call(
+            NM_BUS,
+            device_path,
+            "org.freedesktop.NetworkManager.Device.Wireless",
+            "RequestScan",
+            enc,
+            SHORT_CALL_TIMEOUT_MS,
+        )?
+        true
+    } catch {
+        DbusError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}

@@ -1,0 +1,44 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input
+
+/// Keyboard focus target: distinguishes native Wayland surfaces from XWayland windows
+/// so X11 `_NET_ACTIVE_WINDOW` / WM focus is kept synchronized.
+@derive(Copy, Eq)
+pub enum KeyboardFocus {
+    None
+    Wayland { surface_id: u64, view_id: u32 }
+    X11 { window_id: u32, view_id: u32 }
+}
+pub struct InputState {
+    pub keyboard_focus: KeyboardFocus = .None
+    pub modifiers: u32 = 0
+    pub active_mode: str = ""
+    pub pointer_x: f64 = 0.0
+    pub pointer_y: f64 = 0.0
+    pub grab_active: bool = false
+    pub bindings: Vec<artery.input.binding.Binding> = []
+    pub cursor: artery.input.cursor.CursorState = artery.input.cursor.CursorState.new()
+    pub magnify: artery.input.magnify.MagnifyState = artery.input.magnify.MagnifyState.new()
+    pub idle: artery.input.idle.IdleState = artery.input.idle.IdleState.new()
+    pub anr: artery.input.anr.AnrWatchdog = artery.input.anr.AnrWatchdog.new()
+    pub constraints: artery.input.constraints.ConstraintState = artery.input.constraints.ConstraintState.new()
+    pub gestures: artery.input.gestures.GestureTracker = artery.input.gestures.GestureTracker.new()
+}
+
+pub fn InputState.new() -> InputState {
+    InputState {}
+}
+
+/// Release every active seat/pointer/keyboard/touch grab (called before lock screen takes seat).
+pub fn InputState.release_grabs(mut r#self: InputState) {
+    r#self.grab_active = false
+    r#self.constraints.clear_all()
+}
+
+/// Move pointer honoring any active confinement constraint.
+pub fn InputState.move_pointer(mut r#self: InputState, x: f64, y: f64, now_ms: u64) {
+    let (cx, cy) = r#self.constraints.clamp_pointer(x, y)
+    r#self.pointer_x = cx
+    r#self.pointer_y = cy
+    r#self.idle.notify_activity(now_ms)
+}

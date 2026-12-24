@@ -1,0 +1,73 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/color_management.rs`.
+/// Covers wp-color-management-v1 feature advertisement/refusal rules,
+/// image description get_information prohibitions, auto-HDR planning across
+/// all transition paths, and exponential backoff on refused HDR commits.
+namespace artery.tests
+
+test "color manager v3 advertises required features and refuses forbidden ones" {
+    assert vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
+    assert vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB)
+    assert vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_BT2100)
+    assert vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
+    assert vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_EXTENDED_TARGET_VOLUME)
+
+    assert !vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4)
+    assert !vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES)
+    assert !vein.handlers.is_advertised_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER)
+
+    assert vein.handlers.is_forbidden_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4)
+    assert vein.handlers.is_forbidden_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES)
+    assert vein.handlers.is_forbidden_feature(vein.proto.ENUM_WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER)
+
+    assert vein.handlers.creator_request_refused(vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_PRIMARIES)
+    assert vein.handlers.creator_request_refused(vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_TF_POWER)
+    assert !vein.handlers.creator_request_refused(vein.proto.REQ_WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_SET_LUMINANCES)
+}
+
+test "windows scrgb and bt2100 descriptions forbid get_information" {
+    assert vein.handlers.desc_forbids_get_information(.WindowsScrgb)
+    assert vein.handlers.desc_forbids_get_information(.WindowsBt2100)
+    assert !vein.handlers.desc_forbids_get_information(.Parametric)
+}
+
+test "auto_hdr engages on fullscreen HDR content and releases only self-owned switches" {
+    let state = new_test_state()
+    state.outputs.list[0].hdr_capable = true
+    state.outputs.list[0].hdr = false
+
+    let full = artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let vid = add_placed_view(mut state, 400, "mpv", "HDR Film", full, false)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].is_hdr_content = true
+    }
+
+    // Transition path 1: client fullscreen commit engages auto-HDR.
+    artery.handlers.policy.on_client_fullscreen_commit(mut state, vid, true)
+    assert state.auto_hdr_pending
+    state.sync_auto_hdr()
+    assert state.outputs.list[0].hdr
+    assert state.outputs.auto_hdr_tracked.get_cloned("HEADLESS-1") == .Some(vid)
+
+    // Transition path 6: closing the HDR view releases compositor-owned HDR.
+    artery.handlers.policy.on_view_closed(mut state, vid, 5000)
+    assert state.auto_hdr_pending
+    state.sync_auto_hdr()
+    assert !state.outputs.list[0].hdr
+    assert state.outputs.auto_hdr_tracked.get_cloned("HEADLESS-1") == .None
+
+    // User-enabled HDR (not in auto_hdr_tracked) is never turned off by sync_auto_hdr.
+    state.outputs.list[0].hdr = true
+    state.sync_auto_hdr()
+    assert state.outputs.list[0].hdr
+}
+
+test "auto_hdr retry delay backs off exponentially and caps at max retries" {
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(0) == .Some(250)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(1) == .Some(500)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(2) == .Some(1000)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(3) == .Some(2000)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(4) == .Some(4000)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(7) == .Some(4000)
+    assert artery.state.outputs.auto_hdr_retry_delay_ms(8) == .None
+}

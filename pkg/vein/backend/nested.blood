@@ -1,0 +1,101 @@
+namespace vein.backend
+
+@derive(Copy, Eq, Show)
+pub enum NestedEventKind {
+    None
+    Resize
+    Close
+    Key
+    Modifiers
+    PointerEnter
+    PointerLeave
+    PointerMotion
+    PointerButton
+    PointerAxis
+    Frame
+}
+
+pub fn nested_event_kind(code: u32) -> NestedEventKind {
+    match code {
+        1u32 => .Resize,
+        2u32 => .Close,
+        3u32 => .Key,
+        4u32 => .Modifiers,
+        5u32 => .PointerEnter,
+        6u32 => .PointerLeave,
+        7u32 => .PointerMotion,
+        8u32 => .PointerButton,
+        9u32 => .PointerAxis,
+        10u32 => .Frame,
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct NestedEvent {
+    pub kind: NestedEventKind
+    pub raw: vein.render.RawNestedEvent
+}
+
+pub struct NestedBackend {
+    pub handle: u64
+    pub width: i32
+    pub height: i32
+}
+
+pub fn NestedBackend.create(title: str, width: i32, height: i32, inhibit_shortcuts: bool) -> NestedBackend needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(title) ?? c"vein"
+        let inh = if inhibit_shortcuts { 1i32 } else { 0i32 }
+        let h = vein.render.VeinRenderSys.nested_create(cs, width, height, inh)
+        if h == 0u64 {
+            fail vein.render.RenderError.InitFailed { msg: "failed to connect to host Wayland display" }
+        }
+        NestedBackend { handle: h, width, height }
+    }
+}
+
+pub fn NestedBackend.destroy(move b: NestedBackend) needs { vein.render.VeinRenderSys } {
+    vein.render.VeinRenderSys.nested_destroy(b.handle)
+}
+
+pub fn NestedBackend.fd(b: NestedBackend) -> i32 needs { vein.render.VeinRenderSys } {
+    vein.render.VeinRenderSys.nested_get_fd(b.handle)
+}
+
+pub fn NestedBackend.dispatch(b: NestedBackend, timeout_ms: i32) -> i32 needs { vein.render.VeinRenderSys } {
+    vein.render.VeinRenderSys.nested_dispatch(b.handle, timeout_ms)
+}
+
+pub fn NestedBackend.drain_events(mut b: NestedBackend) -> Vec<NestedEvent> needs { vein.render.VeinRenderSys } {
+    let out: Vec<NestedEvent> = []
+    loop {
+        let raw = vein.render.RawNestedEvent.zero()
+        let got = vein.render.VeinRenderSys.nested_pop_event(b.handle, mut raw)
+        if got <= 0i32 { break }
+        let kind = nested_event_kind(raw.kind)
+        if kind == .Resize && raw.width > 0i32 && raw.height > 0i32 {
+            b.width = raw.width
+            b.height = raw.height
+        }
+        out.push(NestedEvent { kind, raw })
+    }
+    out
+}
+
+pub fn NestedBackend.present_shm(b: NestedBackend, rgba: [u8], width: i32, height: i32, stride: i32) needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    if vein.render.VeinRenderSys.nested_present_shm(b.handle, rgba, width, height, stride) != 0i32 {
+        fail vein.render.RenderError.DrawFailed { msg: "nested SHM present failed" }
+    }
+}
+
+pub fn NestedBackend.set_title(b: NestedBackend, title: str) needs { vein.render.VeinRenderSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(title) ?? c"vein"
+        vein.render.VeinRenderSys.nested_set_title(b.handle, cs)
+    }
+}
+
+pub fn NestedBackend.shortcuts_inhibited(b: NestedBackend) -> bool needs { vein.render.VeinRenderSys } {
+    vein.render.VeinRenderSys.nested_shortcuts_inhibited(b.handle) != 0i32
+}

@@ -1,0 +1,48 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/wallpaper.rs`.
+/// Covers `--wallpaper` / `--wallpaper-mode` CLI flags, config file vs overlay precedence,
+/// absent wallpaper leaving field None, and settings overlay merge semantics.
+namespace artery.tests
+
+test "wallpaper CLI flags parse cleanly and default to None when omitted" {
+    let bare = artery.parse_launch_options(["--headless"])
+    assert bare is .Ok(_)
+    if bare is .Ok(o) {
+        assert o.wallpaper == .None
+        assert o.wallpaper_mode == .None
+    }
+
+    let set = artery.parse_launch_options(["--headless", "--wallpaper", "/tmp/wall.png", "--wallpaper-mode", "fill"])
+    assert set is .Ok(_)
+    if set is .Ok(o) {
+        assert o.wallpaper == .Some("/tmp/wall.png")
+        assert o.wallpaper_mode == .Some("fill")
+    }
+}
+
+test "config file carries wallpaper settings and settings overlay overrides selectively" {
+    let parsed = artery.config.parse_config_json(
+        r##"{"wallpaper":"#1a1b26","wallpaper_mode":"center"}"##
+    )
+    assert parsed is .Ok(_)
+    if parsed is .Ok(cfg) {
+        assert cfg.wallpaper == .Some("#1a1b26")
+        assert cfg.wallpaper_mode == .Some("center")
+
+        let ov = artery.config.settings.parse_overlay(r#"{"wallpaper_mode":"fit"}"#)
+        assert ov is .Ok(_)
+        if ov is .Ok(patch) {
+            artery.config.settings.apply_overlay(mut cfg, patch)
+            // Untouched wallpaper color preserved; mode updated.
+            assert cfg.wallpaper == .Some("#1a1b26")
+            assert cfg.wallpaper_mode == .Some("fit")
+        }
+    }
+}
+
+test "wallpaper IPC file url escaping handles spaces and reserved characters" {
+    let url = artery_ipc.file_url("/tmp/my wall #1.png")
+    assert url == "file:///tmp/my%20wall%20%231.png"
+    assert artery_ipc.is_local_shell_url(url)
+    assert !artery_ipc.shell_url_allowed("https://evil.example/wall.png")
+}

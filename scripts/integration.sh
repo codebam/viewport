@@ -32,14 +32,14 @@
 # dependencies at all.
 set -euo pipefail
 
-VIEWPORT=${1:?usage: integration.sh PATH-TO-VIEWPORT}
+root=$(cd "$(dirname "$0")/.." && pwd)
+VIEWPORT=${1:-$root/build/artery}
 if [ ! -x "$VIEWPORT" ]; then
 	echo "not an executable: $VIEWPORT" >&2
 	exit 2
 fi
 VIEWPORT=$(realpath "$VIEWPORT")
-
-root=$(cd "$(dirname "$0")/.." && pwd)
+export PATH="$root/build:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -153,9 +153,8 @@ run virtual-monitors "$root/tests/virtual-monitors.test.sh"
 # will not take, and the unit's own message when it cannot attach. Needs no
 # compositor, root or systemd.
 run stall-watch "$root/tests/stall-watch.test.sh"
-# The embedded Servo compile policy: exclusion, documented manual command, no
-# automatic compile. Needs no compositor or Servo build, only cargo metadata.
-run servo-compile-policy "$root/tests/servo-compile-policy.test.sh"
+# Zero-Rust policy: no *.rs, Cargo.toml, or Cargo.lock files remain in the repo.
+run zero-rust-policy "$root/tests/zero-rust-policy.test.sh"
 
 run capture-tiling "$root/tests/capture.test.sh" \
 	"$VIEWPORT" "$work/paint-client" "$work/capture-client" tiling

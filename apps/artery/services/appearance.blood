@@ -1,0 +1,124 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.freedesktop.impl.portal.Settings` answering `org.freedesktop.appearance`
+/// and `org.gnome.desktop.interface` with `SettingChanged` signals.
+namespace artery.services
+
+pub const PORTAL_BUS_NAME: str = "org.freedesktop.impl.portal.desktop.viewport"
+pub const PORTAL_OBJECT_PATH: str = "/org/freedesktop/portal/desktop"
+pub const PORTAL_SETTINGS_IFACE: str = "org.freedesktop.impl.portal.Settings"
+pub const NS_APPEARANCE: str = "org.freedesktop.appearance"
+pub const NS_GNOME: str = "org.gnome.desktop.interface"
+
+pub const PREFER_DARK: u32 = 1
+pub const PREFER_LIGHT: u32 = 2
+pub const PORTAL_SETTINGS_VERSION: u32 = 2
+
+@derive(Eq)
+pub enum SettingValue {
+    Str(str)
+    U32(u32)
+    I32(i32)
+    Bool(bool)
+    F64(f64)
+}
+pub struct AppearanceSettings {
+    pub color_scheme: u32
+    pub cursor_theme: str
+    pub cursor_size: i32
+}
+
+pub fn AppearanceSettings.default() -> AppearanceSettings {
+    AppearanceSettings {
+        color_scheme: PREFER_DARK,
+        cursor_theme: "default",
+        cursor_size: 24,
+    }
+}
+
+/// Build `org.freedesktop.appearance` namespace keys.
+pub fn appearance_keys(s: AppearanceSettings) -> Map<str, SettingValue> {
+    let m: Map<str, SettingValue> = Map.new()
+    m.insert("color-scheme", .U32(s.color_scheme))
+    m.insert("contrast", .U32(0))
+    m
+}
+
+/// Build `org.gnome.desktop.interface` namespace keys matching `color_scheme`.
+pub fn gnome_keys(s: AppearanceSettings) -> Map<str, SettingValue> {
+    let dark = s.color_scheme == PREFER_DARK
+    let m: Map<str, SettingValue> = Map.new()
+    m.insert("color-scheme", .Str(if dark { "prefer-dark" } else { "prefer-light" }))
+    m.insert("gtk-theme", .Str(if dark { "Adwaita-dark" } else { "Adwaita" }))
+    m.insert("icon-theme", .Str("Adwaita"))
+    m.insert("font-name", .Str("Sans 10"))
+    m.insert("monospace-font-name", .Str("Monospace 10"))
+    m.insert("document-font-name", .Str("Sans 10"))
+    m.insert("text-scaling-factor", .F64(1.0))
+    m.insert("cursor-theme", .Str(s.cursor_theme.clone()))
+    m.insert("cursor-size", .I32(s.cursor_size))
+    m.insert("enable-animations", .Bool(true))
+    m
+}
+
+/// Look up a single setting; returns `None` for unknown namespace or key.
+pub fn settings_lookup(s: AppearanceSettings, ns: str, key: str) -> Option<SettingValue> {
+    if ns == NS_APPEARANCE {
+        return appearance_keys(s).get_cloned(key)
+    }
+    if ns == NS_GNOME {
+        return gnome_keys(s).get_cloned(key)
+    }
+    .None
+}
+
+/// Switch dark/light scheme, returning the list of `(namespace, key, value)`
+/// changes to emit as `SettingChanged` signals (empty when unchanged).
+pub fn switch_color_scheme(
+    mut s: AppearanceSettings,
+    dark: bool,
+) -> Vec<(str, str, SettingValue)> {
+    let target = if dark { PREFER_DARK } else { PREFER_LIGHT }
+    if s.color_scheme == target {
+        return []
+    }
+    s.color_scheme = target
+    let app = appearance_keys(s)
+    let gn = gnome_keys(s)
+    let out: Vec<(str, str, SettingValue)> = []
+    if app.get_cloned("color-scheme") is .Some(v) {
+        out.push((NS_APPEARANCE, "color-scheme", v))
+    }
+    if gn.get_cloned("color-scheme") is .Some(v) {
+        out.push((NS_GNOME, "color-scheme", v))
+    }
+    if gn.get_cloned("gtk-theme") is .Some(v) {
+        out.push((NS_GNOME, "gtk-theme", v))
+    }
+    out
+}
+
+/// Update cursor theme & clamped size (`>= 1`).
+pub fn set_portal_cursor(mut s: AppearanceSettings, theme: str, size: i32) -> bool {
+    let clamped = if size < 1 { 1 } else { size }
+    if s.cursor_theme == theme && s.cursor_size == clamped {
+        return false
+    }
+    s.cursor_theme = theme.clone()
+    s.cursor_size = clamped
+    true
+}
+
+/// Encode a `SettingChanged` signal payload into TLV.
+pub fn encode_setting_changed(ns: str, key: str, value: SettingValue) -> TlvEncoder {
+    let enc = TlvEncoder.new()
+    enc.push_str(ns)
+    enc.push_str(key)
+    match value {
+        .Str(v) => enc.push_variant_str(v),
+        .U32(v) => enc.push_variant_u32(v),
+        .I32(v) => enc.push_variant_i32(v),
+        .Bool(v) => enc.push_variant_bool(v),
+        .F64(v) => enc.push_variant_f64(v),
+    }
+    enc
+}

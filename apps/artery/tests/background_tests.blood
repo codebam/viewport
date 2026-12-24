@@ -1,0 +1,105 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/background.rs`.
+/// Covers wallpaper layer isolation (never registered as a focusable view),
+/// background-layer ordering below windows, multi-output coverage, and CLI flag parsing.
+namespace artery.tests
+
+test "wallpaper background layer never appears in view registry or view.query" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 9001,
+            output_name: "HEADLESS-1",
+            namespace_name: "viewport-background",
+            level: 0,
+            rect: artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 },
+            mapped: true,
+        })
+        assert state.views.len() == 0
+        assert state.layers.len() == 1
+        dispatch_json(mut state, client, "{\"type\":\"view.query\"}")
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1
+        assert lines[0].contains("artery.snapshot.complete")
+        assert !lines[0].contains("view.added")
+    }
+}
+
+test "background layer renders beneath windows and loses hit-test to views" {
+    let state = new_test_state()
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 9002,
+        output_name: "HEADLESS-1",
+        namespace_name: "wallpaper",
+        level: 0,
+        rect: artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 },
+        mapped: true,
+    })
+    let win_rect = artery.state.views.Rect { x: 100, y: 100, width: 600, height: 400 }
+    let vid = add_placed_view(mut state, 500, "foot", "Terminal", win_rect, false)
+
+    let frames = state.compose_outputs(1000)
+    assert frames.len() == 1
+    let bg_idx = frame_band_index(frames[0], .LayerBackground)
+    let win_idx = frame_band_index(frames[0], .WindowSurface)
+    assert bg_idx is .Some(_)
+    assert win_idx is .Some(_)
+    if bg_idx is .Some(bi) {
+        if win_idx is .Some(wi) {
+            assert bi < wi
+        }
+    }
+
+    // Inside window hits View; outside hits Background layer.
+    let hit_win = artery.state.capture.surface_under(
+        200.0, 200.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit_win.kind == .View && hit_win.id == vid.to_u64()
+
+    let hit_bg = artery.state.capture.surface_under(
+        1500.0, 900.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit_bg.kind == .LayerBackground && hit_bg.id == 9002
+}
+
+test "background-terminal CLI flag parses with optional command without failing" {
+    let opts_bare = artery.parse_launch_options(["--headless", "--background-terminal"])
+    assert opts_bare is .Ok(_)
+    let opts_cmd = artery.parse_launch_options(["--headless", "--background-terminal", "foot"])
+    assert opts_cmd is .Ok(_)
+}
+
+test "background layers stay isolated per output on multi-monitor hotplug" {
+    let state = new_test_state()
+    artery.handlers.policy.on_output_hotplug(
+        mut state,
+        .Some(artery.state.outputs.OutputInfo { name: "DP-2", width: 2560, height: 1440, x: 1920, y: 0 }),
+        .None,
+    )
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 9010,
+        output_name: "HEADLESS-1",
+        namespace_name: "wallpaper",
+        level: 0,
+        rect: artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 },
+        mapped: true,
+    })
+    artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+        surface_id: 9011,
+        output_name: "DP-2",
+        namespace_name: "wallpaper",
+        level: 0,
+        rect: artery.state.views.Rect { x: 1920, y: 0, width: 2560, height: 1440 },
+        mapped: true,
+    })
+    let frames = state.compose_outputs(2000)
+    assert frames.len() == 2
+    assert frame_has_band(frames[0], .LayerBackground)
+    assert frame_has_band(frames[1], .LayerBackground)
+    assert state.views.len() == 0
+}

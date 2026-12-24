@@ -1,0 +1,147 @@
+namespace vein.dmabuf
+
+/// 16-byte entry matching zwp_linux_dmabuf_feedback_v1 format table ABI:
+/// u32 format, u32 padding, u64 modifier (little-endian).
+@derive(Copy, Eq, Show)
+pub struct FormatTableEntry {
+    pub fourcc: u32
+    pub modifier: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrancheKind {
+    NativeScanout
+    NativeSampling
+    PortableCopy
+}
+
+pub struct FeedbackTranche {
+    pub kind: TrancheKind
+    pub target_device: u64
+    pub flags: u32
+    pub indices: Vec<u16>
+}
+
+pub fn FeedbackTranche.new(kind: TrancheKind, target_device: u64, flags: u32, indices: Vec<u16>) -> FeedbackTranche {
+    FeedbackTranche { kind, target_device, flags, indices: indices.clone() }
+}
+
+pub fn FeedbackTranche.encode_indices_le(t: FeedbackTranche) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(t.indices.len() * 2u64)
+    for idx in t.indices {
+        out.push_u16_le(idx)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// v4/v5 zwp_linux_dmabuf_feedback_v1 payload builder.
+pub struct DmabufFeedback {
+    pub main_device: u64
+    pub table: Vec<FormatTableEntry>
+    pub tranches: Vec<FeedbackTranche>
+}
+
+pub fn DmabufFeedback.build_default(main_device: u64, formats: [FormatModifier]) -> DmabufFeedback {
+    let table: Vec<FormatTableEntry> = []
+    let all_indices: Vec<u16> = []
+    let linear_indices: Vec<u16> = []
+    for i in 0..formats.len() {
+        let fm = formats[i]
+        table.push(FormatTableEntry { fourcc: fm.fourcc, modifier: fm.modifier })
+        let idx = i.to_u16()
+        all_indices.push(idx)
+        if fm.modifier == MOD_LINEAR {
+            linear_indices.push(idx)
+        }
+    }
+
+    let tranches: Vec<FeedbackTranche> = []
+    if !all_indices.is_empty() {
+        tranches.push(FeedbackTranche.new(
+            .NativeScanout,
+            main_device,
+            vein.proto.ENUM_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+            all_indices.clone(),
+        ))
+        tranches.push(FeedbackTranche.new(
+            .NativeSampling,
+            main_device,
+            vein.proto.ENUM_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING,
+            all_indices,
+        ))
+    }
+    if !linear_indices.is_empty() {
+        tranches.push(FeedbackTranche.new(
+            .PortableCopy,
+            main_device,
+            0u32,
+            linear_indices,
+        ))
+    }
+
+    DmabufFeedback {
+        main_device,
+        table: move table,
+        tranches: move tranches,
+    }
+}
+
+pub fn DmabufFeedback.encode_format_table(fb: DmabufFeedback) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(fb.table.len() * 16u64)
+    for entry in fb.table {
+        buf.push_u32_le(entry.fourcc)
+        buf.push_u32_le(0u32)
+        buf.push_u64_le(entry.modifier)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn DmabufFeedback.table_byte_len(fb: DmabufFeedback) -> u32 {
+    (fb.table.len() * 16u64).to_u32()
+}
+
+pub fn DmabufFeedback.encode_dev_t(dev: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_u64_le(dev)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Emit zwp_linux_dmabuf_feedback_v1 events (format_table, main_device, tranches, done).
+pub fn DmabufFeedback.send_to(fb: DmabufFeedback, feedback_obj_id: u64, table_fd: i32) needs { vein.VeinSys } {
+    let tbl_size = fb.table_byte_len()
+    let ft_args: [vein.wl.RawArg; 2] = [
+        vein.wl.RawArg.fd(table_fd),
+        vein.wl.RawArg.uint(tbl_size),
+    ]
+    vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_FORMAT_TABLE, ft_args, [])
+
+    let main_dev_bytes = DmabufFeedback.encode_dev_t(fb.main_device)
+    let md_arg = vein.wl.RawArg.empty()
+    md_arg.kind = vein.wl.ARG_ARRAY
+    md_arg.offset = 0u32
+    md_arg.len = main_dev_bytes.len().to_u32()
+    vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_MAIN_DEVICE, [md_arg], main_dev_bytes.view_of())
+
+    for tranche in fb.tranches {
+        let dev_bytes = DmabufFeedback.encode_dev_t(tranche.target_device)
+        let td_arg = vein.wl.RawArg.empty()
+        td_arg.kind = vein.wl.ARG_ARRAY
+        td_arg.offset = 0u32
+        td_arg.len = dev_bytes.len().to_u32()
+        vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_TARGET_DEVICE, [td_arg], dev_bytes.view_of())
+
+        let fl_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.uint(tranche.flags)]
+        vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS, fl_args, [])
+
+        let idx_bytes = tranche.encode_indices_le()
+        let ix_arg = vein.wl.RawArg.empty()
+        ix_arg.kind = vein.wl.ARG_ARRAY
+        ix_arg.offset = 0u32
+        ix_arg.len = idx_bytes.len().to_u32()
+        vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FORMATS, [ix_arg], idx_bytes.view_of())
+
+        vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_DONE, [], [])
+    }
+
+    vein.wl.post_event(feedback_obj_id, vein.proto.EV_ZWP_LINUX_DMABUF_FEEDBACK_V1_DONE, [], [])
+}

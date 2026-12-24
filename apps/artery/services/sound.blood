@@ -1,0 +1,230 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Notification sound playback over PipeWire, pure-Blood WAV decoder,
+/// optional libvorbisfile Ogg Vorbis decoder, LRU cache, and XDG sound theme lookup.
+namespace artery.services
+
+pub const MAX_SOUND_FILE_BYTES: u64 = 33_554_432
+pub const DECODED_BUDGET_BYTES: u64 = 67_108_864
+pub const MAX_DECODED_SAMPLES: u64 = DECODED_BUDGET_BYTES / 4
+pub const MAX_QUEUED_SOUNDS: u64 = 16
+pub const AUDIO_FORMAT_F32LE: i32 = 0
+pub const AUDIO_FORMAT_S16LE: i32 = 1
+
+@derive(Eq)
+pub enum SoundSpec {
+    File(str)
+    Name(str)
+}
+
+pub fn SoundSpec.from_config(file: Option<str>, name: Option<str>) -> Option<SoundSpec> {
+    if file is .Some(f) && !f.is_empty() {
+        return .Some(.File(f.clone()))
+    }
+    if name is .Some(n) && !n.is_empty() {
+        return .Some(.Name(n.clone()))
+    }
+    .None
+}
+
+/// Refuse pseudo-filesystem paths (`/proc`, `/sys`, `/dev`) for untrusted bus hints.
+pub fn in_pseudo_filesystem(path: str) -> bool {
+    path == "/proc" || path.starts_with("/proc/")
+        || path == "/sys" || path.starts_with("/sys/")
+        || path == "/dev" || path.starts_with("/dev/")
+}
+
+/// Interleaved float32 PCM buffer ready for PipeWire playback.
+pub struct PcmAudio {
+    pub rate: u32
+    pub channels: u32
+    pub samples: Vec<f32>
+}
+
+pub fn PcmAudio.byte_len(p: PcmAudio) -> u64 {
+    p.samples.len() * 4
+}
+pub struct SoundError {
+    pub message: str
+}
+
+/// Read little-endian unsigned integers safely.
+priv fn rd_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn rd_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+/// Pure-Blood RIFF/WAVE decoder supporting PCM 8/16/24/32-bit int and 32-bit IEEE float.
+pub fn decode_wav(bytes: [u8], max_samples: u64) -> PcmAudio fails { SoundError } {
+    if bytes.len() < 44 {
+        fail SoundError { message: "wav too short" }
+    }
+    if !bytes[0..4].eq(b"RIFF") || !bytes[8..12].eq(b"WAVE") {
+        fail SoundError { message: "not a RIFF WAVE file" }
+    }
+    let audio_format: u16 = 0
+    let channels: u32 = 0
+    let rate: u32 = 0
+    let bits: u16 = 0
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    let pos: u64 = 12
+    while pos + 8 <= bytes.len() {
+        let cid = bytes[pos..pos + 4]
+        let csize = rd_u32_le(bytes, pos + 4).to_u64()
+        let payload = pos + 8
+        if payload + csize > bytes.len() { break }
+        if cid.eq(b"fmt ") && csize >= 16 {
+            audio_format = rd_u16_le(bytes, payload)
+            channels = rd_u16_le(bytes, payload + 2).to_u32()
+            rate = rd_u32_le(bytes, payload + 4)
+            bits = rd_u16_le(bytes, payload + 14)
+        } else if cid.eq(b"data") {
+            data_start = payload
+            data_len = csize
+        }
+        let step = csize + (csize & 1)
+        pos = payload + step
+    }
+    if channels == 0 || rate == 0 || data_len == 0 {
+        fail SoundError { message: "missing wav fmt or data chunk" }
+    }
+    if audio_format != 1 && audio_format != 3 {
+        fail SoundError { message: "unsupported wav format tag" }
+    }
+    let bytes_per_sample = (bits / 8).to_u64()
+    if bytes_per_sample == 0 {
+        fail SoundError { message: "invalid wav bit depth" }
+    }
+    let total_samples = data_len / bytes_per_sample
+    if total_samples > max_samples {
+        fail SoundError { message: "wav exceeds decoded sample cap" }
+    }
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+    let i: u64 = 0
+    while i < total_samples {
+        let off = data_start + i * bytes_per_sample
+        let s: f32 = if audio_format == 3 && bits == 32 {
+            std.f32.from_bits(rd_u32_le(bytes, off))
+        } else if audio_format == 1 && bits == 8 {
+            (bytes[off].to_f32() - 128.0) / 128.0
+        } else if audio_format == 1 && bits == 16 {
+            let v = rd_u16_le(bytes, off).to_i16()
+            v.to_f32() / 32768.0
+        } else if audio_format == 1 && bits == 24 {
+            let raw = bytes[off].to_u32()
+                | (bytes[off + 1].to_u32() << 8)
+                | (bytes[off + 2].to_u32() << 16)
+            let signed = if (raw & 0x80_0000) != 0 { (raw | 0xff00_0000).to_i32() } else { raw.to_i32() }
+            signed.to_f32() / 8388608.0
+        } else if audio_format == 1 && bits == 32 {
+            rd_u32_le(bytes, off).to_i32().to_f32() / 2147483648.0
+        } else {
+            fail SoundError { message: "unsupported wav bit depth" }
+        }
+        samples.push(s)
+        i += 1
+    }
+    PcmAudio { rate, channels, samples }
+}
+
+/// Convert interleaved f32 PCM into little-endian bytes for PipeWire F32LE playback.
+pub fn pcm_f32_to_le_bytes(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 4)
+    for s in samples {
+        out.push_u32_le(s.to_bits())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Bounded LRU cache of decoded notification sounds.
+pub struct SoundCache {
+    pub entries: Map<str, PcmAudio>
+    pub order: Vec<str>
+    pub bytes: u64
+    pub budget: u64
+}
+
+pub fn SoundCache.new(budget: u64) -> SoundCache {
+    SoundCache {
+        entries: Map.new(),
+        order: [],
+        bytes: 0,
+        budget,
+    }
+}
+
+pub fn SoundCache.get(mut c: SoundCache, path: str) -> Option<PcmAudio> {
+    let found = c.entries.get_cloned(path)
+    if found is .Some(_) {
+        c.order.retain { k => k != path }
+        c.order.push(path.clone())
+    }
+    found
+}
+
+pub fn SoundCache.insert(mut c: SoundCache, path: str, pcm: PcmAudio) {
+    let cost = pcm.byte_len()
+    while c.bytes + cost > c.budget && !c.order.is_empty() {
+        let oldest = c.order[0].clone()
+        let _ = try { let _r = c.order.remove(0)?; } catch { std.NotFound { .. } => {} }
+        if c.entries.remove(oldest) is .Some(gone) {
+            c.bytes = if c.bytes >= gone.byte_len() { c.bytes - gone.byte_len() } else { 0 }
+        }
+    }
+    if c.entries.remove(path) is .Some(prev) {
+        c.bytes = if c.bytes >= prev.byte_len() { c.bytes - prev.byte_len() } else { 0 }
+        c.order.retain { k => k != path }
+    }
+    c.entries.insert(path.clone(), pcm.clone())
+    c.order.push(path.clone())
+    c.bytes += cost
+}
+
+/// Validate that a XDG sound theme name has no path separators.
+pub fn safe_sound_name(name: str) -> bool {
+    !name.is_empty()
+        && !name.contains("/")
+        && !name.contains("\\")
+        && name != "."
+        && name != ".."
+}
+
+/// Resolve a freedesktop sound-name across XDG data dirs and extensions (`oga`, `ogg`, `wav`).
+pub fn find_sound_in(dirs: [str], theme: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !safe_sound_name(name) { return .None }
+    let profiles: [str; 2] = ["stereo", ""]
+    let exts: [str; 3] = ["oga", "ogg", "wav"]
+    for base in dirs {
+        for t in [theme.clone(), "freedesktop"] {
+            if !safe_sound_name(t) { continue }
+            let tdir = std.path.join(base, t)
+            for p in profiles {
+                let sdir = if p.is_empty() { tdir.clone() } else { std.path.join(tdir, p) }
+                for ext in exts {
+                    let cand = std.path.join(sdir, "$name.$ext")
+                    if (try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }) {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Play decoded PCM through PipeWire with MEDIA_ROLE="Notification".
+pub fn play_pcm(pcm: PcmAudio) -> bool needs { ArteryPwSys } {
+    let raw = pcm_f32_to_le_bytes(pcm.samples.view_of())
+    let h = ArteryPwSys.audio_open(pcm.rate, pcm.channels, AUDIO_FORMAT_F32LE)
+    if h.is_null() { return false }
+    let written = ArteryPwSys.audio_write(h, raw.view_of(), std.ffi.CSize.from_u64(raw.len()))
+    let _ = ArteryPwSys.audio_drain(h)
+    ArteryPwSys.audio_destroy(h)
+    written >= 0
+}

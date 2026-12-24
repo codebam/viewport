@@ -1,0 +1,78 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.hyprcursor
+
+/// Parsed hyprcursor shape metadata (frames extracted via `pkg/zip` + `pkg/image`).
+pub struct CursorShapeMeta {
+    pub name: str
+    pub nominal_size: u32 = 24
+    pub hotspot_x: i32 = 0
+    pub hotspot_y: i32 = 0
+    pub frame_count: u32 = 1
+    pub delay_ms: u32 = 0
+}
+
+/// Resolved hyprcursor theme directory descriptor.
+pub struct HyprcursorTheme {
+    pub name: str
+    pub root_dir: str
+    pub shapes: Map<str, CursorShapeMeta> = Map.new()
+}
+
+pub fn HyprcursorTheme.new(name: str, root_dir: str) -> HyprcursorTheme {
+    HyprcursorTheme { name: name.clone(), root_dir: root_dir.clone() }
+}
+
+/// Discover a hyprcursor theme directory across `$XDG_DATA_HOME/icons` and `/usr/share/icons`.
+pub fn find_theme_dir(theme_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if theme_name.is_empty() {
+        return .None
+    }
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) {
+        if !d.is_empty() {
+            candidates.push(std.path.join(std.path.join(d, "icons"), theme_name))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() {
+            candidates.push(std.path.join(std.path.join(h, ".local/share/icons"), theme_name))
+        }
+    }
+    candidates.push(std.path.join("/usr/share/icons", theme_name))
+    for i in 0..candidates.len() {
+        let dir = candidates[i].clone()
+        let manifest = std.path.join(dir, "manifest.hl")
+        if (try { std.sys.Fs.exists(manifest)? } catch { std.sys.IoError { .. } => false }) {
+            return .Some(dir)
+        }
+    }
+    .None
+}
+
+/// Parse simple `key = value` lines from a hyprcursor `meta.hl` file.
+pub fn parse_meta_hl(shape_name: str, text: str) -> CursorShapeMeta {
+    let meta: CursorShapeMeta = CursorShapeMeta { name: shape_name.clone() }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq = line.find("=") catch { NotFound => continue }
+        let key = line[0..eq].trim()
+        let val = line[eq + 1..].trim()
+        match key {
+            "hotspot_x" => {
+                if (try { Result<f64, ()>.Ok(std.num.parse_f64(val)?) } catch { std.Malformed { .. } => Result<f64, ()>.Err(()) }) is .Ok(v) { meta.hotspot_x = v.round().to_i32() }
+            }
+            "hotspot_y" => {
+                if (try { Result<f64, ()>.Ok(std.num.parse_f64(val)?) } catch { std.Malformed { .. } => Result<f64, ()>.Err(()) }) is .Ok(v) { meta.hotspot_y = v.round().to_i32() }
+            }
+            "nominal_size" => {
+                if (try { Result<u64, ()>.Ok(std.num.parse_u64(val)?) } catch { _ => Result<u64, ()>.Err(()) }) is .Ok(v) { meta.nominal_size = v.to_u32() }
+            }
+            _ => {}
+        }
+    }
+    meta
+}

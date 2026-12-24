@@ -1,0 +1,72 @@
+namespace vein
+
+test "c abi probe links linux desktop stack" {
+    provide { VeinSys } {
+        assert VeinSys.probe_abi() == 1u64
+    }
+}
+
+test "wayland socketpair batched new_id, global filter, title string, and destructor" {
+    provide { VeinSys } {
+        let disp = wl.Display.create()?
+        let _g_comp = disp.add_global(proto.IFACE_WL_COMPOSITOR, 6u32, wl.CAP_DEFAULT, wl.CAP_SANDBOXED)
+        let _g_wm = disp.add_global(proto.IFACE_XDG_WM_BASE, 6u32, wl.CAP_DEFAULT, 0u32)
+        // XWayland-only global hidden from regular CAP_DEFAULT clients
+        let _g_xw = disp.add_global(proto.IFACE_XWAYLAND_SHELL_V1, 1u32, wl.CAP_XWAYLAND, 0u32)
+
+        assert VeinSys.test_socketpair_client_run(disp.handle, wl.CAP_DEFAULT) == 0i32
+        let events = disp.drain_events()
+
+        let saw_bind_comp = false
+        let saw_bind_wm = false
+        let saw_create_surf = false
+        let saw_get_xdg_surf = false
+        let saw_get_toplevel = false
+        let saw_set_title = false
+        let saw_commit = false
+        let saw_toplevel_destroy = false
+        let saw_disconnect = false
+
+        for ev in events {
+            let r = ev.raw
+            if r.kind == wl.EV_GLOBAL_BIND {
+                if r.iface_idx == proto.IFACE_WL_COMPOSITOR { saw_bind_comp = true }
+                if r.iface_idx == proto.IFACE_XDG_WM_BASE { saw_bind_wm = true }
+                assert r.iface_idx != proto.IFACE_XWAYLAND_SHELL_V1
+            } else if r.kind == wl.EV_REQUEST {
+                if r.iface_idx == proto.IFACE_WL_COMPOSITOR && r.opcode == proto.REQ_WL_COMPOSITOR_CREATE_SURFACE {
+                    saw_create_surf = true
+                    assert r.new_obj_id != 0u64
+                } else if r.iface_idx == proto.IFACE_XDG_WM_BASE && r.opcode == proto.REQ_XDG_WM_BASE_GET_XDG_SURFACE {
+                    saw_get_xdg_surf = true
+                    assert r.new_obj_id != 0u64
+                    assert r.args[1].obj_id != 0u64
+                } else if r.iface_idx == proto.IFACE_XDG_SURFACE && r.opcode == proto.REQ_XDG_SURFACE_GET_TOPLEVEL {
+                    saw_get_toplevel = true
+                    assert r.new_obj_id != 0u64
+                } else if r.iface_idx == proto.IFACE_XDG_TOPLEVEL && r.opcode == proto.REQ_XDG_TOPLEVEL_SET_TITLE {
+                    saw_set_title = true
+                    assert ev.arg_str(0u64) == "hello vein"
+                } else if r.iface_idx == proto.IFACE_WL_SURFACE && r.opcode == proto.REQ_WL_SURFACE_COMMIT {
+                    saw_commit = true
+                } else if r.iface_idx == proto.IFACE_XDG_TOPLEVEL && r.opcode == proto.REQ_XDG_TOPLEVEL_DESTROY {
+                    saw_toplevel_destroy = true
+                }
+            } else if r.kind == wl.EV_CLIENT_DISCONNECT {
+                saw_disconnect = true
+            }
+        }
+
+        assert saw_bind_comp
+        assert saw_bind_wm
+        assert saw_create_surf
+        assert saw_get_xdg_surf
+        assert saw_get_toplevel
+        assert saw_set_title
+        assert saw_commit
+        assert saw_toplevel_destroy
+        assert saw_disconnect
+
+        disp.destroy()
+    }
+}

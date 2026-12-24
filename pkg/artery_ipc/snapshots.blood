@@ -1,0 +1,3065 @@
+/// SPDX-License-Identifier: MIT
+/// Snapshot, status, output, and config payload types carried on outbound
+/// `Event`s, plus shared JSON DOM/redaction helpers for `artery_ipc`.
+/// Ports `crates/viewport-ipc/src/event/snapshots.rs` and
+/// `crates/viewport-ipc/src/event/config.rs`.
+namespace artery_ipc
+
+/// Shared private-payload JSON key list used for redacting `Event`,
+/// `AiUsage`, and `Notification` debug output.
+pub const PRIVATE_PAYLOADS: [str; 13] = [
+    "text",
+    "summary",
+    "body",
+    "url",
+    "code",
+    "message",
+    "primary",
+    "secondary",
+    "remaining",
+    "primary_seconds",
+    "secondary_seconds",
+    "primary_reset",
+    "secondary_reset",
+]
+
+priv fn key_in_list(key: str, list: [str]) -> bool {
+    for k in list {
+        if key == k { return true }
+    }
+    false
+}
+
+/// Replaces every member whose key appears in `secrets` with `"<secret>"`
+/// recursively through objects and arrays.
+pub fn redact_secrets_value(v: std.json.Value, secrets: [str]) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            let b: std.json.ObjectBuilder = std.json.object()
+            for i in 0..n {
+                let k: str = ks[i].clone()
+                if key_in_list(k, secrets) {
+                    b.push(k, .Str { value: "<secret>" })
+                } else {
+                    b.push(k, redact_secrets_value(vs[i].clone(), secrets))
+                }
+            }
+            b.finish()
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                out.push(redact_secrets_value(s[i].clone(), secrets))
+            }
+            .List { items: out }
+        },
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => .Number { value: value.clone() },
+        .Str { value } => .Str { value: value.clone() },
+    }
+}
+
+/// Returns the last value for `key` in a `std.json.Value.Object`, or `.None`.
+pub fn j_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            loop (i: u64 = n) {
+                if i == 0 { break .None }
+                if ks[i - 1] == key { break .Some(vs[i - 1].clone()) }
+                continue(i - 1)
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Returns true iff `obj` is an object containing `key`.
+pub fn j_has(obj: std.json.Value, key: str) -> bool {
+    j_get(obj, key).is_some()
+}
+
+/// Returns true iff `obj` is an object with any duplicate key.
+pub fn j_has_duplicate_key(obj: std.json.Value) -> bool {
+    match obj {
+        .Object { keys, .. } => {
+            let ks: [str] = keys.slice(0, keys.len())
+            let seen: Set<str> = Set.new<str>()
+            for i in 0..ks.len() {
+                if seen.contains(ks[i]) { return true }
+                let _ = seen.insert(ks[i].clone())
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn j_expect_str(v: std.json.Value, ctx: str) -> Result<str, str> {
+    match v {
+        .Str { value } => .Ok(value.clone()),
+        _ => .Err("invalid type: expected string for '${ctx}'"),
+    }
+}
+
+pub fn j_expect_bool(v: std.json.Value, ctx: str) -> Result<bool, str> {
+    match v {
+        .Bool { value } => .Ok(value),
+        _ => .Err("invalid type: expected boolean for '${ctx}'"),
+    }
+}
+
+pub fn j_num_i64(v: std.json.Value, ctx: str) -> Result<i64, str> {
+    match v {
+        .Number { value } => match v.as_i64() {
+            .Some(n) => .Ok(n),
+            .None => .Err("invalid value: ${value.text} is not a valid i64 for '${ctx}'"),
+        },
+        .Str { value } => .Err("invalid type: string \"${value}\", expected i64 for '${ctx}'"),
+        _ => .Err("invalid type: expected i64 for '${ctx}'"),
+    }
+}
+
+pub fn j_num_u64(v: std.json.Value, ctx: str) -> Result<u64, str> {
+    match v {
+        .Number { value } => match v.as_u64() {
+            .Some(n) => .Ok(n),
+            .None => .Err("invalid value: ${value.text} is not a valid u64 for '${ctx}'"),
+        },
+        .Str { value } => .Err("invalid type: string \"${value}\", expected u64 for '${ctx}'"),
+        _ => .Err("invalid type: expected u64 for '${ctx}'"),
+    }
+}
+
+pub fn j_num_i32(v: std.json.Value, ctx: str) -> Result<i32, str> {
+    let n: i64 = match j_num_i64(v, ctx) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
+        return .Err("invalid value: ${n} out of i32 range for '${ctx}'")
+    }
+    .Ok(n.to_i32())
+}
+
+pub fn j_num_u32(v: std.json.Value, ctx: str) -> Result<u32, str> {
+    let n: i64 = match j_num_i64(v, ctx) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if n < 0 || n > std.u32.MAX.to_i64() {
+        return .Err("invalid value: ${n} out of u32 range for '${ctx}'")
+    }
+    .Ok(n.to_u32())
+}
+
+pub fn j_num_u16(v: std.json.Value, ctx: str) -> Result<u16, str> {
+    let n: i64 = match j_num_i64(v, ctx) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if n < 0 || n > std.u16.MAX.to_i64() {
+        return .Err("invalid value: ${n} out of u16 range for '${ctx}'")
+    }
+    .Ok(n.to_u16())
+}
+
+pub fn j_num_i16(v: std.json.Value, ctx: str) -> Result<i16, str> {
+    let n: i64 = match j_num_i64(v, ctx) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if n < std.i16.MIN.to_i64() || n > std.i16.MAX.to_i64() {
+        return .Err("invalid value: ${n} out of i16 range for '${ctx}'")
+    }
+    .Ok(n.to_i16())
+}
+
+pub fn j_num_u8(v: std.json.Value, ctx: str) -> Result<u8, str> {
+    let n: i64 = match j_num_i64(v, ctx) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if n < 0 || n > std.u8.MAX.to_i64() {
+        return .Err("invalid value: ${n} out of u8 range for '${ctx}'")
+    }
+    .Ok(n.to_u8())
+}
+
+pub fn j_num_f64(v: std.json.Value, ctx: str) -> Result<f64, str> {
+    match v {
+        .Number { value } => match v.as_f64() {
+            .Some(f) => .Ok(f),
+            .None => .Err("invalid value: ${value.text} is not a valid f64 for '${ctx}'"),
+        },
+        .Str { value } => .Err("invalid type: string \"${value}\", expected f64 for '${ctx}'"),
+        _ => .Err("invalid type: expected f64 for '${ctx}'"),
+    }
+}
+
+pub fn j_req_str(obj: std.json.Value, field: str) -> Result<str, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_expect_str(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_str(obj: std.json.Value, field: str) -> Result<Option<str>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_expect_str(v, field) { .Ok(s) => .Ok(.Some(s)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_opt_str_no_null(obj: std.json.Value, field: str) -> Result<Option<str>, str> {
+    match j_get(obj, field) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Err("invalid type: null, expected string for '${field}'"),
+        .Some(v) => match j_expect_str(v, field) { .Ok(s) => .Ok(.Some(s)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_def_str(obj: std.json.Value, field: str, fb: str) -> Result<str, str> {
+    match j_get(obj, field) {
+        .None => .Ok(fb.clone()),
+        .Some(v) => j_expect_str(v, field),
+    }
+}
+
+pub fn j_req_bool(obj: std.json.Value, field: str) -> Result<bool, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_expect_bool(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_bool(obj: std.json.Value, field: str) -> Result<Option<bool>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_expect_bool(v, field) { .Ok(b) => .Ok(.Some(b)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_def_bool(obj: std.json.Value, field: str, fb: bool) -> Result<bool, str> {
+    match j_get(obj, field) {
+        .None => .Ok(fb),
+        .Some(v) => j_expect_bool(v, field),
+    }
+}
+
+pub fn j_req_i32(obj: std.json.Value, field: str) -> Result<i32, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_num_i32(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_i32(obj: std.json.Value, field: str) -> Result<Option<i32>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_i32(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_def_i32(obj: std.json.Value, field: str, fb: i32) -> Result<i32, str> {
+    match j_get(obj, field) {
+        .None => .Ok(fb),
+        .Some(v) => j_num_i32(v, field),
+    }
+}
+
+pub fn j_req_u32(obj: std.json.Value, field: str) -> Result<u32, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_num_u32(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_u32(obj: std.json.Value, field: str) -> Result<Option<u32>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_u32(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_opt_u32_no_null(obj: std.json.Value, field: str) -> Result<Option<u32>, str> {
+    match j_get(obj, field) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Err("invalid type: null, expected u32 for '${field}'"),
+        .Some(v) => match j_num_u32(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_def_u32(obj: std.json.Value, field: str, fb: u32) -> Result<u32, str> {
+    match j_get(obj, field) {
+        .None => .Ok(fb),
+        .Some(v) => j_num_u32(v, field),
+    }
+}
+
+pub fn j_opt_u8(obj: std.json.Value, field: str) -> Result<Option<u8>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_u8(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_opt_i16(obj: std.json.Value, field: str) -> Result<Option<i16>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_i16(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_req_i64(obj: std.json.Value, field: str) -> Result<i64, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_num_i64(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_i64(obj: std.json.Value, field: str) -> Result<Option<i64>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_i64(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_req_u64(obj: std.json.Value, field: str) -> Result<u64, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_num_u64(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_u64(obj: std.json.Value, field: str) -> Result<Option<u64>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_u64(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_def_u64(obj: std.json.Value, field: str, fb: u64) -> Result<u64, str> {
+    match j_get(obj, field) {
+        .None => .Ok(fb),
+        .Some(v) => j_num_u64(v, field),
+    }
+}
+
+pub fn j_req_f64(obj: std.json.Value, field: str) -> Result<f64, str> {
+    match j_get(obj, field) {
+        .Some(v) => j_num_f64(v, field),
+        .None => .Err("missing field `${field}`"),
+    }
+}
+
+pub fn j_opt_f64(obj: std.json.Value, field: str) -> Result<Option<f64>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match j_num_f64(v, field) { .Ok(x) => .Ok(.Some(x)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn j_def_f64(obj: std.json.Value, field: str, fb: f64) -> Result<f64, str> {
+    match j_get(obj, field) {
+        .None => .Ok(fb),
+        .Some(v) => j_num_f64(v, field),
+    }
+}
+
+/// Validates view id as `i64` in `0..=u32.MAX` (refuses negatives and wrapping).
+pub fn j_req_view_id(obj: std.json.Value) -> Result<u32, str> {
+    let raw_v: std.json.Value = match j_get(obj, "id") {
+        .Some(v) => v,
+        .None => return .Err("missing field `id`"),
+    }
+    let raw: i64 = match j_num_i64(raw_v, "id") {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    if raw < 0 || raw > std.u32.MAX.to_i64() {
+        return .Err("view id ${raw} is outside 0..=${std.u32.MAX}")
+    }
+    .Ok(raw.to_u32())
+}
+
+/// Decodes a wheel notch count clamped to `[-limit, limit]`.
+pub fn j_wheel_notches(obj: std.json.Value, field: str, limit: i32) -> Result<i32, str> {
+    match j_get(obj, field) {
+        .None => .Ok(0),
+        .Some(v) => match v {
+            .Number { value } => {
+                match v.as_i64() {
+                    .Some(raw) => {
+                        let lo: i64 = -limit.to_i64()
+                        let hi: i64 = limit.to_i64()
+                        let clamped: i64 = if raw < lo { lo } else if raw > hi { hi } else { raw }
+                        .Ok(clamped.to_i32())
+                    },
+                    .None => {
+                        // Wider than i64: clamp by leading sign.
+                        if value.text.starts_with("-") { .Ok(-limit) } else { .Ok(limit) }
+                    },
+                }
+            },
+            .Str { value } => .Err("invalid type: string \"${value}\", expected i32 for '${field}'"),
+            _ => .Err("invalid type: expected i32 for '${field}'"),
+        },
+    }
+}
+
+pub fn j_parse_box(v: std.json.Value) -> Result<Box, str> {
+    if !v.is_object() { return .Err("invalid type: expected Box object") }
+    let x: i32 = match j_req_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let y: i32 = match j_req_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let width: i32 = match j_req_i32(v, "width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let height: i32 = match j_req_i32(v, "height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    .Ok(Box { x, y, width, height })
+}
+
+pub fn j_parse_partial_box(v: std.json.Value) -> Result<PartialBox, str> {
+    if !v.is_object() { return .Err("invalid type: expected PartialBox object") }
+    let x: Option<i32> = match j_opt_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let y: Option<i32> = match j_opt_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let width: Option<i32> = match j_opt_i32(v, "width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let height: Option<i32> = match j_opt_i32(v, "height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    .Ok(PartialBox { x, y, width, height })
+}
+
+pub fn j_parse_str_vec(v: std.json.Value, ctx: str, max_len: u64) -> Result<Vec<str>, str> {
+    match v {
+        .List { items } => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let out: Vec<str> = []
+            for i in 0..s.len() {
+                if out.len() >= max_len {
+                    return .Err("more than ${max_len} ${ctx}")
+                }
+                let item: str = match j_expect_str(s[i].clone(), ctx) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                out.push(item)
+            }
+            .Ok(out)
+        },
+        _ => .Err("invalid type: expected array of strings for '${ctx}'"),
+    }
+}
+
+pub fn j_parse_u32_vec(v: std.json.Value, ctx: str) -> Result<Vec<u32>, str> {
+    match v {
+        .List { items } => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let out: Vec<u32> = []
+            for i in 0..s.len() {
+                let item: u32 = match j_num_u32(s[i].clone(), ctx) { .Ok(t) => t, .Err(e) => return .Err(e) }
+                out.push(item)
+            }
+            .Ok(out)
+        },
+        _ => .Err("invalid type: expected array of u32 for '${ctx}'"),
+    }
+}
+
+pub fn j_write_str_vec(mut w: std.json.Writer, name: str, items: Vec<str>) {
+    w.key(name)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+}
+
+pub fn j_write_u32_vec(mut w: std.json.Writer, name: str, items: Vec<u32>) {
+    w.key(name)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.u64(items[i].to_u64())
+    }
+    w.end_array()
+}
+
+pub fn j_write_opt_str(mut w: std.json.Writer, name: str, v: Option<str>) {
+    if v is .Some(s) { w.field_str(name, s) }
+}
+
+pub fn j_write_opt_bool(mut w: std.json.Writer, name: str, v: Option<bool>) {
+    if v is .Some(b) { w.field_bool(name, b) }
+}
+
+pub fn j_write_opt_i32(mut w: std.json.Writer, name: str, v: Option<i32>) {
+    if v is .Some(n) { w.field_i64(name, n.to_i64()) }
+}
+
+pub fn j_write_opt_i16(mut w: std.json.Writer, name: str, v: Option<i16>) {
+    if v is .Some(n) { w.field_i64(name, n.to_i64()) }
+}
+
+pub fn j_write_opt_i64(mut w: std.json.Writer, name: str, v: Option<i64>) {
+    if v is .Some(n) { w.field_i64(name, n) }
+}
+
+pub fn j_write_opt_u8(mut w: std.json.Writer, name: str, v: Option<u8>) {
+    if v is .Some(n) { w.field_u64(name, n.to_u64()) }
+}
+
+pub fn j_write_opt_u32(mut w: std.json.Writer, name: str, v: Option<u32>) {
+    if v is .Some(n) { w.field_u64(name, n.to_u64()) }
+}
+
+pub fn j_write_opt_u64(mut w: std.json.Writer, name: str, v: Option<u64>) {
+    if v is .Some(n) { w.field_u64(name, n) }
+}
+
+pub fn j_write_opt_f64(mut w: std.json.Writer, name: str, v: Option<f64>) {
+    if v is .Some(n) { w.field_f64(name, n) }
+}
+
+pub fn j_write_opt_val(mut w: std.json.Writer, name: str, v: Option<std.json.Value>) {
+    if v is .Some(val) {
+        w.key(name)
+        w.value(val)
+    }
+}
+
+pub fn j_write_opt_f64_4(mut w: std.json.Writer, name: str, v: Option<[f64; 4]>) {
+    if v is .Some(arr) {
+        w.key(name)
+        w.begin_array()
+        w.f64(arr[0])
+        w.f64(arr[1])
+        w.f64(arr[2])
+        w.f64(arr[3])
+        w.end_array()
+    }
+}
+
+pub fn j_opt_f64_4(obj: std.json.Value, field: str) -> Result<Option<[f64; 4]>, str> {
+    match j_get(obj, field) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(.List { items }) => {
+            if items.len() != 4 {
+                return .Err("invalid length for '${field}': expected 4 floats")
+            }
+            let s: [std.json.Value] = items.slice(0, 4)
+            let a0: f64 = match j_num_f64(s[0].clone(), field) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let a1: f64 = match j_num_f64(s[1].clone(), field) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let a2: f64 = match j_num_f64(s[2].clone(), field) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let a3: f64 = match j_num_f64(s[3].clone(), field) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(.Some([a0, a1, a2, a3]))
+        },
+        .Some(_) => .Err("invalid type: expected 4-element array for '${field}'"),
+    }
+}
+
+/// A touchpad gesture the compositor can route as one complete sequence.
+@derive(Copy, std.Eq, std.Show)
+pub enum GestureKind {
+    Swipe,
+    Pinch,
+}
+
+pub fn GestureKind.wire_name(k: GestureKind) -> str {
+    match k { .Swipe => "swipe", .Pinch => "pinch" }
+}
+
+pub fn GestureKind.from_wire_name(name: str) -> Option<GestureKind> {
+    if name == "swipe" { return .Some(.Swipe) }
+    if name == "pinch" { return .Some(.Pinch) }
+    .None
+}
+
+/// Where a user shell extension mounts in the desktop shell.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExtensionSlot {
+    BarLeft,
+    BarCenter,
+    BarRight,
+    Desktop,
+    Overlay,
+}
+
+pub fn ExtensionSlot.wire_name(s: ExtensionSlot) -> str {
+    match s {
+        .BarLeft => "bar-left",
+        .BarCenter => "bar-center",
+        .BarRight => "bar-right",
+        .Desktop => "desktop",
+        .Overlay => "overlay",
+    }
+}
+
+pub fn ExtensionSlot.from_wire_name(name: str) -> Option<ExtensionSlot> {
+    if name == "bar-left" { return .Some(.BarLeft) }
+    if name == "bar-center" { return .Some(.BarCenter) }
+    if name == "bar-right" { return .Some(.BarRight) }
+    if name == "desktop" { return .Some(.Desktop) }
+    if name == "overlay" { return .Some(.Overlay) }
+    .None
+}
+
+/// Transient feedback a shell should draw for a user-requested status change.
+@derive(Copy, std.Eq, std.Show)
+pub enum StatusOsd {
+    Volume,
+    Microphone,
+    Brightness,
+}
+
+pub fn StatusOsd.wire_name(o: StatusOsd) -> str {
+    match o {
+        .Volume => "volume",
+        .Microphone => "microphone",
+        .Brightness => "brightness",
+    }
+}
+
+pub fn StatusOsd.from_wire_name(name: str) -> Option<StatusOsd> {
+    if name == "volume" { return .Some(.Volume) }
+    if name == "microphone" { return .Some(.Microphone) }
+    if name == "brightness" { return .Some(.Brightness) }
+    .None
+}
+
+/// Whether a physical head owns a desktop, supplies mirrors, or mirrors another.
+@derive(Copy, std.Eq, std.Show)
+pub enum OutputRole {
+    Desktop,
+    MirrorSource,
+    MirrorSink,
+}
+
+pub fn OutputRole.default() -> OutputRole { .Desktop }
+
+pub fn OutputRole.wire_name(r: OutputRole) -> str {
+    match r {
+        .Desktop => "desktop",
+        .MirrorSource => "mirror-source",
+        .MirrorSink => "mirror-sink",
+    }
+}
+
+pub fn OutputRole.from_wire_name(name: str) -> Option<OutputRole> {
+    if name == "desktop" { return .Some(.Desktop) }
+    if name == "mirror-source" { return .Some(.MirrorSource) }
+    if name == "mirror-sink" { return .Some(.MirrorSink) }
+    .None
+}
+
+/// Variable-refresh policy requested for an output.
+@derive(Copy, std.Eq, std.Show)
+pub enum VrrMode {
+    Off,
+    Always,
+    Fullscreen,
+    GameOrVideo,
+}
+
+pub fn VrrMode.default() -> VrrMode { .Off }
+
+pub fn VrrMode.wire_name(m: VrrMode) -> str {
+    match m {
+        .Off => "off",
+        .Always => "always",
+        .Fullscreen => "fullscreen",
+        .GameOrVideo => "game-or-video",
+    }
+}
+
+pub fn VrrMode.from_wire_name(name: str) -> Option<VrrMode> {
+    if name == "off" { return .Some(.Off) }
+    if name == "always" { return .Some(.Always) }
+    if name == "fullscreen" { return .Some(.Fullscreen) }
+    if name == "game-or-video" { return .Some(.GameOrVideo) }
+    .None
+}
+
+/// One display mode (`refresh` is in mHz, matching the kernel).
+@derive(Copy, std.Eq, std.Show)
+pub struct Mode {
+    pub width: i32,
+    pub height: i32,
+    pub refresh: i32,
+    pub preferred: bool,
+    pub current: bool,
+}
+
+pub fn Mode.write_json(m: Mode, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("width", m.width.to_i64())
+    w.field_i64("height", m.height.to_i64())
+    w.field_i64("refresh", m.refresh.to_i64())
+    w.field_bool("preferred", m.preferred)
+    w.field_bool("current", m.current)
+    w.end_object()
+}
+
+pub fn Mode.from_json_value(v: std.json.Value) -> Result<Mode, str> {
+    if !v.is_object() { return .Err("expected Mode object") }
+    let width: i32 = match j_req_i32(v, "width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let height: i32 = match j_req_i32(v, "height") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let refresh: i32 = match j_req_i32(v, "refresh") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let preferred: bool = match j_req_bool(v, "preferred") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let current: bool = match j_req_bool(v, "current") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Mode { width, height, refresh, preferred, current })
+}
+
+/// Full output snapshot emitted in `output.layout`.
+@derive(std.Eq, std.Show)
+pub struct OutputInfo {
+    pub name: str,
+    pub make: str,
+    pub model: str,
+    pub serial: str,
+    pub physical_width_mm: Option<i32> = .None,
+    pub physical_height_mm: Option<i32> = .None,
+    pub enabled: bool,
+    pub role: OutputRole = .Desktop,
+    pub mirror_source: Option<str> = .None,
+    pub vrr: VrrMode = .Off,
+    pub vrr_effective: bool = false,
+    pub active: bool = false,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub usable_x: i32,
+    pub usable_y: i32,
+    pub usable_width: i32,
+    pub usable_height: i32,
+    pub hdr: bool,
+    pub hdr_capable: bool,
+    pub scale: f64,
+    pub transform: Transform,
+    pub modes: Vec<Mode>,
+}
+
+/// Convenience wrapper snapshot for `OutputInfo`.
+@derive(std.Eq, std.Show)
+pub struct OutputSnapshot {
+    pub info: OutputInfo,
+}
+
+pub fn OutputInfo.write_json(o: OutputInfo, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", o.name)
+    w.field_str("make", o.make)
+    w.field_str("model", o.model)
+    w.field_str("serial", o.serial)
+    j_write_opt_i32(mut w, "physical_width_mm", o.physical_width_mm)
+    j_write_opt_i32(mut w, "physical_height_mm", o.physical_height_mm)
+    w.field_bool("enabled", o.enabled)
+    w.field_str("role", o.role.wire_name())
+    j_write_opt_str(mut w, "mirror_source", o.mirror_source)
+    w.field_str("vrr", o.vrr.wire_name())
+    w.field_bool("vrr_effective", o.vrr_effective)
+    w.field_bool("active", o.active)
+    w.field_i64("x", o.x.to_i64())
+    w.field_i64("y", o.y.to_i64())
+    w.field_i64("width", o.width.to_i64())
+    w.field_i64("height", o.height.to_i64())
+    w.field_i64("usable_x", o.usable_x.to_i64())
+    w.field_i64("usable_y", o.usable_y.to_i64())
+    w.field_i64("usable_width", o.usable_width.to_i64())
+    w.field_i64("usable_height", o.usable_height.to_i64())
+    w.field_bool("hdr", o.hdr)
+    w.field_bool("hdr_capable", o.hdr_capable)
+    w.field_f64("scale", o.scale)
+    w.field_str("transform", o.transform.wire_name())
+    w.key("modes")
+    w.begin_array()
+    for i in 0..o.modes.len() {
+        o.modes[i].write_json(mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn OutputInfo.from_json_value(v: std.json.Value) -> Result<OutputInfo, str> {
+    if !v.is_object() { return .Err("expected OutputInfo object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let make: str = match j_req_str(v, "make") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let model: str = match j_req_str(v, "model") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let serial: str = match j_req_str(v, "serial") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let physical_width_mm: Option<i32> = match j_opt_i32(v, "physical_width_mm") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let physical_height_mm: Option<i32> = match j_opt_i32(v, "physical_height_mm") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let enabled: bool = match j_req_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let role_s: str = match j_def_str(v, "role", "desktop") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let role: OutputRole = match OutputRole.from_wire_name(role_s) {
+        .Some(r) => r,
+        .None => return .Err("unknown output role '${role_s}'"),
+    }
+    let mirror_source: Option<str> = match j_opt_str(v, "mirror_source") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let vrr_s: str = match j_def_str(v, "vrr", "off") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let vrr: VrrMode = match VrrMode.from_wire_name(vrr_s) {
+        .Some(r) => r,
+        .None => return .Err("unknown vrr mode '${vrr_s}'"),
+    }
+    let vrr_effective: bool = match j_def_bool(v, "vrr_effective", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let active: bool = match j_def_bool(v, "active", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let x: i32 = match j_req_i32(v, "x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let y: i32 = match j_req_i32(v, "y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let width: i32 = match j_req_i32(v, "width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let height: i32 = match j_req_i32(v, "height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let usable_x: i32 = match j_req_i32(v, "usable_x") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let usable_y: i32 = match j_req_i32(v, "usable_y") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let usable_width: i32 = match j_req_i32(v, "usable_width") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let usable_height: i32 = match j_req_i32(v, "usable_height") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let hdr: bool = match j_req_bool(v, "hdr") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let hdr_capable: bool = match j_req_bool(v, "hdr_capable") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let scale: f64 = match j_req_f64(v, "scale") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let tr_s: str = match j_req_str(v, "transform") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let transform: Transform = match Transform.from_wire_name(tr_s) {
+        .Some(t) => t,
+        .None => return .Err("unknown transform '${tr_s}'"),
+    }
+    let modes: Vec<Mode> = []
+    match j_get(v, "modes") {
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let m: Mode = match Mode.from_json_value(s[i].clone()) { .Ok(mm) => mm, .Err(e) => return .Err(e) }
+                modes.push(m)
+            }
+        },
+        _ => return .Err("missing field `modes`"),
+    }
+    .Ok(OutputInfo {
+        name, make, model, serial, physical_width_mm, physical_height_mm,
+        enabled, role, mirror_source, vrr, vrr_effective, active,
+        x, y, width, height, usable_x, usable_y, usable_width, usable_height,
+        hdr, hdr_capable, scale, transform, modes,
+    })
+}
+
+/// Normalized result from one AI provider's usage endpoint.
+@derive(std.Eq)
+pub struct AiUsage {
+    pub provider: str,
+    pub primary: Option<f64> = .None,
+    pub secondary: Option<f64> = .None,
+    pub remaining: Option<f64> = .None,
+    pub primary_seconds: Option<u64> = .None,
+    pub secondary_seconds: Option<u64> = .None,
+    pub primary_reset: Option<str> = .None,
+    pub secondary_reset: Option<str> = .None,
+}
+
+pub fn AiUsage.write_json(u: AiUsage, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("provider", u.provider)
+    j_write_opt_f64(mut w, "primary", u.primary)
+    j_write_opt_f64(mut w, "secondary", u.secondary)
+    j_write_opt_f64(mut w, "remaining", u.remaining)
+    j_write_opt_u64(mut w, "primary_seconds", u.primary_seconds)
+    j_write_opt_u64(mut w, "secondary_seconds", u.secondary_seconds)
+    j_write_opt_str(mut w, "primary_reset", u.primary_reset)
+    j_write_opt_str(mut w, "secondary_reset", u.secondary_reset)
+    w.end_object()
+}
+
+pub fn AiUsage.redacted_debug(u: AiUsage) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    u.write_json(mut w)
+    let raw: str = w.finish()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => std.json.Value.encode(redact_secrets_value(v, PRIVATE_PAYLOADS)),
+        .None => "<ai-usage>",
+    }
+}
+
+impl std.Show for AiUsage {
+    fn show(x: Self, mut s: str) {
+        s.push(x.redacted_debug())
+    }
+}
+
+pub fn AiUsage.from_json_value(v: std.json.Value) -> Result<AiUsage, str> {
+    if !v.is_object() { return .Err("expected AiUsage object") }
+    let provider: str = match j_req_str(v, "provider") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let primary: Option<f64> = match j_opt_f64(v, "primary") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let secondary: Option<f64> = match j_opt_f64(v, "secondary") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let remaining: Option<f64> = match j_opt_f64(v, "remaining") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let primary_seconds: Option<u64> = match j_opt_u64(v, "primary_seconds") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let secondary_seconds: Option<u64> = match j_opt_u64(v, "secondary_seconds") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let primary_reset: Option<str> = match j_opt_str(v, "primary_reset") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let secondary_reset: Option<str> = match j_opt_str(v, "secondary_reset") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(AiUsage {
+        provider, primary, secondary, remaining,
+        primary_seconds, secondary_seconds, primary_reset, secondary_reset,
+    })
+}
+
+/// One mount's usage, as `mounts` in a `status.update` sample.
+@derive(std.Eq, std.Show)
+pub struct MountUsage {
+    pub path: str,
+    pub free: f64,
+    pub total: f64,
+}
+
+pub fn MountUsage.write_json(m: MountUsage, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("path", m.path)
+    w.field_f64("free", m.free)
+    w.field_f64("total", m.total)
+    w.end_object()
+}
+
+pub fn MountUsage.from_json_value(v: std.json.Value) -> Result<MountUsage, str> {
+    if !v.is_object() { return .Err("expected MountUsage object") }
+    let path: str = match j_req_str(v, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let free: f64 = match j_req_f64(v, "free") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let total: f64 = match j_req_f64(v, "total") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(MountUsage { path, free, total })
+}
+
+/// One action button carried on a `Notification`.
+@derive(std.Eq, std.Show)
+pub struct NotificationAction {
+    pub key: str,
+    pub label: str,
+}
+
+pub fn NotificationAction.write_json(a: NotificationAction, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("key", a.key)
+    w.field_str("label", a.label)
+    w.end_object()
+}
+
+pub fn NotificationAction.from_json_value(v: std.json.Value) -> Result<NotificationAction, str> {
+    if !v.is_object() { return .Err("expected NotificationAction object") }
+    let key: str = match j_req_str(v, "key") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let label: str = match j_req_str(v, "label") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(NotificationAction { key, label })
+}
+
+/// Desktop notification payload; `Show` redacts `summary` and `body`.
+@derive(std.Eq)
+pub struct Notification {
+    pub id: u32,
+    pub app_name: str,
+    pub icon: str,
+    pub summary: str,
+    pub body: str,
+    pub urgency: u8,
+    pub timeout: i32,
+    pub actions: Vec<NotificationAction>,
+    pub at: u64 = 0,
+}
+
+pub fn Notification.write_json(n: Notification, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("id", n.id.to_u64())
+    w.field_str("app_name", n.app_name)
+    w.field_str("icon", n.icon)
+    w.field_str("summary", n.summary)
+    w.field_str("body", n.body)
+    w.field_u64("urgency", n.urgency.to_u64())
+    w.field_i64("timeout", n.timeout.to_i64())
+    w.key("actions")
+    w.begin_array()
+    for i in 0..n.actions.len() {
+        n.actions[i].write_json(mut w)
+    }
+    w.end_array()
+    w.field_u64("at", n.at)
+    w.end_object()
+}
+
+pub fn Notification.redacted_debug(n: Notification) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    n.write_json(mut w)
+    let raw: str = w.finish()
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(v) => std.json.Value.encode(redact_secrets_value(v, PRIVATE_PAYLOADS)),
+        .None => "<notification>",
+    }
+}
+
+impl std.Show for Notification {
+    fn show(x: Self, mut s: str) {
+        s.push(x.redacted_debug())
+    }
+}
+
+pub fn Notification.from_json_value(v: std.json.Value) -> Result<Notification, str> {
+    if !v.is_object() { return .Err("expected Notification object") }
+    let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let app_name: str = match j_req_str(v, "app_name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let icon: str = match j_req_str(v, "icon") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let summary: str = match j_req_str(v, "summary") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let body: str = match j_req_str(v, "body") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let urg_v: std.json.Value = match j_get(v, "urgency") { .Some(x) => x, .None => return .Err("missing field `urgency`") }
+    let urgency: u8 = match j_num_u8(urg_v, "urgency") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let timeout: i32 = match j_req_i32(v, "timeout") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let actions: Vec<NotificationAction> = []
+    match j_get(v, "actions") {
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let a: NotificationAction = match NotificationAction.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                actions.push(a)
+            }
+        },
+        _ => return .Err("missing field `actions`"),
+    }
+    let at: u64 = match j_def_u64(v, "at", 0) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Notification { id, app_name, icon, summary, body, urgency, timeout, actions, at })
+}
+
+/// One entry in the system tray.
+@derive(std.Eq, std.Show)
+pub struct TrayItem {
+    pub id: str,
+    pub title: str,
+    pub status: str,
+    pub icon: str = "",
+    pub tooltip: str = "",
+    pub is_menu: bool = false,
+    pub has_menu: bool = false,
+}
+
+pub fn TrayItem.write_json(t: TrayItem, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", t.id)
+    w.field_str("title", t.title)
+    w.field_str("status", t.status)
+    if !t.icon.is_empty() { w.field_str("icon", t.icon) }
+    if !t.tooltip.is_empty() { w.field_str("tooltip", t.tooltip) }
+    w.field_bool("is_menu", t.is_menu)
+    if t.has_menu { w.field_bool("has_menu", true) }
+    w.end_object()
+}
+
+pub fn TrayItem.from_json_value(v: std.json.Value) -> Result<TrayItem, str> {
+    if !v.is_object() { return .Err("expected TrayItem object") }
+    let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let title: str = match j_req_str(v, "title") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let status: str = match j_req_str(v, "status") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let icon: str = match j_def_str(v, "icon", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tooltip: str = match j_def_str(v, "tooltip", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let is_menu: bool = match j_def_bool(v, "is_menu", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let has_menu: bool = match j_def_bool(v, "has_menu", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(TrayItem { id, title, status, icon, tooltip, is_menu, has_menu })
+}
+
+/// One row of a tray item's menu.
+@derive(std.Eq, std.Show)
+pub struct TrayMenuItem {
+    pub id: i32,
+    pub label: str,
+    pub kind: str,
+    pub enabled: bool,
+    pub toggle: str = "",
+    pub checked: bool = false,
+    pub icon: str = "",
+    pub children: Vec<TrayMenuItem> = [],
+}
+
+pub fn TrayMenuItem.write_json(item: TrayMenuItem, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("id", item.id.to_i64())
+    w.field_str("label", item.label)
+    w.field_str("kind", item.kind)
+    w.field_bool("enabled", item.enabled)
+    if !item.toggle.is_empty() { w.field_str("toggle", item.toggle) }
+    if item.checked { w.field_bool("checked", true) }
+    if !item.icon.is_empty() { w.field_str("icon", item.icon) }
+    if !item.children.is_empty() {
+        w.key("children")
+        w.begin_array()
+        for i in 0..item.children.len() {
+            item.children[i].write_json(mut w)
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+pub fn TrayMenuItem.from_json_value(v: std.json.Value) -> Result<TrayMenuItem, str> {
+    if !v.is_object() { return .Err("expected TrayMenuItem object") }
+    let id: i32 = match j_req_i32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let label: str = match j_req_str(v, "label") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let kind: str = match j_req_str(v, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let enabled: bool = match j_req_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let toggle: str = match j_def_str(v, "toggle", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let checked: bool = match j_def_bool(v, "checked", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let icon: str = match j_def_str(v, "icon", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let children: Vec<TrayMenuItem> = []
+    match j_get(v, "children") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let ch: TrayMenuItem = match TrayMenuItem.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                children.push(ch)
+            }
+        },
+        _ => return .Err("invalid type for `children`"),
+    }
+    .Ok(TrayMenuItem { id, label, kind, enabled, toggle, checked, icon, children })
+}
+
+/// One clipboard history preview entry; `Show` redacts `text`.
+@derive(std.Eq)
+pub struct ClipboardEntry {
+    pub id: u32,
+    pub text: str,
+}
+
+impl std.Show for ClipboardEntry {
+    fn show(x: Self, mut s: str) {
+        s.push("ClipboardEntry { id: ${x.id}, text: \"<secret>\" }")
+    }
+}
+
+pub fn ClipboardEntry.write_json(e: ClipboardEntry, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("id", e.id.to_u64())
+    w.field_str("text", e.text)
+    w.end_object()
+}
+
+pub fn ClipboardEntry.from_json_value(v: std.json.Value) -> Result<ClipboardEntry, str> {
+    if !v.is_object() { return .Err("expected ClipboardEntry object") }
+    let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let text: str = match j_req_str(v, "text") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(ClipboardEntry { id, text })
+}
+
+/// One application the launcher can start.
+@derive(std.Eq, std.Show)
+pub struct LauncherApp {
+    pub id: u32,
+    pub name: str,
+    pub icon: str = "",
+    pub detail: str = "",
+}
+
+pub fn LauncherApp.write_json(a: LauncherApp, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("id", a.id.to_u64())
+    w.field_str("name", a.name)
+    if !a.icon.is_empty() { w.field_str("icon", a.icon) }
+    if !a.detail.is_empty() { w.field_str("detail", a.detail) }
+    w.end_object()
+}
+
+pub fn LauncherApp.from_json_value(v: std.json.Value) -> Result<LauncherApp, str> {
+    if !v.is_object() { return .Err("expected LauncherApp object") }
+    let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let icon: str = match j_def_str(v, "icon", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let detail: str = match j_def_str(v, "detail", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(LauncherApp { id, name, icon, detail })
+}
+
+/// Media player snapshot reported over MPRIS.
+@derive(std.Eq, std.Show)
+pub struct MprisPlayer {
+    pub id: str,
+    pub title: str,
+    pub artist: str,
+    pub album: str = "",
+    pub status: str,
+    pub art: str = "",
+    pub can_go_next: bool = false,
+    pub can_go_previous: bool = false,
+    pub can_pause: bool = false,
+    pub can_play: bool = false,
+}
+
+pub fn MprisPlayer.write_json(p: MprisPlayer, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("title", p.title)
+    w.field_str("artist", p.artist)
+    if !p.album.is_empty() { w.field_str("album", p.album) }
+    w.field_str("status", p.status)
+    if !p.art.is_empty() { w.field_str("art", p.art) }
+    w.field_bool("can_go_next", p.can_go_next)
+    w.field_bool("can_go_previous", p.can_go_previous)
+    w.field_bool("can_pause", p.can_pause)
+    w.field_bool("can_play", p.can_play)
+    w.end_object()
+}
+
+pub fn MprisPlayer.from_json_value(v: std.json.Value) -> Result<MprisPlayer, str> {
+    if !v.is_object() { return .Err("expected MprisPlayer object") }
+    let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let title: str = match j_req_str(v, "title") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let artist: str = match j_req_str(v, "artist") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let album: str = match j_def_str(v, "album", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let status: str = match j_req_str(v, "status") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let art: str = match j_def_str(v, "art", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let can_go_next: bool = match j_def_bool(v, "can_go_next", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let can_go_previous: bool = match j_def_bool(v, "can_go_previous", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let can_pause: bool = match j_def_bool(v, "can_pause", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let can_play: bool = match j_def_bool(v, "can_play", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(MprisPlayer { id, title, artist, album, status, art, can_go_next, can_go_previous, can_pause, can_play })
+}
+
+/// One battery reported by UPower.
+@derive(std.Eq, std.Show)
+pub struct PowerBattery {
+    pub percentage: f64,
+    pub state: str,
+    pub time_to_empty: Option<i64> = .None,
+    pub time_to_full: Option<i64> = .None,
+}
+
+pub fn PowerBattery.write_json(b: PowerBattery, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f64("percentage", b.percentage)
+    w.field_str("state", b.state)
+    j_write_opt_i64(mut w, "time_to_empty", b.time_to_empty)
+    j_write_opt_i64(mut w, "time_to_full", b.time_to_full)
+    w.end_object()
+}
+
+pub fn PowerBattery.from_json_value(v: std.json.Value) -> Result<PowerBattery, str> {
+    if !v.is_object() { return .Err("expected PowerBattery object") }
+    let percentage: f64 = match j_req_f64(v, "percentage") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let state: str = match j_req_str(v, "state") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let time_to_empty: Option<i64> = match j_opt_i64(v, "time_to_empty") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let time_to_full: Option<i64> = match j_opt_i64(v, "time_to_full") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(PowerBattery { percentage, state, time_to_empty, time_to_full })
+}
+
+/// Battery, lid, and power-profile snapshot.
+@derive(std.Eq, std.Show)
+pub struct PowerSnapshot {
+    pub batteries: Vec<PowerBattery> = [],
+    pub on_battery: bool = false,
+    pub lid_closed: bool = false,
+    pub profile: Option<str> = .None,
+    pub profiles: Vec<str> = [],
+}
+
+pub fn PowerSnapshot.default() -> PowerSnapshot {
+    PowerSnapshot { batteries: [], on_battery: false, lid_closed: false, profile: .None, profiles: [] }
+}
+
+pub fn PowerSnapshot.write_fields(p: PowerSnapshot, mut w: std.json.Writer) {
+    if !p.batteries.is_empty() {
+        w.key("batteries")
+        w.begin_array()
+        for i in 0..p.batteries.len() { p.batteries[i].write_json(mut w) }
+        w.end_array()
+    }
+    w.field_bool("on_battery", p.on_battery)
+    w.field_bool("lid_closed", p.lid_closed)
+    j_write_opt_str(mut w, "profile", p.profile)
+    if !p.profiles.is_empty() { j_write_str_vec(mut w, "profiles", p.profiles) }
+}
+
+pub fn PowerSnapshot.from_json_value(v: std.json.Value) -> Result<PowerSnapshot, str> {
+    if !v.is_object() { return .Err("expected PowerSnapshot object") }
+    let batteries: Vec<PowerBattery> = []
+    match j_get(v, "batteries") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let b: PowerBattery = match PowerBattery.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                batteries.push(b)
+            }
+        },
+        _ => return .Err("invalid type for `batteries`"),
+    }
+    let on_battery: bool = match j_def_bool(v, "on_battery", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let lid_closed: bool = match j_def_bool(v, "lid_closed", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let profile: Option<str> = match j_opt_str(v, "profile") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let profiles: Vec<str> = match j_get(v, "profiles") {
+        .None => [],
+        .Some(pv) => match j_parse_str_vec(pv, "profiles", 1024) { .Ok(x) => x, .Err(e) => return .Err(e) },
+    }
+    .Ok(PowerSnapshot { batteries, on_battery, lid_closed, profile, profiles })
+}
+
+/// One wireless network visible to NetworkManager.
+@derive(std.Eq, std.Show)
+pub struct AccessPoint {
+    pub ssid: str,
+    pub strength: u8,
+    pub security: str = "",
+    pub known: bool = false,
+    pub active: bool = false,
+}
+
+pub fn AccessPoint.write_json(a: AccessPoint, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("ssid", a.ssid)
+    w.field_u64("strength", a.strength.to_u64())
+    if !a.security.is_empty() { w.field_str("security", a.security) }
+    w.field_bool("known", a.known)
+    w.field_bool("active", a.active)
+    w.end_object()
+}
+
+pub fn AccessPoint.from_json_value(v: std.json.Value) -> Result<AccessPoint, str> {
+    if !v.is_object() { return .Err("expected AccessPoint object") }
+    let ssid: str = match j_req_str(v, "ssid") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let sv: std.json.Value = match j_get(v, "strength") { .Some(x) => x, .None => return .Err("missing field `strength`") }
+    let strength: u8 = match j_num_u8(sv, "strength") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let security: str = match j_def_str(v, "security", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let known: bool = match j_def_bool(v, "known", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let active: bool = match j_def_bool(v, "active", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(AccessPoint { ssid, strength, security, known, active })
+}
+
+/// Wireless radio and access-point snapshot.
+@derive(std.Eq, std.Show)
+pub struct NetworkSnapshot {
+    pub available: bool = false,
+    pub wireless: bool = false,
+    pub enabled: bool = false,
+    pub scanning: bool = false,
+    pub state: str = "",
+    pub wired: bool = false,
+    pub ssid: Option<str> = .None,
+    pub access_points: Vec<AccessPoint> = [],
+    pub error: Option<str> = .None,
+}
+
+pub fn NetworkSnapshot.default() -> NetworkSnapshot {
+    NetworkSnapshot {
+        available: false, wireless: false, enabled: false, scanning: false,
+        state: "", wired: false, ssid: .None, access_points: [], error: .None,
+    }
+}
+
+pub fn NetworkSnapshot.write_fields(n: NetworkSnapshot, mut w: std.json.Writer) {
+    w.field_bool("available", n.available)
+    w.field_bool("wireless", n.wireless)
+    w.field_bool("enabled", n.enabled)
+    w.field_bool("scanning", n.scanning)
+    w.field_str("state", n.state)
+    w.field_bool("wired", n.wired)
+    j_write_opt_str(mut w, "ssid", n.ssid)
+    if !n.access_points.is_empty() {
+        w.key("access_points")
+        w.begin_array()
+        for i in 0..n.access_points.len() { n.access_points[i].write_json(mut w) }
+        w.end_array()
+    }
+    j_write_opt_str(mut w, "error", n.error)
+}
+
+pub fn NetworkSnapshot.from_json_value(v: std.json.Value) -> Result<NetworkSnapshot, str> {
+    if !v.is_object() { return .Err("expected NetworkSnapshot object") }
+    let available: bool = match j_def_bool(v, "available", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wireless: bool = match j_def_bool(v, "wireless", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let enabled: bool = match j_def_bool(v, "enabled", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let scanning: bool = match j_def_bool(v, "scanning", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let state: str = match j_def_str(v, "state", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wired: bool = match j_def_bool(v, "wired", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let ssid: Option<str> = match j_opt_str(v, "ssid") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let access_points: Vec<AccessPoint> = []
+    match j_get(v, "access_points") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let ap: AccessPoint = match AccessPoint.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                access_points.push(ap)
+            }
+        },
+        _ => return .Err("invalid type for `access_points`"),
+    }
+    let error: Option<str> = match j_opt_str(v, "error") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(NetworkSnapshot { available, wireless, enabled, scanning, state, wired, ssid, access_points, error })
+}
+
+/// One Bluetooth device reported by BlueZ.
+@derive(std.Eq, std.Show)
+pub struct BluetoothDevice {
+    pub address: str,
+    pub name: str = "",
+    pub icon: str = "",
+    pub paired: bool = false,
+    pub trusted: bool = false,
+    pub connected: bool = false,
+    pub rssi: Option<i16> = .None,
+}
+
+pub fn BluetoothDevice.write_json(d: BluetoothDevice, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("address", d.address)
+    if !d.name.is_empty() { w.field_str("name", d.name) }
+    if !d.icon.is_empty() { w.field_str("icon", d.icon) }
+    w.field_bool("paired", d.paired)
+    w.field_bool("trusted", d.trusted)
+    w.field_bool("connected", d.connected)
+    j_write_opt_i16(mut w, "rssi", d.rssi)
+    w.end_object()
+}
+
+pub fn BluetoothDevice.from_json_value(v: std.json.Value) -> Result<BluetoothDevice, str> {
+    if !v.is_object() { return .Err("expected BluetoothDevice object") }
+    let address: str = match j_req_str(v, "address") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let name: str = match j_def_str(v, "name", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let icon: str = match j_def_str(v, "icon", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let paired: bool = match j_def_bool(v, "paired", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let trusted: bool = match j_def_bool(v, "trusted", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let connected: bool = match j_def_bool(v, "connected", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let rssi: Option<i16> = match j_opt_i16(v, "rssi") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(BluetoothDevice { address, name, icon, paired, trusted, connected, rssi })
+}
+
+/// Bluetooth adapter and device snapshot.
+@derive(std.Eq, std.Show)
+pub struct BluetoothSnapshot {
+    pub available: bool = false,
+    pub powered: bool = false,
+    pub discovering: bool = false,
+    pub adapter: str = "",
+    pub devices: Vec<BluetoothDevice> = [],
+    pub error: Option<str> = .None,
+}
+
+pub fn BluetoothSnapshot.default() -> BluetoothSnapshot {
+    BluetoothSnapshot { available: false, powered: false, discovering: false, adapter: "", devices: [], error: .None }
+}
+
+pub fn BluetoothSnapshot.write_fields(b: BluetoothSnapshot, mut w: std.json.Writer) {
+    w.field_bool("available", b.available)
+    w.field_bool("powered", b.powered)
+    w.field_bool("discovering", b.discovering)
+    if !b.adapter.is_empty() { w.field_str("adapter", b.adapter) }
+    if !b.devices.is_empty() {
+        w.key("devices")
+        w.begin_array()
+        for i in 0..b.devices.len() { b.devices[i].write_json(mut w) }
+        w.end_array()
+    }
+    j_write_opt_str(mut w, "error", b.error)
+}
+
+pub fn BluetoothSnapshot.from_json_value(v: std.json.Value) -> Result<BluetoothSnapshot, str> {
+    if !v.is_object() { return .Err("expected BluetoothSnapshot object") }
+    let available: bool = match j_def_bool(v, "available", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let powered: bool = match j_def_bool(v, "powered", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let discovering: bool = match j_def_bool(v, "discovering", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let adapter: str = match j_def_str(v, "adapter", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let devices: Vec<BluetoothDevice> = []
+    match j_get(v, "devices") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let d: BluetoothDevice = match BluetoothDevice.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                devices.push(d)
+            }
+        },
+        _ => return .Err("invalid type for `devices`"),
+    }
+    let error: Option<str> = match j_opt_str(v, "error") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(BluetoothSnapshot { available, powered, discovering, adapter, devices, error })
+}
+
+/// One discovered, validated user shell extension.
+@derive(std.Eq, std.Show)
+pub struct ShellExtension {
+    pub id: str,
+    pub name: str,
+    pub slot: ExtensionSlot,
+    pub script: str,
+    pub style: Option<str> = .None,
+    pub revision: str,
+    pub version: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub options: Option<std.json.Value> = .None,
+}
+
+pub fn ShellExtension.write_json(e: ShellExtension, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", e.id)
+    w.field_str("name", e.name)
+    w.field_str("slot", e.slot.wire_name())
+    w.field_str("script", e.script)
+    j_write_opt_str(mut w, "style", e.style)
+    w.field_str("revision", e.revision)
+    j_write_opt_str(mut w, "version", e.version)
+    j_write_opt_str(mut w, "description", e.description)
+    j_write_opt_val(mut w, "options", e.options)
+    w.end_object()
+}
+
+pub fn ShellExtension.from_json_value(v: std.json.Value) -> Result<ShellExtension, str> {
+    if !v.is_object() { return .Err("expected ShellExtension object") }
+    let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let slot_s: str = match j_req_str(v, "slot") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let slot: ExtensionSlot = match ExtensionSlot.from_wire_name(slot_s) {
+        .Some(s) => s,
+        .None => return .Err("unknown extension slot '${slot_s}'"),
+    }
+    let script: str = match j_req_str(v, "script") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let style: Option<str> = match j_opt_str(v, "style") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let revision: str = match j_req_str(v, "revision") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let version: Option<str> = match j_opt_str(v, "version") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let description: Option<str> = match j_opt_str(v, "description") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let options: Option<std.json.Value> = match j_get(v, "options") {
+        .None | .Some(.Null) => .None,
+        .Some(ov) => .Some(ov),
+    }
+    .Ok(ShellExtension { id, name, slot, script, style, revision, version, description, options })
+}
+
+/// One shortcut an application is asking to be told about.
+@derive(std.Eq, std.Show)
+pub struct ShortcutRow {
+    pub id: str,
+    pub description: str,
+    pub trigger: str,
+}
+
+pub fn ShortcutRow.write_json(r: ShortcutRow, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("description", r.description)
+    w.field_str("trigger", r.trigger)
+    w.end_object()
+}
+
+pub fn ShortcutRow.from_json_value(v: std.json.Value) -> Result<ShortcutRow, str> {
+    if !v.is_object() { return .Err("expected ShortcutRow object") }
+    let id: str = match j_req_str(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let description: str = match j_req_str(v, "description") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let trigger: str = match j_req_str(v, "trigger") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(ShortcutRow { id, description, trigger })
+}
+
+/// Something an application could be given a picture of.
+@derive(std.Eq, std.Show)
+pub struct CastSource {
+    pub kind: str,
+    pub label: str,
+    pub detail: str,
+}
+
+pub fn CastSource.write_json(s: CastSource, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("kind", s.kind)
+    w.field_str("label", s.label)
+    w.field_str("detail", s.detail)
+    w.end_object()
+}
+
+pub fn CastSource.from_json_value(v: std.json.Value) -> Result<CastSource, str> {
+    if !v.is_object() { return .Err("expected CastSource object") }
+    let kind: str = match j_req_str(v, "kind") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let label: str = match j_req_str(v, "label") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let detail: str = match j_req_str(v, "detail") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(CastSource { kind, label, detail })
+}
+
+/// Window snapshot payload emitted in `view.added`.
+@derive(std.Eq, std.Show)
+pub struct ViewAdded {
+    pub id: u32,
+    pub title: str,
+    pub app_id: str,
+    pub tag: Option<str> = .None,
+    pub output: str,
+    pub min_width: i32,
+    pub min_height: i32,
+    pub replay: bool,
+    pub xwayland: bool = false,
+    pub content: str = "none",
+    pub floating: bool,
+    pub minimized: bool = false,
+    pub parent: Option<u32> = .None,
+    pub ancestors: Vec<u32> = [],
+    pub width: i32,
+    pub height: i32,
+    pub rect: Option<Box> = .None,
+    pub pid: Option<u32> = .None,
+}
+
+/// Convenience wrapper snapshot for `ViewAdded`.
+@derive(std.Eq, std.Show)
+pub struct ViewSnapshot {
+    pub view: ViewAdded,
+}
+
+pub fn ViewAdded.write_fields(a: ViewAdded, mut w: std.json.Writer) {
+    w.field_u64("id", a.id.to_u64())
+    w.field_str("title", a.title)
+    w.field_str("app_id", a.app_id)
+    j_write_opt_str(mut w, "tag", a.tag)
+    w.field_str("output", a.output)
+    w.field_i64("min_width", a.min_width.to_i64())
+    w.field_i64("min_height", a.min_height.to_i64())
+    w.field_bool("replay", a.replay)
+    w.field_bool("xwayland", a.xwayland)
+    w.field_str("content", a.content)
+    w.field_bool("floating", a.floating)
+    w.field_bool("minimized", a.minimized)
+    j_write_opt_u32(mut w, "parent", a.parent)
+    if !a.ancestors.is_empty() { j_write_u32_vec(mut w, "ancestors", a.ancestors) }
+    w.field_i64("width", a.width.to_i64())
+    w.field_i64("height", a.height.to_i64())
+    if a.rect is .Some(r) {
+        w.key("rect")
+        r.write_json(mut w)
+    }
+    j_write_opt_u32(mut w, "pid", a.pid)
+}
+
+pub fn ViewAdded.from_json_value(v: std.json.Value) -> Result<ViewAdded, str> {
+    if !v.is_object() { return .Err("expected ViewAdded object") }
+    let id: u32 = match j_req_u32(v, "id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let title: str = match j_req_str(v, "title") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let app_id: str = match j_req_str(v, "app_id") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tag: Option<str> = match j_opt_str(v, "tag") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let output: str = match j_req_str(v, "output") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let min_width: i32 = match j_req_i32(v, "min_width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let min_height: i32 = match j_req_i32(v, "min_height") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let replay: bool = match j_req_bool(v, "replay") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let xwayland: bool = match j_def_bool(v, "xwayland", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let content: str = match j_def_str(v, "content", "none") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let floating: bool = match j_req_bool(v, "floating") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let minimized: bool = match j_def_bool(v, "minimized", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let parent: Option<u32> = match j_opt_u32(v, "parent") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let ancestors: Vec<u32> = match j_get(v, "ancestors") {
+        .None => [],
+        .Some(av) => match j_parse_u32_vec(av, "ancestors") { .Ok(x) => x, .Err(e) => return .Err(e) },
+    }
+    let width: i32 = match j_req_i32(v, "width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let height: i32 = match j_req_i32(v, "height") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let rect: Option<Box> = match j_get(v, "rect") {
+        .None | .Some(.Null) => .None,
+        .Some(rv) => match j_parse_box(rv) { .Ok(x) => .Some(x), .Err(e) => return .Err(e) },
+    }
+    let pid: Option<u32> = match j_opt_u32(v, "pid") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(ViewAdded {
+        id, title, app_id, tag, output, min_width, min_height, replay,
+        xwayland, content, floating, minimized, parent, ancestors, width, height, rect, pid,
+    })
+}
+
+/// Terminator of a `view.query` snapshot reply.
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotComplete {
+    pub seq: u64,
+    pub focused: u32,
+    pub full: bool = false,
+}
+
+pub fn SnapshotComplete.write_fields(s: SnapshotComplete, mut w: std.json.Writer) {
+    w.field_u64("seq", s.seq)
+    w.field_u64("focused", s.focused.to_u64())
+    w.field_bool("full", s.full)
+}
+
+pub fn SnapshotComplete.from_json_value(v: std.json.Value) -> Result<SnapshotComplete, str> {
+    if !v.is_object() { return .Err("expected SnapshotComplete object") }
+    let seq: u64 = match j_req_u64(v, "seq") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let focused: u32 = match j_req_u32(v, "focused") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let full: bool = match j_def_bool(v, "full", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(SnapshotComplete { seq, focused, full })
+}
+
+// ---------------------------------------------------------------------------
+// Config payload types (crates/viewport-ipc/src/event/config.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Opacity {
+    pub active: f64 = 1.0,
+    pub inactive: f64 = 1.0,
+    pub fullscreen: f64 = 1.0,
+}
+
+pub fn Opacity.default() -> Opacity { Opacity { active: 1.0, inactive: 1.0, fullscreen: 1.0 } }
+
+pub fn Opacity.write_json(o: Opacity, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f64("active", o.active)
+    w.field_f64("inactive", o.inactive)
+    w.field_f64("fullscreen", o.fullscreen)
+    w.end_object()
+}
+
+pub fn Opacity.from_json_value(v: std.json.Value) -> Result<Opacity, str> {
+    if !v.is_object() { return .Err("expected Opacity object") }
+    let active: f64 = match j_req_f64(v, "active") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let inactive: f64 = match j_req_f64(v, "inactive") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fullscreen: f64 = match j_req_f64(v, "fullscreen") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Opacity { active, inactive, fullscreen })
+}
+
+@derive(std.Eq, std.Show)
+pub struct LayoutExtension {
+    pub name: str,
+    pub url: str,
+}
+
+pub fn LayoutExtension.write_json(e: LayoutExtension, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", e.name)
+    w.field_str("url", e.url)
+    w.end_object()
+}
+
+pub fn LayoutExtension.from_json_value(v: std.json.Value) -> Result<LayoutExtension, str> {
+    if !v.is_object() { return .Err("expected LayoutExtension object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let url: str = match j_req_str(v, "url") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(LayoutExtension { name, url })
+}
+
+@derive(std.Eq, std.Show)
+pub struct WidgetExtension {
+    pub name: str,
+    pub url: str,
+}
+
+pub fn WidgetExtension.write_json(e: WidgetExtension, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", e.name)
+    w.field_str("url", e.url)
+    w.end_object()
+}
+
+pub fn WidgetExtension.from_json_value(v: std.json.Value) -> Result<WidgetExtension, str> {
+    if !v.is_object() { return .Err("expected WidgetExtension object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let url: str = match j_req_str(v, "url") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(WidgetExtension { name, url })
+}
+
+@derive(std.Eq, std.Show)
+pub struct WallpaperExtension {
+    pub name: str,
+    pub url: str,
+}
+
+pub fn WallpaperExtension.write_json(e: WallpaperExtension, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", e.name)
+    w.field_str("url", e.url)
+    w.end_object()
+}
+
+pub fn WallpaperExtension.from_json_value(v: std.json.Value) -> Result<WallpaperExtension, str> {
+    if !v.is_object() { return .Err("expected WallpaperExtension object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let url: str = match j_req_str(v, "url") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(WallpaperExtension { name, url })
+}
+
+@derive(std.Eq, std.Show)
+pub struct OutputWallpaper {
+    pub name: str,
+    pub extension: Option<str> = .None,
+    pub options: Option<std.json.Value> = .None,
+}
+
+pub fn OutputWallpaper.write_json(e: OutputWallpaper, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", e.name)
+    j_write_opt_str(mut w, "extension", e.extension)
+    j_write_opt_val(mut w, "options", e.options)
+    w.end_object()
+}
+
+pub fn OutputWallpaper.from_json_value(v: std.json.Value) -> Result<OutputWallpaper, str> {
+    if !v.is_object() { return .Err("expected OutputWallpaper object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let extension: Option<str> = match j_opt_str(v, "extension") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let options: Option<std.json.Value> = match j_get(v, "options") {
+        .None | .Some(.Null) => .None,
+        .Some(ov) => .Some(ov),
+    }
+    .Ok(OutputWallpaper { name, extension, options })
+}
+
+@derive(std.Eq, std.Show)
+pub struct NotificationExtension {
+    pub name: str,
+    pub url: str,
+}
+
+pub fn NotificationExtension.write_json(e: NotificationExtension, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", e.name)
+    w.field_str("url", e.url)
+    w.end_object()
+}
+
+pub fn NotificationExtension.from_json_value(v: std.json.Value) -> Result<NotificationExtension, str> {
+    if !v.is_object() { return .Err("expected NotificationExtension object") }
+    let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let url: str = match j_req_str(v, "url") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(NotificationExtension { name, url })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Gaps {
+    pub inner: Option<i32> = .None,
+    pub outer: Option<i32> = .None,
+    pub smart: Option<bool> = .None,
+}
+
+pub fn Gaps.default() -> Gaps { Gaps { inner: .None, outer: .None, smart: .None } }
+
+pub fn Gaps.write_json(g: Gaps, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_i32(mut w, "inner", g.inner)
+    j_write_opt_i32(mut w, "outer", g.outer)
+    j_write_opt_bool(mut w, "smart", g.smart)
+    w.end_object()
+}
+
+pub fn Gaps.from_json_value(v: std.json.Value) -> Result<Gaps, str> {
+    if !v.is_object() { return .Err("expected Gaps object") }
+    let inner: Option<i32> = match j_opt_i32(v, "inner") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let outer: Option<i32> = match j_opt_i32(v, "outer") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let smart: Option<bool> = match j_opt_bool(v, "smart") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Gaps { inner, outer, smart })
+}
+
+/// CSS shorthand gaps serialized always as `{top, right, bottom, left}`.
+@derive(Copy, std.Eq, std.Show)
+pub struct CssGaps {
+    pub top: i32 = 0,
+    pub right: i32 = 0,
+    pub bottom: i32 = 0,
+    pub left: i32 = 0,
+}
+
+pub fn CssGaps.default() -> CssGaps { CssGaps { top: 0, right: 0, bottom: 0, left: 0 } }
+
+pub fn CssGaps.write_json(g: CssGaps, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("top", g.top.to_i64())
+    w.field_i64("right", g.right.to_i64())
+    w.field_i64("bottom", g.bottom.to_i64())
+    w.field_i64("left", g.left.to_i64())
+    w.end_object()
+}
+
+pub fn CssGaps.from_json_value(v: std.json.Value) -> Result<CssGaps, str> {
+    match v {
+        .Number { .. } => {
+            let n: i32 = match j_num_i32(v, "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(CssGaps { top: n, right: n, bottom: n, left: n })
+        },
+        .List { items } => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            if s.len() == 1 {
+                let a: i32 = match j_num_i32(s[0].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                .Ok(CssGaps { top: a, right: a, bottom: a, left: a })
+            } else if s.len() == 2 {
+                let vert: i32 = match j_num_i32(s[0].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                let horiz: i32 = match j_num_i32(s[1].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                .Ok(CssGaps { top: vert, right: horiz, bottom: vert, left: horiz })
+            } else if s.len() == 3 {
+                let top: i32 = match j_num_i32(s[0].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                let horiz: i32 = match j_num_i32(s[1].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                let bottom: i32 = match j_num_i32(s[2].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                .Ok(CssGaps { top, right: horiz, bottom, left: horiz })
+            } else if s.len() == 4 {
+                let top: i32 = match j_num_i32(s[0].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                let right: i32 = match j_num_i32(s[1].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                let bottom: i32 = match j_num_i32(s[2].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                let left: i32 = match j_num_i32(s[3].clone(), "gaps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+                .Ok(CssGaps { top, right, bottom, left })
+            } else {
+                .Err("gaps take one, two, three or four numbers")
+            }
+        },
+        .Object { .. } => {
+            let top: i32 = match j_req_i32(v, "top") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let right: i32 = match j_req_i32(v, "right") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let bottom: i32 = match j_req_i32(v, "bottom") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let left: i32 = match j_req_i32(v, "left") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(CssGaps { top, right, bottom, left })
+        },
+        _ => .Err("gaps take one, two, three or four numbers"),
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Border {
+    pub radius: Option<i32> = .None,
+    pub width: Option<i32> = .None,
+    pub smart: Option<bool> = .None,
+    pub animated: Option<bool> = .None,
+}
+
+pub fn Border.default() -> Border { Border { radius: .None, width: .None, smart: .None, animated: .None } }
+
+pub fn Border.write_json(b: Border, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_i32(mut w, "radius", b.radius)
+    j_write_opt_i32(mut w, "width", b.width)
+    j_write_opt_bool(mut w, "smart", b.smart)
+    j_write_opt_bool(mut w, "animated", b.animated)
+    w.end_object()
+}
+
+pub fn Border.from_json_value(v: std.json.Value) -> Result<Border, str> {
+    if !v.is_object() { return .Err("expected Border object") }
+    let radius: Option<i32> = match j_opt_i32(v, "radius") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let width: Option<i32> = match j_opt_i32(v, "width") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let smart: Option<bool> = match j_opt_bool(v, "smart") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let animated: Option<bool> = match j_opt_bool(v, "animated") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Border { radius, width, smart, animated })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Cursor {
+    pub hide_after_ms: Option<i64> = .None,
+    pub hide_on_key_press: Option<bool> = .None,
+    pub hide_on_touch: Option<bool> = .None,
+    pub theme: Option<str> = .None,
+    pub size: Option<u32> = .None,
+    pub follow_mouse: Option<bool> = .None,
+    pub follow_mouse_threshold: Option<f64> = .None,
+    pub follow_mouse_shrink: Option<f64> = .None,
+    pub no_warps: Option<bool> = .None,
+    pub warp_on_change_workspace: Option<u8> = .None,
+}
+
+pub fn Cursor.default() -> Cursor {
+    Cursor {
+        hide_after_ms: .None, hide_on_key_press: .None, hide_on_touch: .None,
+        theme: .None, size: .None, follow_mouse: .None,
+        follow_mouse_threshold: .None, follow_mouse_shrink: .None,
+        no_warps: .None, warp_on_change_workspace: .None,
+    }
+}
+
+pub fn Cursor.write_json(c: Cursor, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_i64(mut w, "hide_after_ms", c.hide_after_ms)
+    j_write_opt_bool(mut w, "hide_on_key_press", c.hide_on_key_press)
+    j_write_opt_bool(mut w, "hide_on_touch", c.hide_on_touch)
+    j_write_opt_str(mut w, "theme", c.theme)
+    j_write_opt_u32(mut w, "size", c.size)
+    j_write_opt_bool(mut w, "follow_mouse", c.follow_mouse)
+    j_write_opt_f64(mut w, "follow_mouse_threshold", c.follow_mouse_threshold)
+    j_write_opt_f64(mut w, "follow_mouse_shrink", c.follow_mouse_shrink)
+    j_write_opt_bool(mut w, "no_warps", c.no_warps)
+    j_write_opt_u8(mut w, "warp_on_change_workspace", c.warp_on_change_workspace)
+    w.end_object()
+}
+
+pub fn Cursor.from_json_value(v: std.json.Value) -> Result<Cursor, str> {
+    if !v.is_object() { return .Err("expected Cursor object") }
+    let hide_after_ms: Option<i64> = match j_opt_i64(v, "hide_after_ms") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let hide_on_key_press: Option<bool> = match j_opt_bool(v, "hide_on_key_press") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let hide_on_touch: Option<bool> = match j_opt_bool(v, "hide_on_touch") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let theme: Option<str> = match j_opt_str(v, "theme") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let size: Option<u32> = match j_opt_u32(v, "size") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let follow_mouse: Option<bool> = match j_opt_bool(v, "follow_mouse") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let follow_mouse_threshold: Option<f64> = match j_opt_f64(v, "follow_mouse_threshold") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let follow_mouse_shrink: Option<f64> = match j_opt_f64(v, "follow_mouse_shrink") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let no_warps: Option<bool> = match j_opt_bool(v, "no_warps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let warp_on_change_workspace: Option<u8> = match j_opt_u8(v, "warp_on_change_workspace") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Cursor {
+        hide_after_ms, hide_on_key_press, hide_on_touch, theme, size,
+        follow_mouse, follow_mouse_threshold, follow_mouse_shrink,
+        no_warps, warp_on_change_workspace,
+    })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Idle {
+    pub lock_after: Option<i64> = .None,
+    pub blank_after: Option<i64> = .None,
+    pub lock_delay: Option<i64> = .None,
+    pub lock_command: Option<str> = .None,
+    pub dim_after: Option<i64> = .None,
+    pub dim_floor: Option<f64> = .None,
+}
+
+pub fn Idle.default() -> Idle {
+    Idle { lock_after: .None, blank_after: .None, lock_delay: .None, lock_command: .None, dim_after: .None, dim_floor: .None }
+}
+
+pub fn Idle.write_json(i: Idle, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_i64(mut w, "lock_after", i.lock_after)
+    j_write_opt_i64(mut w, "blank_after", i.blank_after)
+    j_write_opt_i64(mut w, "lock_delay", i.lock_delay)
+    j_write_opt_str(mut w, "lock_command", i.lock_command)
+    j_write_opt_i64(mut w, "dim_after", i.dim_after)
+    j_write_opt_f64(mut w, "dim_floor", i.dim_floor)
+    w.end_object()
+}
+
+pub fn Idle.from_json_value(v: std.json.Value) -> Result<Idle, str> {
+    if !v.is_object() { return .Err("expected Idle object") }
+    let lock_after: Option<i64> = match j_opt_i64(v, "lock_after") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let blank_after: Option<i64> = match j_opt_i64(v, "blank_after") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let lock_delay: Option<i64> = match j_opt_i64(v, "lock_delay") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let lock_command: Option<str> = match j_opt_str(v, "lock_command") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let dim_after: Option<i64> = match j_opt_i64(v, "dim_after") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let dim_floor: Option<f64> = match j_opt_f64(v, "dim_floor") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Idle { lock_after, blank_after, lock_delay, lock_command, dim_after, dim_floor })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Keyboard {
+    pub layout: Option<str> = .None,
+    pub variant: Option<str> = .None,
+    pub options: Option<str> = .None,
+    pub rules: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub repeat_rate: Option<i32> = .None,
+    pub repeat_delay: Option<i32> = .None,
+}
+
+pub fn Keyboard.default() -> Keyboard {
+    Keyboard { layout: .None, variant: .None, options: .None, rules: .None, model: .None, repeat_rate: .None, repeat_delay: .None }
+}
+
+pub fn Keyboard.write_json(k: Keyboard, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_str(mut w, "layout", k.layout)
+    j_write_opt_str(mut w, "variant", k.variant)
+    j_write_opt_str(mut w, "options", k.options)
+    j_write_opt_str(mut w, "rules", k.rules)
+    j_write_opt_str(mut w, "model", k.model)
+    j_write_opt_i32(mut w, "repeat_rate", k.repeat_rate)
+    j_write_opt_i32(mut w, "repeat_delay", k.repeat_delay)
+    w.end_object()
+}
+
+pub fn Keyboard.from_json_value(v: std.json.Value) -> Result<Keyboard, str> {
+    if !v.is_object() { return .Err("expected Keyboard object") }
+    let layout: Option<str> = match j_opt_str(v, "layout") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let variant: Option<str> = match j_opt_str(v, "variant") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let options: Option<str> = match j_opt_str(v, "options") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let rules: Option<str> = match j_opt_str(v, "rules") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let model: Option<str> = match j_opt_str(v, "model") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let repeat_rate: Option<i32> = match j_opt_i32(v, "repeat_rate") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let repeat_delay: Option<i32> = match j_opt_i32(v, "repeat_delay") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Keyboard { layout, variant, options, rules, model, repeat_rate, repeat_delay })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Input {
+    pub tap: Option<bool> = .None,
+    pub tap_drag: Option<bool> = .None,
+    pub natural_scroll: Option<bool> = .None,
+    pub left_handed: Option<bool> = .None,
+    pub middle_emulation: Option<bool> = .None,
+    pub disable_while_typing: Option<bool> = .None,
+    pub accel_speed: Option<f64> = .None,
+    pub accel_profile: Option<str> = .None,
+    pub click_method: Option<str> = .None,
+    pub scroll_method: Option<str> = .None,
+    pub scroll_factor: Option<f64> = .None,
+    pub emulate_discrete_scroll: Option<bool> = .None,
+    pub scroll_button: Option<u32> = .None,
+    pub scroll_button_lock: Option<bool> = .None,
+    pub drag_3fg: Option<bool> = .None,
+}
+
+pub fn Input.default() -> Input {
+    Input {
+        tap: .None, tap_drag: .None, natural_scroll: .None, left_handed: .None,
+        middle_emulation: .None, disable_while_typing: .None, accel_speed: .None,
+        accel_profile: .None, click_method: .None, scroll_method: .None,
+        scroll_factor: .None, emulate_discrete_scroll: .None,
+        scroll_button: .None, scroll_button_lock: .None, drag_3fg: .None,
+    }
+}
+
+pub fn Input.write_json(inp: Input, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_bool(mut w, "tap", inp.tap)
+    j_write_opt_bool(mut w, "tap_drag", inp.tap_drag)
+    j_write_opt_bool(mut w, "natural_scroll", inp.natural_scroll)
+    j_write_opt_bool(mut w, "left_handed", inp.left_handed)
+    j_write_opt_bool(mut w, "middle_emulation", inp.middle_emulation)
+    j_write_opt_bool(mut w, "disable_while_typing", inp.disable_while_typing)
+    j_write_opt_f64(mut w, "accel_speed", inp.accel_speed)
+    j_write_opt_str(mut w, "accel_profile", inp.accel_profile)
+    j_write_opt_str(mut w, "click_method", inp.click_method)
+    j_write_opt_str(mut w, "scroll_method", inp.scroll_method)
+    j_write_opt_f64(mut w, "scroll_factor", inp.scroll_factor)
+    j_write_opt_bool(mut w, "emulate_discrete_scroll", inp.emulate_discrete_scroll)
+    j_write_opt_u32(mut w, "scroll_button", inp.scroll_button)
+    j_write_opt_bool(mut w, "scroll_button_lock", inp.scroll_button_lock)
+    j_write_opt_bool(mut w, "drag_3fg", inp.drag_3fg)
+    w.end_object()
+}
+
+pub fn Input.from_json_value(v: std.json.Value) -> Result<Input, str> {
+    if !v.is_object() { return .Err("expected Input object") }
+    let tap: Option<bool> = match j_opt_bool(v, "tap") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tap_drag: Option<bool> = match j_opt_bool(v, "tap_drag") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let natural_scroll: Option<bool> = match j_opt_bool(v, "natural_scroll") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let left_handed: Option<bool> = match j_opt_bool(v, "left_handed") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let middle_emulation: Option<bool> = match j_opt_bool(v, "middle_emulation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let disable_while_typing: Option<bool> = match j_opt_bool(v, "disable_while_typing") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let accel_speed: Option<f64> = match j_opt_f64(v, "accel_speed") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let accel_profile: Option<str> = match j_opt_str(v, "accel_profile") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let click_method: Option<str> = match j_opt_str(v, "click_method") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let scroll_method: Option<str> = match j_opt_str(v, "scroll_method") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let scroll_factor: Option<f64> = match j_opt_f64(v, "scroll_factor") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let emulate_discrete_scroll: Option<bool> = match j_opt_bool(v, "emulate_discrete_scroll") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let scroll_button: Option<u32> = match j_opt_u32(v, "scroll_button") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let scroll_button_lock: Option<bool> = match j_opt_bool(v, "scroll_button_lock") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let drag_3fg: Option<bool> = match j_opt_bool(v, "drag_3fg") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Input {
+        tap, tap_drag, natural_scroll, left_handed, middle_emulation,
+        disable_while_typing, accel_speed, accel_profile, click_method,
+        scroll_method, scroll_factor, emulate_discrete_scroll,
+        scroll_button, scroll_button_lock, drag_3fg,
+    })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Notifications {
+    pub sound_file: Option<str> = .None,
+    pub sound_name: Option<str> = .None,
+    pub history: Option<u64> = .None,
+    pub dnd: Option<bool> = .None,
+}
+
+pub fn Notifications.default() -> Notifications {
+    Notifications { sound_file: .None, sound_name: .None, history: .None, dnd: .None }
+}
+
+pub fn Notifications.write_json(n: Notifications, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_str(mut w, "sound_file", n.sound_file)
+    j_write_opt_str(mut w, "sound_name", n.sound_name)
+    j_write_opt_u64(mut w, "history", n.history)
+    j_write_opt_bool(mut w, "dnd", n.dnd)
+    w.end_object()
+}
+
+pub fn Notifications.from_json_value(v: std.json.Value) -> Result<Notifications, str> {
+    if !v.is_object() { return .Err("expected Notifications object") }
+    let sound_file: Option<str> = match j_opt_str(v, "sound_file") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let sound_name: Option<str> = match j_opt_str(v, "sound_name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let history: Option<u64> = match j_opt_u64(v, "history") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let dnd: Option<bool> = match j_opt_bool(v, "dnd") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Notifications { sound_file, sound_name, history, dnd })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Magnify {
+    pub step: f64 = 0.5,
+    pub max: f64 = 8.0,
+}
+
+pub fn Magnify.default() -> Magnify { Magnify { step: 0.5, max: 8.0 } }
+
+pub fn Magnify.write_json(m: Magnify, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f64("step", m.step)
+    w.field_f64("max", m.max)
+    w.end_object()
+}
+
+pub fn Magnify.from_json_value(v: std.json.Value) -> Result<Magnify, str> {
+    if !v.is_object() { return .Err("expected Magnify object") }
+    let step: f64 = match j_req_f64(v, "step") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let max: f64 = match j_req_f64(v, "max") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Magnify { step, max })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Extensions {
+    pub enabled: Option<bool> = .None,
+    pub hot_reload: Option<bool> = .None,
+    pub enable: Option<Vec<str>> = .None,
+    pub disable: Option<Vec<str>> = .None,
+}
+
+pub fn Extensions.default() -> Extensions {
+    Extensions { enabled: .None, hot_reload: .None, enable: .None, disable: .None }
+}
+
+pub fn Extensions.write_json(e: Extensions, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_bool(mut w, "enabled", e.enabled)
+    j_write_opt_bool(mut w, "hot_reload", e.hot_reload)
+    if e.enable is .Some(list) { j_write_str_vec(mut w, "enable", list) }
+    if e.disable is .Some(list) { j_write_str_vec(mut w, "disable", list) }
+    w.end_object()
+}
+
+pub fn Extensions.from_json_value(v: std.json.Value) -> Result<Extensions, str> {
+    if !v.is_object() { return .Err("expected Extensions object") }
+    let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let hot_reload: Option<bool> = match j_opt_bool(v, "hot_reload") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let enable: Option<Vec<str>> = match j_get(v, "enable") {
+        .None | .Some(.Null) => .None,
+        .Some(lv) => match j_parse_str_vec(lv, "enable", 1024) { .Ok(x) => .Some(x), .Err(e) => return .Err(e) },
+    }
+    let disable: Option<Vec<str>> = match j_get(v, "disable") {
+        .None | .Some(.Null) => .None,
+        .Some(lv) => match j_parse_str_vec(lv, "disable", 1024) { .Ok(x) => .Some(x), .Err(e) => return .Err(e) },
+    }
+    .Ok(Extensions { enabled, hot_reload, enable, disable })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MotionSpring {
+    pub mass: f64,
+    pub stiffness: f64,
+    pub damping: f64,
+}
+
+pub fn MotionSpring.write_json(s: MotionSpring, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f64("mass", s.mass)
+    w.field_f64("stiffness", s.stiffness)
+    w.field_f64("damping", s.damping)
+    w.end_object()
+}
+
+pub fn MotionSpring.from_json_value(v: std.json.Value) -> Result<MotionSpring, str> {
+    if !v.is_object() { return .Err("expected MotionSpring object") }
+    let mass: f64 = match j_req_f64(v, "mass") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let stiffness: f64 = match j_req_f64(v, "stiffness") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let damping: f64 = match j_req_f64(v, "damping") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(MotionSpring { mass, stiffness, damping })
+}
+
+@derive(std.Eq)
+pub struct MotionCategory {
+    pub style: Option<str> = .None,
+    pub duration: Option<f64> = .None,
+    pub ease: Option<str> = .None,
+    pub bezier: Option<[f64; 4]> = .None,
+    pub spring: Option<MotionSpring> = .None,
+    pub enabled: Option<bool> = .None,
+}
+
+pub fn MotionCategory.default() -> MotionCategory {
+    MotionCategory { style: .None, duration: .None, ease: .None, bezier: .None, spring: .None, enabled: .None }
+}
+
+impl std.Show for MotionCategory {
+    fn show(x: Self, mut s: str) {
+        let w: std.json.Writer = std.json.Writer.new()
+        x.write_json(mut w)
+        s.push(w.finish())
+    }
+}
+
+pub fn MotionCategory.write_json(c: MotionCategory, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_str(mut w, "style", c.style)
+    j_write_opt_f64(mut w, "duration", c.duration)
+    j_write_opt_str(mut w, "ease", c.ease)
+    j_write_opt_f64_4(mut w, "bezier", c.bezier)
+    if c.spring is .Some(sp) {
+        w.key("spring")
+        sp.write_json(mut w)
+    }
+    j_write_opt_bool(mut w, "enabled", c.enabled)
+    w.end_object()
+}
+
+pub fn MotionCategory.from_json_value(v: std.json.Value) -> Result<MotionCategory, str> {
+    if !v.is_object() { return .Err("expected MotionCategory object") }
+    let style: Option<str> = match j_opt_str(v, "style") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let duration: Option<f64> = match j_opt_f64(v, "duration") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let ease: Option<str> = match j_opt_str(v, "ease") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let bezier: Option<[f64; 4]> = match j_opt_f64_4(v, "bezier") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let spring: Option<MotionSpring> = match j_get(v, "spring") {
+        .None | .Some(.Null) => .None,
+        .Some(sv) => match MotionSpring.from_json_value(sv) { .Ok(x) => .Some(x), .Err(e) => return .Err(e) },
+    }
+    let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(MotionCategory { style, duration, ease, bezier, spring, enabled })
+}
+
+@derive(std.Eq)
+pub struct Motion {
+    pub enabled: Option<bool> = .None,
+    pub duration: Option<f64> = .None,
+    pub slow: Option<f64> = .None,
+    pub ease: Option<str> = .None,
+    pub bezier: Option<[f64; 4]> = .None,
+    pub windows: Option<MotionCategory> = .None,
+    pub windows_in: Option<MotionCategory> = .None,
+    pub windows_out: Option<MotionCategory> = .None,
+    pub windows_move: Option<MotionCategory> = .None,
+    pub workspaces: Option<MotionCategory> = .None,
+    pub layers: Option<MotionCategory> = .None,
+    pub border: Option<MotionCategory> = .None,
+    pub fade_dim: Option<MotionCategory> = .None,
+    pub fade_popups: Option<MotionCategory> = .None,
+}
+
+priv fn write_opt_motion_cat(mut w: std.json.Writer, name: str, c: Option<MotionCategory>) {
+    if c is .Some(cat) {
+        w.key(name)
+        cat.write_json(mut w)
+    }
+}
+
+priv fn parse_opt_motion_cat(obj: std.json.Value, name: str) -> Result<Option<MotionCategory>, str> {
+    match j_get(obj, name) {
+        .None | .Some(.Null) => .Ok(.None),
+        .Some(v) => match MotionCategory.from_json_value(v) { .Ok(c) => .Ok(.Some(c)), .Err(e) => .Err(e) },
+    }
+}
+
+pub fn Motion.default() -> Motion {
+    Motion {
+        enabled: .None, duration: .None, slow: .None, ease: .None, bezier: .None,
+        windows: .None, windows_in: .None, windows_out: .None, windows_move: .None,
+        workspaces: .None, layers: .None, border: .None, fade_dim: .None, fade_popups: .None,
+    }
+}
+
+impl std.Show for Motion {
+    fn show(x: Self, mut s: str) {
+        let w: std.json.Writer = std.json.Writer.new()
+        x.write_json(mut w)
+        s.push(w.finish())
+    }
+}
+
+pub fn Motion.write_json(m: Motion, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_bool(mut w, "enabled", m.enabled)
+    j_write_opt_f64(mut w, "duration", m.duration)
+    j_write_opt_f64(mut w, "slow", m.slow)
+    j_write_opt_str(mut w, "ease", m.ease)
+    j_write_opt_f64_4(mut w, "bezier", m.bezier)
+    write_opt_motion_cat(mut w, "windows", m.windows)
+    write_opt_motion_cat(mut w, "windows_in", m.windows_in)
+    write_opt_motion_cat(mut w, "windows_out", m.windows_out)
+    write_opt_motion_cat(mut w, "windows_move", m.windows_move)
+    write_opt_motion_cat(mut w, "workspaces", m.workspaces)
+    write_opt_motion_cat(mut w, "layers", m.layers)
+    write_opt_motion_cat(mut w, "border", m.border)
+    write_opt_motion_cat(mut w, "fade_dim", m.fade_dim)
+    write_opt_motion_cat(mut w, "fade_popups", m.fade_popups)
+    w.end_object()
+}
+
+pub fn Motion.from_json_value(v: std.json.Value) -> Result<Motion, str> {
+    if !v.is_object() { return .Err("expected Motion object") }
+    let enabled: Option<bool> = match j_opt_bool(v, "enabled") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let duration: Option<f64> = match j_opt_f64(v, "duration") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let slow: Option<f64> = match j_opt_f64(v, "slow") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let ease: Option<str> = match j_opt_str(v, "ease") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let bezier: Option<[f64; 4]> = match j_opt_f64_4(v, "bezier") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let windows: Option<MotionCategory> = match parse_opt_motion_cat(v, "windows") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let windows_in: Option<MotionCategory> = match parse_opt_motion_cat(v, "windows_in") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let windows_out: Option<MotionCategory> = match parse_opt_motion_cat(v, "windows_out") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let windows_move: Option<MotionCategory> = match parse_opt_motion_cat(v, "windows_move") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let workspaces: Option<MotionCategory> = match parse_opt_motion_cat(v, "workspaces") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let layers: Option<MotionCategory> = match parse_opt_motion_cat(v, "layers") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let border: Option<MotionCategory> = match parse_opt_motion_cat(v, "border") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fade_dim: Option<MotionCategory> = match parse_opt_motion_cat(v, "fade_dim") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let fade_popups: Option<MotionCategory> = match parse_opt_motion_cat(v, "fade_popups") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Motion {
+        enabled, duration, slow, ease, bezier,
+        windows, windows_in, windows_out, windows_move,
+        workspaces, layers, border, fade_dim, fade_popups,
+    })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Group {
+    pub auto_group: Option<bool> = .None,
+    pub drag_into_group: Option<bool> = .None,
+    pub merge_groups_on_drag: Option<bool> = .None,
+    pub group_on_movetoworkspace: Option<bool> = .None,
+}
+
+pub fn Group.default() -> Group {
+    Group { auto_group: .None, drag_into_group: .None, merge_groups_on_drag: .None, group_on_movetoworkspace: .None }
+}
+
+pub fn Group.write_json(g: Group, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_bool(mut w, "auto_group", g.auto_group)
+    j_write_opt_bool(mut w, "drag_into_group", g.drag_into_group)
+    j_write_opt_bool(mut w, "merge_groups_on_drag", g.merge_groups_on_drag)
+    j_write_opt_bool(mut w, "group_on_movetoworkspace", g.group_on_movetoworkspace)
+    w.end_object()
+}
+
+pub fn Group.from_json_value(v: std.json.Value) -> Result<Group, str> {
+    if !v.is_object() { return .Err("expected Group object") }
+    let auto_group: Option<bool> = match j_opt_bool(v, "auto_group") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let drag_into_group: Option<bool> = match j_opt_bool(v, "drag_into_group") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let merge_groups_on_drag: Option<bool> = match j_opt_bool(v, "merge_groups_on_drag") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let group_on_movetoworkspace: Option<bool> = match j_opt_bool(v, "group_on_movetoworkspace") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Group { auto_group, drag_into_group, merge_groups_on_drag, group_on_movetoworkspace })
+}
+
+@derive(std.Eq, std.Show)
+pub struct Clock {
+    pub locale: Option<str> = .None,
+    pub hour12: Option<bool> = .None,
+    pub format: Option<str> = .None,
+}
+
+pub fn Clock.default() -> Clock { Clock { locale: .None, hour12: .None, format: .None } }
+
+pub fn Clock.write_json(c: Clock, mut w: std.json.Writer) {
+    w.begin_object()
+    j_write_opt_str(mut w, "locale", c.locale)
+    j_write_opt_bool(mut w, "hour12", c.hour12)
+    j_write_opt_str(mut w, "format", c.format)
+    w.end_object()
+}
+
+pub fn Clock.from_json_value(v: std.json.Value) -> Result<Clock, str> {
+    if !v.is_object() { return .Err("expected Clock object") }
+    let locale: Option<str> = match j_opt_str(v, "locale") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let hour12: Option<bool> = match j_opt_bool(v, "hour12") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let format: Option<str> = match j_opt_str(v, "format") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Clock { locale, hour12, format })
+}
+
+@derive(std.Eq, std.Show)
+pub enum BarWidget {
+    Disk { path: Option<str> },
+    Weather { location: Option<str> },
+    Volume,
+    Mic,
+    Mpris,
+    Battery,
+    Ai { provider: str },
+    Custom { name: str, options: Option<std.json.Value> },
+}
+
+pub fn BarWidget.write_json(bw: BarWidget, mut w: std.json.Writer) {
+    w.begin_object()
+    match bw {
+        .Disk { path } => {
+            w.field_str("type", "disk")
+            j_write_opt_str(mut w, "path", path)
+        },
+        .Weather { location } => {
+            w.field_str("type", "weather")
+            j_write_opt_str(mut w, "location", location)
+        },
+        .Volume => w.field_str("type", "volume"),
+        .Mic => w.field_str("type", "mic"),
+        .Mpris => w.field_str("type", "mpris"),
+        .Battery => w.field_str("type", "battery"),
+        .Ai { provider } => {
+            w.field_str("type", "ai")
+            w.field_str("provider", provider)
+        },
+        .Custom { name, options } => {
+            w.field_str("type", "custom")
+            w.field_str("name", name)
+            j_write_opt_val(mut w, "options", options)
+        },
+    }
+    w.end_object()
+}
+
+pub fn BarWidget.from_json_value(v: std.json.Value) -> Result<BarWidget, str> {
+    if !v.is_object() { return .Err("expected BarWidget object") }
+    let tag: str = match j_req_str(v, "type") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if tag == "disk" {
+        let path: Option<str> = match j_opt_str(v, "path") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.Disk { path })
+    }
+    if tag == "weather" {
+        let location: Option<str> = match j_opt_str(v, "location") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.Weather { location })
+    }
+    if tag == "volume" { return .Ok(.Volume) }
+    if tag == "mic" { return .Ok(.Mic) }
+    if tag == "mpris" { return .Ok(.Mpris) }
+    if tag == "battery" { return .Ok(.Battery) }
+    if tag == "ai" {
+        let provider: str = match j_req_str(v, "provider") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        return .Ok(.Ai { provider })
+    }
+    if tag == "custom" {
+        let name: str = match j_req_str(v, "name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+        let options: Option<std.json.Value> = match j_get(v, "options") {
+            .None | .Some(.Null) => .None,
+            .Some(ov) => .Some(ov),
+        }
+        return .Ok(.Custom { name, options })
+    }
+    .Err("unknown bar widget type '${tag}'")
+}
+
+@derive(std.Eq, std.Show)
+pub enum BarItem {
+    Module(str),
+    Widget(BarWidget),
+}
+
+pub fn BarItem.write_json(item: BarItem, mut w: std.json.Writer) {
+    match item {
+        .Module(name) => w.str(name),
+        .Widget(bw) => bw.write_json(mut w),
+    }
+}
+
+pub fn BarItem.from_json_value(v: std.json.Value) -> Result<BarItem, str> {
+    match v {
+        .Str { value } => .Ok(.Module(value.clone())),
+        .Object { .. } => match BarWidget.from_json_value(v) { .Ok(bw) => .Ok(.Widget(bw)), .Err(e) => .Err(e) },
+        _ => .Err("expected BarItem string or object"),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Bind {
+    pub chord: str,
+    pub action: str,
+    pub mode: str = "",
+    pub description: Option<str> = .None,
+}
+
+pub fn Bind.write_json(b: Bind, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("chord", b.chord)
+    w.field_str("action", b.action)
+    if !b.mode.is_empty() { w.field_str("mode", b.mode) }
+    j_write_opt_str(mut w, "description", b.description)
+    w.end_object()
+}
+
+pub fn Bind.from_json_value(v: std.json.Value) -> Result<Bind, str> {
+    if !v.is_object() { return .Err("expected Bind object") }
+    let chord: str = match j_req_str(v, "chord") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let action: str = match j_req_str(v, "action") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let mode: str = match j_def_str(v, "mode", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let description: Option<str> = match j_opt_str(v, "description") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    .Ok(Bind { chord, action, mode, description })
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceRule {
+    pub workspace: u32,
+    pub output: Option<str> = .None,
+    pub layout: Option<str> = .None,
+    pub tiling_mode: Option<str> = .None,
+    pub gaps: Option<Gaps> = .None,
+    pub persistent: Option<bool> = .None,
+    pub default_name: Option<str> = .None,
+    pub on_created_empty: Option<str> = .None,
+    pub no_border: Option<bool> = .None,
+    pub no_rounding: Option<bool> = .None,
+    pub decorate: Option<bool> = .None,
+    pub float_gaps: Option<CssGaps> = .None,
+    pub animation: Option<str> = .None,
+    pub layout_opts: Option<Map<str, str>> = .None,
+}
+
+pub fn WorkspaceRule.write_json(r: WorkspaceRule, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("workspace", r.workspace.to_u64())
+    j_write_opt_str(mut w, "output", r.output)
+    j_write_opt_str(mut w, "layout", r.layout)
+    j_write_opt_str(mut w, "tiling_mode", r.tiling_mode)
+    if r.gaps is .Some(g) {
+        w.key("gaps")
+        g.write_json(mut w)
+    }
+    j_write_opt_bool(mut w, "persistent", r.persistent)
+    j_write_opt_str(mut w, "default_name", r.default_name)
+    j_write_opt_str(mut w, "on_created_empty", r.on_created_empty)
+    j_write_opt_bool(mut w, "no_border", r.no_border)
+    j_write_opt_bool(mut w, "no_rounding", r.no_rounding)
+    j_write_opt_bool(mut w, "decorate", r.decorate)
+    if r.float_gaps is .Some(fg) {
+        w.key("float_gaps")
+        fg.write_json(mut w)
+    }
+    j_write_opt_str(mut w, "animation", r.animation)
+    if r.layout_opts is .Some(m) {
+        w.key("layout_opts")
+        w.begin_object()
+        let ks: [str] = m.keys_view()
+        for i in 0..ks.len() {
+            if m.get_view(ks[i]) is .Some(val) {
+                w.field_str(ks[i], val)
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+pub fn WorkspaceRule.from_json_value(v: std.json.Value) -> Result<WorkspaceRule, str> {
+    if !v.is_object() { return .Err("expected WorkspaceRule object") }
+    let workspace: u32 = match j_req_u32(v, "workspace") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let output: Option<str> = match j_opt_str(v, "output") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let layout: Option<str> = match j_opt_str(v, "layout") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tiling_mode: Option<str> = match j_opt_str(v, "tiling_mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let gaps: Option<Gaps> = match j_get(v, "gaps") {
+        .None | .Some(.Null) => .None,
+        .Some(gv) => match Gaps.from_json_value(gv) { .Ok(x) => .Some(x), .Err(e) => return .Err(e) },
+    }
+    let persistent: Option<bool> = match j_opt_bool(v, "persistent") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let default_name: Option<str> = match j_opt_str(v, "default_name") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let on_created_empty: Option<str> = match j_opt_str(v, "on_created_empty") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let no_border: Option<bool> = match j_opt_bool(v, "no_border") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let no_rounding: Option<bool> = match j_opt_bool(v, "no_rounding") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let decorate: Option<bool> = match j_opt_bool(v, "decorate") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let float_gaps: Option<CssGaps> = match j_get(v, "float_gaps") {
+        .None | .Some(.Null) => .None,
+        .Some(fv) => match CssGaps.from_json_value(fv) { .Ok(x) => .Some(x), .Err(e) => return .Err(e) },
+    }
+    let animation: Option<str> = match j_opt_str(v, "animation") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let layout_opts: Option<Map<str, str>> = match j_get(v, "layout_opts") {
+        .None | .Some(.Null) => .None,
+        .Some(.Object { keys, values }) => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            let m: Map<str, str> = Map.new<str, str>()
+            for i in 0..n {
+                let val: str = match j_expect_str(vs[i].clone(), "layout_opts") { .Ok(s) => s, .Err(e) => return .Err(e) }
+                m.insert(ks[i].clone(), val)
+            }
+            .Some(m)
+        },
+        .Some(_) => return .Err("invalid type for `layout_opts`"),
+    }
+    .Ok(WorkspaceRule {
+        workspace, output, layout, tiling_mode, gaps, persistent,
+        default_name, on_created_empty, no_border, no_rounding, decorate,
+        float_gaps, animation, layout_opts,
+    })
+}
+
+/// Full runtime configuration snapshot carried on `Event.Config`.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub layout: str,
+    pub layout_extensions: Vec<LayoutExtension> = [],
+    pub widget_extensions: Vec<WidgetExtension> = [],
+    pub wallpaper_extensions: Vec<WallpaperExtension> = [],
+    pub notification_extensions: Vec<NotificationExtension> = [],
+    pub notification_extension: Option<str> = .None,
+    pub logo: bool,
+    pub tutorial: bool,
+    pub bar: Option<str> = .None,
+    pub bar_blur: bool = true,
+    pub binds: Vec<Bind> = [],
+    pub rules: Option<std.json.Value> = .None,
+    pub theme: Option<std.json.Value> = .None,
+    pub gaps: Option<Gaps> = .None,
+    pub border: Option<Border> = .None,
+    pub cursor: Option<Cursor> = .None,
+    pub opacity: Option<Opacity> = .None,
+    pub motion: Option<Motion> = .None,
+    pub group: Option<Group> = .None,
+    pub clock: Option<Clock> = .None,
+    pub bar_widgets: Option<Vec<BarWidget>> = .None,
+    pub bar_items: Option<Vec<BarItem>> = .None,
+    pub focus_crosses_outputs: bool = true,
+    pub tiling_mode: Option<str> = .None,
+    pub workspaces: Vec<WorkspaceRule> = [],
+    pub background_terminal: bool = false,
+    pub wallpaper: Option<str> = .None,
+    pub wallpaper_mode: Option<str> = .None,
+    pub wallpaper_extension: Option<str> = .None,
+    pub wallpaper_options: Option<std.json.Value> = .None,
+    pub output_wallpapers: Vec<OutputWallpaper> = [],
+    pub wallpaper_oled_guard: Option<str> = .None,
+    pub osk: str = "auto",
+    pub dark_mode: bool = true,
+    pub game_mode: bool = false,
+    pub lock_transparent: bool = false,
+    pub decorations: Option<str> = .None,
+    pub layer_rules: Option<std.json.Value> = .None,
+    pub tray: Option<bool> = .None,
+    pub clipboard_history: Option<u64> = .None,
+    pub icon_theme: Option<str> = .None,
+    pub idle: Option<Idle> = .None,
+    pub lid: Option<str> = .None,
+    pub keyboard: Option<Keyboard> = .None,
+    pub input: Option<Map<str, Input>> = .None,
+    pub notifications: Option<Notifications> = .None,
+    pub magnify: Option<Magnify> = .None,
+    pub extensions: Option<Extensions> = .None,
+}
+
+/// Convenience wrapper snapshot for `Config`.
+@derive(std.Eq, std.Show)
+pub struct ConfigSnapshot {
+    pub config: Config,
+}
+
+/// Returns a minimal default `Config` for tests and bootstrapping.
+pub fn Config.minimal(layout: str) -> Config {
+    Config {
+        layout: layout.clone(),
+        layout_extensions: [],
+        widget_extensions: [],
+        wallpaper_extensions: [],
+        notification_extensions: [],
+        notification_extension: .None,
+        logo: true,
+        tutorial: true,
+        bar: .None,
+        bar_blur: true,
+        binds: [],
+        rules: .None,
+        theme: .None,
+        gaps: .None,
+        border: .None,
+        cursor: .None,
+        opacity: .None,
+        motion: .None,
+        group: .None,
+        clock: .None,
+        bar_widgets: .None,
+        bar_items: .None,
+        focus_crosses_outputs: true,
+        tiling_mode: .None,
+        workspaces: [],
+        background_terminal: false,
+        wallpaper: .None,
+        wallpaper_mode: .None,
+        wallpaper_extension: .None,
+        wallpaper_options: .None,
+        output_wallpapers: [],
+        wallpaper_oled_guard: .None,
+        osk: "auto",
+        dark_mode: true,
+        game_mode: false,
+        lock_transparent: false,
+        decorations: .None,
+        layer_rules: .None,
+        tray: .None,
+        clipboard_history: .None,
+        icon_theme: .None,
+        idle: .None,
+        lid: .None,
+        keyboard: .None,
+        input: .None,
+        notifications: .None,
+        magnify: .None,
+        extensions: .None,
+    }
+}
+
+pub fn Config.write_fields(c: Config, mut w: std.json.Writer) {
+    w.field_str("layout", c.layout)
+    if !c.layout_extensions.is_empty() {
+        w.key("layout_extensions")
+        w.begin_array()
+        for i in 0..c.layout_extensions.len() { c.layout_extensions[i].write_json(mut w) }
+        w.end_array()
+    }
+    if !c.widget_extensions.is_empty() {
+        w.key("widget_extensions")
+        w.begin_array()
+        for i in 0..c.widget_extensions.len() { c.widget_extensions[i].write_json(mut w) }
+        w.end_array()
+    }
+    if !c.wallpaper_extensions.is_empty() {
+        w.key("wallpaper_extensions")
+        w.begin_array()
+        for i in 0..c.wallpaper_extensions.len() { c.wallpaper_extensions[i].write_json(mut w) }
+        w.end_array()
+    }
+    if !c.notification_extensions.is_empty() {
+        w.key("notification_extensions")
+        w.begin_array()
+        for i in 0..c.notification_extensions.len() { c.notification_extensions[i].write_json(mut w) }
+        w.end_array()
+    }
+    j_write_opt_str(mut w, "notification_extension", c.notification_extension)
+    w.field_bool("logo", c.logo)
+    w.field_bool("tutorial", c.tutorial)
+    j_write_opt_str(mut w, "bar", c.bar)
+    w.field_bool("bar_blur", c.bar_blur)
+    if !c.binds.is_empty() {
+        w.key("binds")
+        w.begin_array()
+        for i in 0..c.binds.len() { c.binds[i].write_json(mut w) }
+        w.end_array()
+    }
+    j_write_opt_val(mut w, "rules", c.rules)
+    j_write_opt_val(mut w, "theme", c.theme)
+    if c.gaps is .Some(g) { w.key("gaps"); g.write_json(mut w) }
+    if c.border is .Some(b) { w.key("border"); b.write_json(mut w) }
+    if c.cursor is .Some(cur) { w.key("cursor"); cur.write_json(mut w) }
+    if c.opacity is .Some(op) { w.key("opacity"); op.write_json(mut w) }
+    if c.motion is .Some(mo) { w.key("motion"); mo.write_json(mut w) }
+    if c.group is .Some(gr) { w.key("group"); gr.write_json(mut w) }
+    if c.clock is .Some(cl) { w.key("clock"); cl.write_json(mut w) }
+    if c.bar_widgets is .Some(bws) {
+        w.key("bar_widgets")
+        w.begin_array()
+        for i in 0..bws.len() { bws[i].write_json(mut w) }
+        w.end_array()
+    }
+    if c.bar_items is .Some(bis) {
+        w.key("bar_items")
+        w.begin_array()
+        for i in 0..bis.len() { bis[i].write_json(mut w) }
+        w.end_array()
+    }
+    w.field_bool("focus_crosses_outputs", c.focus_crosses_outputs)
+    j_write_opt_str(mut w, "tiling_mode", c.tiling_mode)
+    if !c.workspaces.is_empty() {
+        w.key("workspaces")
+        w.begin_array()
+        for i in 0..c.workspaces.len() { c.workspaces[i].write_json(mut w) }
+        w.end_array()
+    }
+    if c.background_terminal { w.field_bool("background_terminal", true) }
+    j_write_opt_str(mut w, "wallpaper", c.wallpaper)
+    j_write_opt_str(mut w, "wallpaper_mode", c.wallpaper_mode)
+    j_write_opt_str(mut w, "wallpaper_extension", c.wallpaper_extension)
+    j_write_opt_val(mut w, "wallpaper_options", c.wallpaper_options)
+    if !c.output_wallpapers.is_empty() {
+        w.key("output_wallpapers")
+        w.begin_array()
+        for i in 0..c.output_wallpapers.len() { c.output_wallpapers[i].write_json(mut w) }
+        w.end_array()
+    }
+    j_write_opt_str(mut w, "wallpaper_oled_guard", c.wallpaper_oled_guard)
+    w.field_str("osk", c.osk)
+    w.field_bool("dark_mode", c.dark_mode)
+    w.field_bool("game_mode", c.game_mode)
+    w.field_bool("lock_transparent", c.lock_transparent)
+    j_write_opt_str(mut w, "decorations", c.decorations)
+    j_write_opt_val(mut w, "layer_rules", c.layer_rules)
+    j_write_opt_bool(mut w, "tray", c.tray)
+    j_write_opt_u64(mut w, "clipboard_history", c.clipboard_history)
+    j_write_opt_str(mut w, "icon_theme", c.icon_theme)
+    if c.idle is .Some(id) { w.key("idle"); id.write_json(mut w) }
+    j_write_opt_str(mut w, "lid", c.lid)
+    if c.keyboard is .Some(kb) { w.key("keyboard"); kb.write_json(mut w) }
+    if c.input is .Some(m) {
+        w.key("input")
+        w.begin_object()
+        let ks: [str] = m.keys_view()
+        for i in 0..ks.len() {
+            if m.get_view(ks[i]) is .Some(inp) {
+                w.key(ks[i])
+                inp.write_json(mut w)
+            }
+        }
+        w.end_object()
+    }
+    if c.notifications is .Some(nf) { w.key("notifications"); nf.write_json(mut w) }
+    if c.magnify is .Some(mg) { w.key("magnify"); mg.write_json(mut w) }
+    if c.extensions is .Some(ex) { w.key("extensions"); ex.write_json(mut w) }
+}
+
+pub fn Config.from_json_value(v: std.json.Value) -> Result<Config, str> {
+    if !v.is_object() { return .Err("expected Config object") }
+    let layout: str = match j_req_str(v, "layout") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let layout_extensions: Vec<LayoutExtension> = []
+    match j_get(v, "layout_extensions") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let e: LayoutExtension = match LayoutExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                layout_extensions.push(e)
+            }
+        },
+        _ => return .Err("invalid type for `layout_extensions`"),
+    }
+    let widget_extensions: Vec<WidgetExtension> = []
+    match j_get(v, "widget_extensions") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let e: WidgetExtension = match WidgetExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                widget_extensions.push(e)
+            }
+        },
+        _ => return .Err("invalid type for `widget_extensions`"),
+    }
+    let wallpaper_extensions: Vec<WallpaperExtension> = []
+    match j_get(v, "wallpaper_extensions") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let e: WallpaperExtension = match WallpaperExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                wallpaper_extensions.push(e)
+            }
+        },
+        _ => return .Err("invalid type for `wallpaper_extensions`"),
+    }
+    let notification_extensions: Vec<NotificationExtension> = []
+    match j_get(v, "notification_extensions") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let e: NotificationExtension = match NotificationExtension.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                notification_extensions.push(e)
+            }
+        },
+        _ => return .Err("invalid type for `notification_extensions`"),
+    }
+    let notification_extension: Option<str> = match j_opt_str(v, "notification_extension") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let logo: bool = match j_req_bool(v, "logo") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tutorial: bool = match j_req_bool(v, "tutorial") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let bar: Option<str> = match j_opt_str(v, "bar") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let bar_blur: bool = match j_def_bool(v, "bar_blur", true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let binds: Vec<Bind> = []
+    match j_get(v, "binds") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let b: Bind = match Bind.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                binds.push(b)
+            }
+        },
+        _ => return .Err("invalid type for `binds`"),
+    }
+    let rules: Option<std.json.Value> = match j_get(v, "rules") { .None | .Some(.Null) => .None, .Some(x) => .Some(x) }
+    let theme: Option<std.json.Value> = match j_get(v, "theme") { .None | .Some(.Null) => .None, .Some(x) => .Some(x) }
+    let gaps: Option<Gaps> = match j_get(v, "gaps") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Gaps.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let border: Option<Border> = match j_get(v, "border") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Border.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let cursor: Option<Cursor> = match j_get(v, "cursor") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Cursor.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let opacity: Option<Opacity> = match j_get(v, "opacity") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Opacity.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let motion: Option<Motion> = match j_get(v, "motion") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Motion.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let group: Option<Group> = match j_get(v, "group") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Group.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let clock: Option<Clock> = match j_get(v, "clock") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Clock.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let bar_widgets: Option<Vec<BarWidget>> = match j_get(v, "bar_widgets") {
+        .None | .Some(.Null) => .None,
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let out: Vec<BarWidget> = []
+            for i in 0..s.len() {
+                let bw: BarWidget = match BarWidget.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                out.push(bw)
+            }
+            .Some(out)
+        },
+        _ => return .Err("invalid type for `bar_widgets`"),
+    }
+    let bar_items: Option<Vec<BarItem>> = match j_get(v, "bar_items") {
+        .None | .Some(.Null) => .None,
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            let out: Vec<BarItem> = []
+            for i in 0..s.len() {
+                let bi: BarItem = match BarItem.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                out.push(bi)
+            }
+            .Some(out)
+        },
+        _ => return .Err("invalid type for `bar_items`"),
+    }
+    let focus_crosses_outputs: bool = match j_def_bool(v, "focus_crosses_outputs", true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let tiling_mode: Option<str> = match j_opt_str(v, "tiling_mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let workspaces: Vec<WorkspaceRule> = []
+    match j_get(v, "workspaces") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let wr: WorkspaceRule = match WorkspaceRule.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                workspaces.push(wr)
+            }
+        },
+        _ => return .Err("invalid type for `workspaces`"),
+    }
+    let background_terminal: bool = match j_def_bool(v, "background_terminal", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wallpaper: Option<str> = match j_opt_str(v, "wallpaper") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wallpaper_mode: Option<str> = match j_opt_str(v, "wallpaper_mode") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wallpaper_extension: Option<str> = match j_opt_str(v, "wallpaper_extension") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wallpaper_options: Option<std.json.Value> = match j_get(v, "wallpaper_options") { .None | .Some(.Null) => .None, .Some(x) => .Some(x) }
+    let output_wallpapers: Vec<OutputWallpaper> = []
+    match j_get(v, "output_wallpapers") {
+        .None => (),
+        .Some(.List { items }) => {
+            let s: [std.json.Value] = items.slice(0, items.len())
+            for i in 0..s.len() {
+                let ow: OutputWallpaper = match OutputWallpaper.from_json_value(s[i].clone()) { .Ok(x) => x, .Err(er) => return .Err(er) }
+                output_wallpapers.push(ow)
+            }
+        },
+        _ => return .Err("invalid type for `output_wallpapers`"),
+    }
+    let wallpaper_oled_guard: Option<str> = match j_opt_str(v, "wallpaper_oled_guard") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let osk: str = match j_def_str(v, "osk", "auto") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let dark_mode: bool = match j_def_bool(v, "dark_mode", true) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let game_mode: bool = match j_def_bool(v, "game_mode", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let lock_transparent: bool = match j_def_bool(v, "lock_transparent", false) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let decorations: Option<str> = match j_opt_str(v, "decorations") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let layer_rules: Option<std.json.Value> = match j_get(v, "layer_rules") { .None | .Some(.Null) => .None, .Some(x) => .Some(x) }
+    let tray: Option<bool> = match j_opt_bool(v, "tray") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let clipboard_history: Option<u64> = match j_opt_u64(v, "clipboard_history") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let icon_theme: Option<str> = match j_opt_str(v, "icon_theme") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let idle: Option<Idle> = match j_get(v, "idle") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Idle.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let lid: Option<str> = match j_opt_str(v, "lid") { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let keyboard: Option<Keyboard> = match j_get(v, "keyboard") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Keyboard.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let input: Option<Map<str, Input>> = match j_get(v, "input") {
+        .None | .Some(.Null) => .None,
+        .Some(.Object { keys, values }) => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0, n)
+            let vs: [std.json.Value] = values.slice(0, n)
+            let m: Map<str, Input> = Map.new<str, Input>()
+            for i in 0..n {
+                let inp: Input = match Input.from_json_value(vs[i].clone()) { .Ok(x) => x, .Err(e) => return .Err(e) }
+                m.insert(ks[i].clone(), inp)
+            }
+            .Some(m)
+        },
+        _ => return .Err("invalid type for `input`"),
+    }
+    let notifications: Option<Notifications> = match j_get(v, "notifications") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Notifications.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let magnify: Option<Magnify> = match j_get(v, "magnify") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Magnify.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    let extensions: Option<Extensions> = match j_get(v, "extensions") {
+        .None | .Some(.Null) => .None,
+        .Some(x) => match Extensions.from_json_value(x) { .Ok(g) => .Some(g), .Err(e) => return .Err(e) },
+    }
+    .Ok(Config {
+        layout, layout_extensions, widget_extensions, wallpaper_extensions,
+        notification_extensions, notification_extension, logo, tutorial, bar,
+        bar_blur, binds, rules, theme, gaps, border, cursor, opacity, motion,
+        group, clock, bar_widgets, bar_items, focus_crosses_outputs, tiling_mode,
+        workspaces, background_terminal, wallpaper, wallpaper_mode,
+        wallpaper_extension, wallpaper_options, output_wallpapers,
+        wallpaper_oled_guard, osk, dark_mode, game_mode, lock_transparent,
+        decorations, layer_rules, tray, clipboard_history, icon_theme, idle,
+        lid, keyboard, input, notifications, magnify, extensions,
+    })
+}

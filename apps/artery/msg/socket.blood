@@ -1,0 +1,150 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.msg.socket
+
+/// Origin and trust tier of a discovered control socket.
+pub enum Discovered {
+    /// Named explicitly by `--socket`, `$$ARTERY_SOCKET`, `$VIEWPORT_SOCKET`, or `$WAYLAND_DISPLAY`.
+    Named(str)
+    /// Fallback newest socket in `$XDG_RUNTIME_DIR`; peer exe MUST match `/proc/self/exe`.
+    Newest(str)
+}
+
+/// Validate that `path` is a private 0600 AF_UNIX socket owned by effective UID (never a symlink).
+pub fn validate_socket(path: str) -> Result<(), str> needs { artery.sys.ArterySys } {
+    let uid_buf: [u32; 1] = [0]
+    let mode_buf: [u32; 1] = [0]
+    let rc = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err("socket path contains NUL") }; artery.sys.ArterySys.validate_unix_socket(cp, mut uid_buf, mut mode_buf) }
+    if rc == 0 {
+        return .Ok(())
+    }
+    if rc == 1 {
+        return .Err("not a socket (a symlink)")
+    }
+    if rc == 2 {
+        return .Err("not a socket")
+    }
+    if rc == 3 {
+        let euid = artery.sys.ArterySys.geteuid()
+        return .Err("owned by uid ${uid_buf[0]}, not uid $euid")
+    }
+    if rc == 4 {
+        return .Err("mode ${mode_buf[0]}, not 0600")
+    }
+    .Err("cannot stat socket $path (errno ${0 - rc})")
+}
+
+/// Find the newest valid private 0600 `{artery,viewport}-*.sock` inside `runtime_dir`.
+pub fn newest_socket(runtime_dir: str) -> Option<str> needs { std.sys.Fs, artery.sys.ArterySys } {
+    let entries = std.sys.Fs.list(runtime_dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let best_path: Option<str> = .None
+    let best_mtime: i64 = -1
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let prefix_ok = name.starts_with("artery-") || name.starts_with("viewport-")
+        if !prefix_ok || !name.ends_with(".sock") {
+            continue
+        }
+        let full = std.path.join(runtime_dir, name)
+        if validate_socket(full) is .Err(_) {
+            continue
+        }
+        // Prefer artery-* on ties by bumping mtime key conceptually via lexicographic fallback.
+        let mtime = try { std.sys.Fs.stat(full)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        let better = match best_path {
+            .None => true
+            .Some(prev) => mtime > best_mtime || (mtime == best_mtime && full.contains("/artery-") && !prev.contains("/artery-"))
+        }
+        if better {
+            best_path = .Some(full)
+            best_mtime = mtime
+        }
+    }
+    best_path
+}
+
+/// Resolve the control socket path in precedence order:
+/// 1. `$$ARTERY_SOCKET`
+/// 2. `$VIEWPORT_SOCKET`
+/// 3. `$XDG_RUNTIME_DIR/artery-$WAYLAND_DISPLAY.sock`
+/// 4. `$XDG_RUNTIME_DIR/viewport-$WAYLAND_DISPLAY.sock`
+/// 5. Newest private 0600 `{artery,viewport}-*.sock` in `$XDG_RUNTIME_DIR`
+/// No `/tmp` fallback.
+pub fn discover() -> Result<Discovered, str> needs { std.sys.Env, std.sys.Fs, artery.sys.ArterySys } {
+    if std.sys.Env.var("ARTERY_SOCKET") is .Some(p) {
+        if !p.is_empty() {
+            if validate_socket(p) is .Err(detail) {
+                return .Err("$$ARTERY_SOCKET is set but unusable ($p): $detail")
+            }
+            return .Ok(.Named(p))
+        }
+    }
+    if std.sys.Env.var("VIEWPORT_SOCKET") is .Some(p) {
+        if !p.is_empty() {
+            if validate_socket(p) is .Err(detail) {
+                return .Err("$$VIEWPORT_SOCKET is set but unusable ($p): $detail")
+            }
+            return .Ok(.Named(p))
+        }
+    }
+    let runtime = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) if !d.is_empty() => d
+        _ => return .Err("no compositor found: $$ARTERY_SOCKET, $$VIEWPORT_SOCKET and XDG_RUNTIME_DIR are unset (no /tmp fallback); pass --socket"),
+    }
+    let display_refusal: Option<str> = .None
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(disp) {
+        if !disp.is_empty() {
+            let artery_path = std.path.join(runtime, "artery-$disp.sock")
+            if validate_socket(artery_path) is .Ok(_) {
+                return .Ok(.Named(artery_path))
+            } else {
+                let exists = try { std.sys.Fs.exists(artery_path)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    display_refusal = .Some("$artery_path unusable")
+                }
+            }
+            let vp_path = std.path.join(runtime, "viewport-$disp.sock")
+            if validate_socket(vp_path) is .Ok(_) {
+                return .Ok(.Named(vp_path))
+            } else {
+                if display_refusal.is_none() && (try { std.sys.Fs.exists(vp_path)? } catch { std.sys.IoError { .. } => false }) {
+                    display_refusal = .Some("$vp_path unusable")
+                }
+            }
+        }
+    }
+    if newest_socket(runtime) is .Some(path) {
+        return .Ok(.Newest(path))
+    }
+    if display_refusal is .Some(refusal) {
+        return .Err("no compositor found in $runtime ($refusal); pass --socket")
+    }
+    .Err("no compositor found: no private 0600 artery-*.sock or viewport-*.sock in $runtime; pass --socket")
+}
+
+/// Authenticate that the peer on `fd` runs the same executable as `/proc/self/exe`.
+/// Required when connecting to a `Discovered.Newest` socket so plaintext passwords
+/// (e.g. `session.unlock`) cannot be intercepted by a same-UID impostor.
+pub fn authenticate_peer(fd: i32) -> Result<(), str> needs { artery.sys.ArterySys } {
+    let cred = match artery.sys.query_peercred(fd) {
+        .Some(c) => c
+        .None => return .Err("SO_PEERCRED failed on fallback socket; set $$ARTERY_SOCKET or pass --socket"),
+    }
+    let euid = artery.sys.ArterySys.geteuid()
+    if cred.uid != euid {
+        return .Err("fallback socket peer uid ${cred.uid} does not match euid $euid")
+    }
+    let self_path = match artery.sys.read_self_exe() {
+        .Some(p) => p
+        .None => return .Err("cannot resolve /proc/self/exe to authenticate fallback socket"),
+    }
+    let peer_path = match artery.sys.read_peer_exe(cred.pid) {
+        .Some(p) => p
+        .None => return .Err("cannot resolve /proc/${cred.pid}/exe to authenticate fallback socket"),
+    }
+    if self_path != peer_path {
+        return .Err("fallback socket peer exe ($peer_path) does not match compositor ($self_path)")
+    }
+    .Ok(())
+}

@@ -1,0 +1,94 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/dbus_service_ipc.rs`.
+/// Covers D-Bus session-bus claim guard, TLV wire codec round-trip, NetworkManager
+/// AP security/SSID validation, BlueZ device action bounding, and UPower/logind state machine.
+namespace artery.tests
+
+test "dbus session bus ownership guard allows private buses and protects login bus" {
+    assert artery.services.name_flags() == artery.services.NAME_FLAG_ALLOW_REPLACEMENT
+    assert artery.services.is_session_bus("unix:path=/run/user/1000/bus")
+    assert artery.services.is_session_bus("unix:path=/run/user/1000/bus,guid=abc")
+    assert !artery.services.is_session_bus("unix:path=/tmp/mock-private.sock")
+    assert !artery.services.may_claim(false, "unix:path=/run/user/1000/bus")
+    assert artery.services.may_claim(true, "unix:path=/run/user/1000/bus")
+    assert artery.services.may_claim(false, "unix:path=/tmp/mock-private.sock")
+
+    assert artery.services.session_bus_address_from(.Some("unix:path=/custom"), .Some("/run/user/1"), 1) == "unix:path=/custom"
+    assert artery.services.session_bus_address_from(.None, .Some("/tmp/xdg"), 1000) == "unix:path=/tmp/xdg/bus"
+    assert artery.services.session_bus_address_from(.None, .None, 1000) == "unix:path=/run/user/1000/bus"
+}
+
+test "dbus tlv encoder and decoder round-trip mixed primitives" {
+    let enc = artery.services.TlvEncoder.new()
+    enc.push_bool(true)
+    enc.push_u32(42u32)
+    enc.push_i32(-7i32)
+    enc.push_str("org.freedesktop.NetworkManager")
+    enc.push_f64(0.75)
+    assert enc.arg_count == 5u32
+
+    let dec = artery.services.TlvDecoder.new(enc.buf.view_of().to_vec())
+    let ok = try {
+        let b = dec.read_bool()?
+        let u = dec.read_u32()?
+        let i = dec.read_i32()?
+        let s = dec.read_str()?
+        let f = dec.read_f64()?
+        b && u == 42u32 && i == -7i32 && s == "org.freedesktop.NetworkManager" && f == 0.75
+    } catch {
+        _ => false
+    }
+    assert ok
+    assert dec.remaining() == 0
+}
+
+test "networkmanager classifies AP security and validates SSID bounds" {
+    assert artery.services.classify_ap_security(0u32, 0u32, 0u32) == "open"
+    assert artery.services.classify_ap_security(artery.services.NM_AP_PRIVACY, 0u32, 0u32) == "wep"
+    assert artery.services.classify_ap_security(0u32, artery.services.NM_KEY_MGMT_PSK, 0u32) == "psk"
+    assert artery.services.classify_ap_security(0u32, 0u32, artery.services.NM_KEY_MGMT_SAE) == "sae"
+    assert artery.services.classify_ap_security(0u32, 0u32, artery.services.NM_KEY_MGMT_802_1X) == "enterprise"
+    assert artery.services.nm_state_label(artery.services.NM_STATE_CONNECTED_GLOBAL) == "connected"
+    assert artery.services.nm_state_label(artery.services.NM_STATE_CONNECTING) == "connecting"
+    assert artery.services.nm_state_label(0u32) == "disconnected"
+
+    assert artery.services.validate_ssid("HomeWiFi") is .Ok(())
+    assert artery.services.validate_ssid("") is .Err(_)
+    assert artery.services.validate_ssid("123456789012345678901234567890123") is .Err(_)
+}
+
+test "bluetooth actions parse strictly and bound untrusted names" {
+    assert artery.services.BtDeviceAction.parse("pair") == .Some(.Pair)
+    assert artery.services.BtDeviceAction.parse("connect") == .Some(.Connect)
+    assert artery.services.BtDeviceAction.parse("disconnect") == .Some(.Disconnect)
+    assert artery.services.BtDeviceAction.parse("forget") == .Some(.Forget)
+    assert artery.services.BtDeviceAction.parse("format_disk") == .None
+    assert artery.services.BtDeviceAction.requires_agent(.Pair)
+    assert !artery.services.BtDeviceAction.requires_agent(.Connect)
+
+    let dev = artery.services.BluetoothDevice {
+        path: "/org/bluez/hci0/dev_AA_BB",
+        address: "AA:BB:CC:DD:EE:FF",
+        name: "Headset",
+        icon: "audio-headset",
+        paired: true,
+        trusted: true,
+        connected: false,
+        battery: .Some(85u8),
+    }
+    let bounded = artery.services.bound_bt_device(dev)
+    assert bounded.address == "AA:BB:CC:DD:EE:FF"
+    assert bounded.battery == .Some(85u8)
+}
+
+test "power action state machine prevents concurrent actions and validates verbs" {
+    let ps = artery.services.PowerState.new()
+    assert ps.begin_action("suspend") is .Ok(.Suspend)
+    assert ps.begin_action("reboot") is .Err(_)
+    ps.complete_action()
+    assert ps.begin_action("poweroff") is .Ok(.Poweroff)
+    ps.complete_action()
+    assert ps.begin_action("halt_and_catch_fire") is .Err(_)
+    assert artery.services.PowerAction.method(.Suspend) == "Suspend"
+    assert artery.services.PowerAction.can_method(.Reboot) == "CanReboot"
+}

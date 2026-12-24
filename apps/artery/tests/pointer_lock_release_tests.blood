@@ -1,0 +1,50 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/pointer_lock_release.rs`.
+/// Covers pointer-lock activation, release on surface close / unfocus / session lock,
+/// deferred `pointer_refresh_pending` settlement avoiding grab deadlocks, and grab clearing.
+namespace artery.tests
+
+test "pointer lock releases cleanly on surface close and settles without deadlock" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 100, y: 100, width: 800, height: 600 }
+    let vid = add_placed_view(mut state, 400, "game.app", "LockedGame", rect, false)
+
+    // Activate pointer lock and grab.
+    state.input.grab_active = true
+    state.input.constraints.activate(400, .Locked, rect)
+    assert state.input.constraints.active is .Some(_)
+    assert state.input.constraints.pointer_refresh_pending
+
+    // Settle clears deferred flag safely.
+    artery.ipc.settle.settle(mut state)
+    assert !state.input.constraints.pointer_refresh_pending
+
+    // Closing the locked view releases the constraint and schedules refresh.
+    artery.handlers.policy.on_view_closed(mut state, vid, 2000)
+    assert state.input.constraints.active is .None
+    assert state.input.constraints.pointer_refresh_pending
+    artery.ipc.settle.settle(mut state)
+    assert !state.input.constraints.pointer_refresh_pending
+}
+
+test "session lock forcefully releases every active pointer lock and grab" {
+    let state = new_test_state()
+    let rect = artery.state.views.Rect { x: 0, y: 0, width: 1000, height: 700 }
+    let _ = add_placed_view(mut state, 401, "game.app", "Shooter", rect, false)
+    state.input.grab_active = true
+    state.input.constraints.activate(401, .Locked, rect)
+
+    state.lock_session_now()
+    assert state.lock_power.locked
+    assert !state.input.grab_active
+    assert state.input.constraints.active is .None
+    assert state.input.constraints.pointer_refresh_pending
+
+    // Unrelated surface release leaves another surface's active lock intact.
+    state.lock_power.unlock()
+    state.input.constraints.activate(402, .Locked, rect)
+    state.input.constraints.release_for_surface(999)
+    assert state.input.constraints.active is .Some(_)
+    state.input.constraints.release_for_surface(402)
+    assert state.input.constraints.active is .None
+}

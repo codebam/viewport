@@ -1,0 +1,136 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/crash_probes.rs`.
+/// Covers hostile wire-floor geometries, screencopy r#region extremes, capture queue flooding
+/// and lock-time reaping, overlay/clip/frame overflow safety, and session-lock security.
+namespace artery.tests
+
+test "screencopy r#region extremes are rejected safely without overflow" {
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: -10, y: 0, width: 100, height: 100 }, 1920, 1080
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 0, height: 100 }, 1920, 1080
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 2147483640, y: 0, width: 100, height: 100 }, 1920, 1080
+    )
+    assert !artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: -2147483648, y: -2147483648, width: 2147483647, height: 2147483647 }, 1920, 1080
+    )
+    assert artery.state.capture.capture_region_servable(
+        artery.state.views.Rect { x: 0, y: 0, width: 1920, height: 1080 }, 1920, 1080
+    )
+}
+
+test "wire-floor view layout, clip, frame, and overlay rects never panic hit-test or frame build" {
+    let min_i32: i32 = -2_147_483_648
+    let max_i32: i32 = 2_147_483_647
+    let state = new_test_state()
+    let hostile = artery.state.views.Rect { x: min_i32, y: min_i32, width: max_i32, height: max_i32 }
+    let vid = add_placed_view(mut state, 800, "probe", "Hostile", hostile, false)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].clip = .Some(hostile)
+        state.views.items[idx].frame = .Some(hostile)
+        state.views.items[idx].capture_allowed = false
+    }
+    state.overlays.push(artery.state.render_frame.ShellOverlayRect { rect: hostile, blur: true })
+
+    // Hit-test stays finite and safe.
+    let hit = artery.state.capture.surface_under(
+        10.0, 10.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit.kind == .ShellBackdrop
+    let hit_inside = artery.state.capture.surface_under(
+        -10.0, -10.0, false, .None,
+        state.layers.view_of(), state.overlays.view_of(),
+        state.views.items.view_of(), state.stack_order.view_of(),
+    )
+    assert hit_inside.kind == .ShellOverlay
+
+    // Frame build and redaction bounds clamp safely with i64 math.
+    let frames = state.compose_outputs(1000)
+    assert frames.len() == 1
+    let red = artery.state.render_frame.redaction_bounds(
+        hostile, .Some(hostile), .Some(hostile),
+        state.outputs.list[0].logical_rect(), 2.0,
+    )
+    assert red.width >= 0 && red.height >= 0
+
+    // Cursor hotspot at i32::MIN cannot overflow.
+    state.input.cursor.status = .Surface { surface_id: 1, hotspot_x: min_i32, hotspot_y: min_i32 }
+    let cr = state.input.cursor.render_rect(100.0, 100.0)
+    assert cr.width == 24 && cr.height == 24
+}
+
+test "capture queue refuses while locked and reaps all pending captures on lock and timeout" {
+    let state = new_test_state()
+    let r#region = artery.state.views.Rect { x: 0, y: 0, width: 100, height: 100 }
+    let c1 = state.capture.enqueue(.Screencopy, "HEADLESS-1", r#region, 1000, false)
+    let c2 = state.capture.enqueue(.Screenshot, "HEADLESS-1", r#region, 2000, false)
+    assert c1.is_some() && c2.is_some()
+    assert state.capture.pending.len() == 2
+
+    // Locking immediately reaps all queued unlocked captures.
+    state.lock_session_now()
+    assert state.capture.pending.is_empty()
+    assert state.capture.enqueue(.Screencopy, "HEADLESS-1", r#region, 3000, state.lock_power.locked) == .None
+
+    // Unlock and verify timeout reaping.
+    state.lock_power.unlock()
+    let c3 = state.capture.enqueue(.ImageCopyCapture, "HEADLESS-1", r#region, 4000, false)
+    assert c3.is_some()
+    let exp = state.capture.reap_expired(4000 + artery.state.capture.CAPTURE_QUEUE_TIMEOUT_MS)
+    assert exp.len() == 1
+    assert state.capture.pending.is_empty()
+}
+
+test "hostile popup unconstrain and background effect bounds stay finite" {
+    let work = vein.desktop.Rect.new(0i32, 0i32, 1920i32, 1080i32)
+    let pos = vein.desktop.PositionerState.new()
+    pos.width = 100000i32
+    pos.height = 100000i32
+    pos.anchor_rect = vein.desktop.Rect.new(-50000i32, -50000i32, 20i32, 20i32)
+    pos.constraint_adjustment = vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X
+        | vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y
+        | vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X
+        | vein.proto.ENUM_XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y
+    let r = pos.unconstrain(work)
+    assert r.width <= 1920i32 && r.height <= 1080i32
+
+    assert !vein.handlers.check_bg_effect_bounds(65u64, 100u32, 100u32, 1u64, 1u64)
+    assert !vein.handlers.check_bg_effect_bounds(1u64, 4096u32, 4096u32, 1u64, 1u64)
+    assert !vein.handlers.check_bg_effect_bounds(1u64, 100u32, 100u32, 257u64, 1u64)
+    assert !vein.handlers.check_bg_effect_bounds(1u64, 100u32, 100u32, 1u64, 1025u64)
+    assert vein.handlers.check_bg_effect_bounds(1u64, 1920u32, 1080u32, 16u64, 16u64)
+}
+
+test "session lock stays fail-closed black until lock surface draws and handles relock" {
+    let state = new_test_state()
+    state.lock_session_now()
+    let f_black = state.compose_outputs(1000)
+    assert f_black.len() == 1
+    assert f_black[0].lock_override
+    assert f_black[0].fail_closed_black
+    assert frame_has_band(f_black[0], .LockBlack)
+    assert !frame_has_band(f_black[0], .WindowSurface)
+
+    // After shell acknowledges drawn generation and one frame presents, LockSurface draws.
+    let gen = state.lock_power.lock_generation
+    state.lock_power.mark_drawn(gen)
+    state.lock_power.on_frame_presented()
+    assert state.lock_power.is_drawing()
+    let f_drawn = state.compose_outputs(1016)
+    assert f_drawn[0].lock_override
+    assert !f_drawn[0].fail_closed_black
+    assert frame_has_band(f_drawn[0], .LockSurface)
+
+    // Unlock and external lock surface takeover.
+    artery.handlers.on_session_lock_finished(mut state)
+    assert !state.lock_power.locked
+    artery.handlers.on_session_lock_surface_created(mut state, 777)
+    assert state.lock_power.locked
+    assert !state.lock_power.lock_owned_by_shell
+    assert state.lock_power.external_lock_surface_id == .Some(777)
+}

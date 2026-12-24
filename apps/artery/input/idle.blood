@@ -1,0 +1,64 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.input.idle
+
+@derive(Copy, Eq)
+pub enum IdleAction {
+    None
+    Blank
+    Lock
+}
+
+/// Idle timer and protocol/rule inhibitor state.
+pub struct IdleState {
+    pub blank_after_ms: u64 = 0
+    pub lock_after_ms: u64 = 0
+    pub last_activity_ms: u64 = 0
+    pub blanked_for_idle: bool = false
+    pub locked_for_idle: bool = false
+    pub inhibited: bool = false
+    pub inhibitors: Vec<u64> = []
+}
+
+pub fn IdleState.new() -> IdleState {
+    IdleState {}
+}
+
+pub fn IdleState.notify_activity(mut r#self: IdleState, now_ms: u64) {
+    r#self.last_activity_ms = now_ms
+    r#self.blanked_for_idle = false
+    r#self.locked_for_idle = false
+}
+
+pub fn IdleState.add_inhibitor(mut r#self: IdleState, id: u64) {
+    if !r#self.inhibitors.contains(id) {
+        r#self.inhibitors.push(id)
+    }
+    r#self.inhibited = !r#self.inhibitors.is_empty()
+}
+
+pub fn IdleState.remove_inhibitor(mut r#self: IdleState, id: u64) {
+    let keep: Vec<u64> = []
+    for i in 0..r#self.inhibitors.len() {
+        if r#self.inhibitors[i] != id {
+            keep.push(r#self.inhibitors[i])
+        }
+    }
+    r#self.inhibitors = keep
+    r#self.inhibited = !r#self.inhibitors.is_empty()
+}
+
+pub fn IdleState.tick(mut r#self: IdleState, now_ms: u64) -> IdleAction {
+    if r#self.inhibited {
+        return .None
+    }
+    let elapsed = if now_ms > r#self.last_activity_ms { now_ms - r#self.last_activity_ms } else { 0 }
+    if r#self.lock_after_ms > 0 && !r#self.locked_for_idle && elapsed >= r#self.lock_after_ms {
+        r#self.locked_for_idle = true
+        return .Lock
+    }
+    if r#self.blank_after_ms > 0 && !r#self.blanked_for_idle && elapsed >= r#self.blank_after_ms {
+        r#self.blanked_for_idle = true
+        return .Blank
+    }
+    .None
+}

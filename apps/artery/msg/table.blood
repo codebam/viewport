@@ -1,0 +1,473 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.msg.table
+
+/// Spec for a single supported IPC message type.
+pub struct MsgTypeSpec {
+    pub name: str
+    pub fields: Vec<str>
+    pub string_fields: Vec<str>
+    pub hint: str
+}
+
+/// Fields whose values are always JSON arrays (so `--args right` builds `["right"]`).
+pub const ARRAY_FIELDS: [str; 7] = [
+    "args",
+    "rects",
+    "workspaces",
+    "gestures",
+    "enable",
+    "disable",
+    "extensions",
+]
+
+/// Global fields typed as JSON strings (never parsed as numbers/booleans/objects).
+/// Leaf name matching means `--mode.width 2560` checks `width`, not `mode`.
+pub const STRING_FIELDS: [str; 34] = [
+    "args",
+    "state",
+    "name",
+    "command",
+    "chord",
+    "action",
+    "transform",
+    "path",
+    "mode",
+    "target",
+    "orientation",
+    "ssid",
+    "passphrase",
+    "address",
+    "filter",
+    "profile",
+    "provider",
+    "layout",
+    "variant",
+    "model",
+    "lock_command",
+    "device",
+    "accel_profile",
+    "click_method",
+    "scroll_method",
+    "sound_file",
+    "sound_name",
+    "theme",
+    "icon",
+    "title",
+    "app_id",
+    "url",
+    "provider_key",
+    "backend",
+]
+
+/// Complete IPC request table matching `viewport_ipc::Request`.
+pub fn types() -> Vec<MsgTypeSpec> {
+    [
+    MsgTypeSpec {
+        name: "view.layout",
+        fields: ["id", "x", "y", "width", "height", "scale", "clip.*", "frame.*", "floating", "square"],
+        string_fields: [],
+        hint: "--id N [--x N --y N --width N --height N] [--scale F] [--floating] [--square]",
+    },
+    MsgTypeSpec {
+        name: "view.visible",
+        fields: ["id", "visible"],
+        string_fields: [],
+        hint: "--id N [--visible BOOL]",
+    },
+    MsgTypeSpec {
+        name: "view.fullscreen",
+        fields: ["id", "fullscreen"],
+        string_fields: [],
+        hint: "--id N [--fullscreen BOOL]",
+    },
+    MsgTypeSpec {
+        name: "view.maximized",
+        fields: ["id", "maximized"],
+        string_fields: [],
+        hint: "--id N [--maximized BOOL]",
+    },
+    MsgTypeSpec {
+        name: "view.minimized",
+        fields: ["id", "minimized"],
+        string_fields: [],
+        hint: "--id N [--minimized BOOL]",
+    },
+    MsgTypeSpec {
+        name: "view.focus",
+        fields: ["id"],
+        string_fields: [],
+        hint: "--id N",
+    },
+    MsgTypeSpec {
+        name: "view.close",
+        fields: ["id"],
+        string_fields: [],
+        hint: "--id N",
+    },
+    MsgTypeSpec {
+        name: "view.opacity",
+        fields: ["id", "opacity"],
+        string_fields: [],
+        hint: "--id N [--opacity 0..1]",
+    },
+    MsgTypeSpec {
+        name: "view.opacity_rule",
+        fields: ["id", "opacity"],
+        string_fields: [],
+        hint: "--id N [--opacity 0..1]",
+    },
+    MsgTypeSpec {
+        name: "view.capture",
+        fields: ["id", "capture"],
+        string_fields: [],
+        hint: "--id N --capture BOOL",
+    },
+    MsgTypeSpec {
+        name: "view.tearing",
+        fields: ["id", "tearing"],
+        string_fields: [],
+        hint: "--id N --tearing BOOL",
+    },
+    MsgTypeSpec {
+        name: "view.blur",
+        fields: ["id", "blur"],
+        string_fields: [],
+        hint: "--id N --blur BOOL",
+    },
+    MsgTypeSpec {
+        name: "view.idle_inhibit",
+        fields: ["id", "inhibit"],
+        string_fields: [],
+        hint: "--id N --inhibit BOOL",
+    },
+    MsgTypeSpec {
+        name: "view.confine_pointer",
+        fields: ["id", "confine"],
+        string_fields: [],
+        hint: "--id N --confine BOOL",
+    },
+    MsgTypeSpec {
+        name: "view.anr_resolve",
+        fields: ["id", "action"],
+        string_fields: ["action"],
+        hint: "--id N --action wait|kill",
+    },
+    MsgTypeSpec {
+        name: "view.query",
+        fields: ["since"],
+        string_fields: [],
+        hint: "[--since N]",
+    },
+    MsgTypeSpec {
+        name: "output.query",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "output.configure",
+        fields: ["name", "enabled", "mode.*", "scale", "transform", "x", "y", "hdr", "vrr", "mirror", "icc"],
+        string_fields: ["name", "transform", "vrr", "mirror", "icc"],
+        hint: "--name DP-1 [--mode.width W --mode.height H --mode.refresh HZ] [--scale F] [--enabled BOOL]",
+    },
+    MsgTypeSpec {
+        name: "output.confirm",
+        fields: ["name"],
+        string_fields: ["name"],
+        hint: "--name DP-1",
+    },
+    MsgTypeSpec {
+        name: "output.revert",
+        fields: ["name"],
+        string_fields: ["name"],
+        hint: "--name DP-1",
+    },
+    MsgTypeSpec {
+        name: "output.test_add",
+        fields: ["name", "width", "height", "refresh"],
+        string_fields: ["name"],
+        hint: "--name VIRTUAL-1 [--width 1920 --height 1080 --refresh 60]",
+    },
+    MsgTypeSpec {
+        name: "config.query",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "config.save",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "config.reload",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "config.keyboard",
+        fields: ["layout", "variant", "options", "rules", "model", "repeat_rate", "repeat_delay"],
+        string_fields: ["layout", "variant", "options", "rules", "model"],
+        hint: "[--layout us --variant '' --repeat_rate 25 --repeat_delay 600]",
+    },
+    MsgTypeSpec {
+        name: "config.extensions",
+        fields: ["enable", "disable"],
+        string_fields: [],
+        hint: "[--enable NAME] [--disable NAME]",
+    },
+    MsgTypeSpec {
+        name: "settings.apply",
+        fields: ["patch"],
+        string_fields: [],
+        hint: "--patch '{...}'",
+    },
+    MsgTypeSpec {
+        name: "shell.command",
+        fields: ["command", "args"],
+        string_fields: ["command", "args"],
+        hint: "--command NAME [--args ARG]",
+    },
+    MsgTypeSpec {
+        name: "shell.exec",
+        fields: ["command"],
+        string_fields: ["command"],
+        hint: "--command 'CMD'",
+    },
+    MsgTypeSpec {
+        name: "shell.focus",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "shell.overview",
+        fields: ["active"],
+        string_fields: [],
+        hint: "--active BOOL",
+    },
+    MsgTypeSpec {
+        name: "shell.overlay",
+        fields: ["rects", "keep_focus", "blur"],
+        string_fields: [],
+        hint: "[--rects '[{x,y,width,height}]'] [--keep_focus BOOL] [--blur BOOL]",
+    },
+    MsgTypeSpec {
+        name: "background.focus",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "session.query",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "session.lock",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "session.lock.query",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "session.lock.drawn",
+        fields: ["generation"],
+        string_fields: [],
+        hint: "--generation N",
+    },
+    MsgTypeSpec {
+        name: "session.unlock",
+        fields: ["password"],
+        string_fields: ["password"],
+        hint: "--password SECRET",
+    },
+    MsgTypeSpec {
+        name: "input.key",
+        fields: ["keycode", "state"],
+        string_fields: ["state"],
+        hint: "--keycode N --state pressed|released",
+    },
+    MsgTypeSpec {
+        name: "input.button",
+        fields: ["button", "state"],
+        string_fields: ["state"],
+        hint: "--button 272 --state pressed|released",
+    },
+    MsgTypeSpec {
+        name: "input.pointer",
+        fields: ["x", "y"],
+        string_fields: [],
+        hint: "--x F --y F",
+    },
+    MsgTypeSpec {
+        name: "input.scroll",
+        fields: ["dx", "dy"],
+        string_fields: [],
+        hint: "--dx F --dy F",
+    },
+    MsgTypeSpec {
+        name: "osk.key",
+        fields: ["keycode", "state"],
+        string_fields: ["state"],
+        hint: "--keycode N --state pressed|released",
+    },
+    MsgTypeSpec {
+        name: "bind.add",
+        fields: ["chord", "action"],
+        string_fields: ["chord", "action"],
+        hint: "--chord 'Mod4+Return' --action 'exec foot'",
+    },
+    MsgTypeSpec {
+        name: "clipboard.query",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "clipboard.paste",
+        fields: ["id"],
+        string_fields: [],
+        hint: "--id N",
+    },
+    MsgTypeSpec {
+        name: "clipboard.forget",
+        fields: ["id"],
+        string_fields: [],
+        hint: "[--id N]",
+    },
+    MsgTypeSpec {
+        name: "launcher.query",
+        fields: ["filter"],
+        string_fields: ["filter"],
+        hint: "[--filter TEXT]",
+    },
+    MsgTypeSpec {
+        name: "launcher.launch",
+        fields: ["id"],
+        string_fields: ["id"],
+        hint: "--id APP_ID",
+    },
+    MsgTypeSpec {
+        name: "notification.list",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "notification.action",
+        fields: ["id", "action"],
+        string_fields: ["action"],
+        hint: "--id N --action KEY",
+    },
+    MsgTypeSpec {
+        name: "tray.activate",
+        fields: ["id", "button"],
+        string_fields: ["id", "button"],
+        hint: "--id BUS/PATH --button primary|secondary|menu",
+    },
+    MsgTypeSpec {
+        name: "tray.menu.click",
+        fields: ["id", "item"],
+        string_fields: ["id"],
+        hint: "--id BUS/PATH --item N",
+    },
+    MsgTypeSpec {
+        name: "tray.menu.key",
+        fields: ["id", "key"],
+        string_fields: ["id", "key"],
+        hint: "--id BUS/PATH --key NAME",
+    },
+    MsgTypeSpec {
+        name: "extensions.query",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "extensions.reload",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "power.action",
+        fields: ["action"],
+        string_fields: ["action"],
+        hint: "--action suspend|reboot|poweroff",
+    },
+    MsgTypeSpec {
+        name: "ai.login",
+        fields: ["provider"],
+        string_fields: ["provider"],
+        hint: "--provider NAME",
+    },
+    MsgTypeSpec {
+        name: "quit",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    ]
+}
+
+pub fn find_spec(name: str) -> Option<MsgTypeSpec> {
+    let all = types()
+    for i in 0..all.len() {
+        if all[i].name == name {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn field_is_array(leaf: str) -> bool {
+    for i in 0..ARRAY_FIELDS.len() {
+        if ARRAY_FIELDS[i] == leaf {
+            return true
+        }
+    }
+    false
+}
+
+pub fn field_is_string(spec: Option<MsgTypeSpec>, leaf: str) -> bool {
+    if spec is .Some(s) {
+        for i in 0..s.string_fields.len() {
+            if s.string_fields[i] == leaf {
+                return true
+            }
+        }
+    }
+    for i in 0..STRING_FIELDS.len() {
+        if STRING_FIELDS[i] == leaf {
+            return true
+        }
+    }
+    false
+}
+
+pub fn field_allowed(spec: MsgTypeSpec, key: str) -> bool {
+    let dot_idx = key.find(".") catch { NotFound => key.len() }
+    let parent: view str = if dot_idx < key.len() { key[0..dot_idx] } else { key }
+    for i in 0..spec.fields.len() {
+        let allowed = spec.fields[i]
+        if allowed == key {
+            return true
+        }
+        if allowed.ends_with(".*") {
+            let prefix: view str = allowed[0..allowed.len() - 2]
+            if prefix == parent {
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,37 @@
+/// SPDX-License-Identifier: MIT
+///
+/// `artery_shell_gtk`: out-of-process WebKitGTK 6.0 / GTK4 shell with `UserContentManager`
+/// `"viewport"` handler, `SUBFRAME_GUARD`, transparent CSS mode, `Showing` recovery state
+/// machine, single-flight `Drain`, and exit codes `87` (`RETRY_WITHOUT_DMABUF`) /
+/// `88` (`DEGRADED_EXHAUSTED`).
+Package {
+    name: "artery_shell_gtk"
+    src: "."
+    entry: "artery.shell.gtk.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "artery_ipc" }
+        Dep { name: "artery_shell_bridge", caps: [.Fs, .Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "artery_gtk_*",
+        ]
+        linux: Link {
+            c_sources: ["c/artery_gtk_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+            libs: ["webkitgtk-6.0", "gtk-4", "javascriptcoregtk-6.0", "gio-2.0", "gobject-2.0", "glib-2.0"]
+        }
+        macos: Link {
+            c_sources: ["c/artery_gtk_shim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+        }
+    }
+    batches: [
+        Batch { name: "artery_shell_gtk", include: ["apps/artery_shell_gtk/*.blood"], exclude: ["apps/artery_shell_gtk/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/artery_shell_gtk/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,162 @@
+namespace vein.backend
+
+pub const IN_DEVICE_ADDED: u32 = 1u32
+pub const IN_DEVICE_REMOVED: u32 = 2u32
+pub const IN_KEY: u32 = 3u32
+pub const IN_POINTER_MOTION: u32 = 4u32
+pub const IN_POINTER_ABS: u32 = 5u32
+pub const IN_POINTER_BUTTON: u32 = 6u32
+pub const IN_POINTER_AXIS_WHEEL: u32 = 7u32
+pub const IN_POINTER_AXIS_FINGER: u32 = 8u32
+pub const IN_POINTER_AXIS_CONT: u32 = 9u32
+pub const IN_TOUCH_DOWN: u32 = 10u32
+pub const IN_TOUCH_UP: u32 = 11u32
+pub const IN_TOUCH_MOTION: u32 = 12u32
+pub const IN_TOUCH_FRAME: u32 = 13u32
+pub const IN_TOUCH_CANCEL: u32 = 14u32
+pub const IN_TABLET_AXIS: u32 = 15u32
+pub const IN_TABLET_PROXIMITY: u32 = 16u32
+pub const IN_TABLET_TIP: u32 = 17u32
+pub const IN_TABLET_BUTTON: u32 = 18u32
+pub const IN_GESTURE_SWIPE_BEGIN: u32 = 19u32
+pub const IN_GESTURE_SWIPE_UPD: u32 = 20u32
+pub const IN_GESTURE_SWIPE_END: u32 = 21u32
+pub const IN_GESTURE_PINCH_BEGIN: u32 = 22u32
+pub const IN_GESTURE_PINCH_UPD: u32 = 23u32
+pub const IN_GESTURE_PINCH_END: u32 = 24u32
+pub const IN_GESTURE_HOLD_BEGIN: u32 = 25u32
+pub const IN_GESTURE_HOLD_END: u32 = 26u32
+
+pub const DEV_CAP_KEYBOARD: u32 = 1u32
+pub const DEV_CAP_POINTER: u32 = 2u32
+pub const DEV_CAP_TOUCH: u32 = 4u32
+pub const DEV_CAP_TABLET_TOOL: u32 = 8u32
+pub const DEV_CAP_TABLET_PAD: u32 = 16u32
+pub const DEV_CAP_GESTURE: u32 = 32u32
+
+pub const CFG_TAP: u32 = 1u32
+pub const CFG_TAP_BUTTON_MAP: u32 = 2u32
+pub const CFG_NATURAL_SCROLL: u32 = 3u32
+pub const CFG_ACCEL_SPEED: u32 = 4u32
+pub const CFG_ACCEL_PROFILE: u32 = 5u32
+pub const CFG_LEFT_HANDED: u32 = 6u32
+pub const CFG_MIDDLE_EMULATION: u32 = 7u32
+pub const CFG_CLICK_METHOD: u32 = 8u32
+pub const CFG_SCROLL_METHOD: u32 = 9u32
+pub const CFG_DWT: u32 = 10u32
+pub const CFG_3FG_DRAG: u32 = 11u32
+
+@derive(Copy, Show)
+pub struct InputConfig {
+    pub tap_enabled: bool
+    pub tap_button_map_lmr: bool
+    pub natural_scroll: bool
+    pub accel_speed: f64
+    pub accel_profile: i32
+    pub left_handed: bool
+    pub middle_emulation: bool
+    pub click_method: i32
+    pub scroll_method: i32
+    pub dwt_enabled: bool
+    pub three_fg_drag: i32
+}
+
+pub fn InputConfig.default() -> InputConfig {
+    InputConfig {
+        tap_enabled: true,
+        tap_button_map_lmr: false,
+        natural_scroll: false,
+        accel_speed: 0.0,
+        accel_profile: 2i32,
+        left_handed: false,
+        middle_emulation: false,
+        click_method: 2i32,
+        scroll_method: 1i32,
+        dwt_enabled: true,
+        three_fg_drag: 0i32,
+    }
+}
+
+pub struct LibInputContext {
+    pub handle: u64
+}
+
+pub fn LibInputContext.create(seat_id: u64, seat_name: str) -> Option<LibInputContext> needs { VeinBackendSys } {
+    let h: u64 = 0u64
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(seat_name) ?? c"seat0"
+        h = VeinBackendSys.input_create(seat_id, cs)
+    }
+    if h == 0u64 { .None } else { .Some(LibInputContext { handle: h }) }
+}
+
+pub fn LibInputContext.destroy(move c: LibInputContext) needs { VeinBackendSys } {
+    VeinBackendSys.input_destroy(c.handle)
+}
+
+pub fn LibInputContext.fd(c: LibInputContext) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.input_get_fd(c.handle)
+}
+
+pub fn LibInputContext.suspend(c: LibInputContext) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.input_suspend(c.handle)
+}
+
+pub fn LibInputContext.resume(c: LibInputContext) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.input_resume(c.handle)
+}
+
+pub fn LibInputContext.dispatch_and_drain(c: LibInputContext) -> Vec<RawInputEvent> needs { VeinBackendSys } {
+    let _ = VeinBackendSys.input_dispatch(c.handle)
+    let out: Vec<RawInputEvent> = []
+    loop {
+        let ev = RawInputEvent {
+            kind: 0u32,
+            device_id: 0u32,
+            time_usec: 0u64,
+            code: 0u32,
+            state: 0u32,
+            slot: 0i32,
+            _pad: 0u32,
+            dx: 0.0,
+            dy: 0.0,
+            unaccel_dx: 0.0,
+            unaccel_dy: 0.0,
+            v120_x: 0.0,
+            v120_y: 0.0,
+            tool_serial: 0u64,
+            tool_id: 0u64,
+        }
+        let got = VeinBackendSys.input_pop_event(c.handle, mut ev)
+        if got <= 0i32 { break }
+        out.push(ev)
+    }
+    out
+}
+
+pub fn LibInputContext.device_name(c: LibInputContext, device_id: u32) -> str needs { VeinBackendSys } {
+    let buf: Vec<u8> = std.Vec.filled(128u64, 0u8)
+    let n = VeinBackendSys.input_device_name(c.handle, device_id, mut buf.slice_mut(0u64, 128u64), std.ffi.CSize.from_u64(128u64))
+    if n <= 0i32 { return "" }
+    let len = std.num.max(n.to_i64(), 0i64).to_u64()
+    std.text.from_utf8_slice(buf.view_of()[0..len]) ?? ""
+}
+
+pub fn LibInputContext.apply_config(c: LibInputContext, device_id: u32, cfg: InputConfig) needs { VeinBackendSys } {
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_TAP, if cfg.tap_enabled { 1i32 } else { 0i32 })
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_TAP_BUTTON_MAP, if cfg.tap_button_map_lmr { 1i32 } else { 0i32 })
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_NATURAL_SCROLL, if cfg.natural_scroll { 1i32 } else { 0i32 })
+    let _ = VeinBackendSys.input_device_config_f64(c.handle, device_id, CFG_ACCEL_SPEED, cfg.accel_speed)
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_ACCEL_PROFILE, cfg.accel_profile)
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_LEFT_HANDED, if cfg.left_handed { 1i32 } else { 0i32 })
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_MIDDLE_EMULATION, if cfg.middle_emulation { 1i32 } else { 0i32 })
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_CLICK_METHOD, cfg.click_method)
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_SCROLL_METHOD, cfg.scroll_method)
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_DWT, if cfg.dwt_enabled { 1i32 } else { 0i32 })
+    let _ = VeinBackendSys.input_device_config_i32(c.handle, device_id, CFG_3FG_DRAG, cfg.three_fg_drag)
+}
+
+pub fn LibInputContext.set_calibration_matrix(c: LibInputContext, device_id: u32, matrix6: [f32]) -> i32 needs { VeinBackendSys } {
+    if matrix6.len() < 6u64 { return -22i32 }
+    VeinBackendSys.input_device_config_calib_matrix(c.handle, device_id, matrix6)
+}

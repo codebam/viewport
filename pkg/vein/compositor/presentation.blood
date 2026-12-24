@@ -1,0 +1,98 @@
+namespace vein.compositor
+
+pub const CLOCK_MONOTONIC_ID: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub struct PresentationFeedbackEntry {
+    pub feedback_obj_id: u64
+    pub surface_id: u64
+    pub client_id: u64
+    pub commit_seq: u64
+}
+
+/// Tracks wp_presentation feedback objects and posts sync_output/presented/discarded.
+pub struct PresentationState {
+    pub clock_id: u32
+    pub pending: Vec<PresentationFeedbackEntry>
+}
+
+pub fn PresentationState.new() -> PresentationState {
+    PresentationState {
+        clock_id: CLOCK_MONOTONIC_ID,
+        pending: [],
+    }
+}
+
+pub fn PresentationState.handle_bind(p: PresentationState, obj_id: u64) needs { vein.VeinSys } {
+    let args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.uint(p.clock_id)]
+    vein.wl.post_event(obj_id, vein.proto.EV_WP_PRESENTATION_CLOCK_ID, args, [])
+}
+
+pub fn PresentationState.queue_feedback(
+    mut p: PresentationState,
+    feedback_obj_id: u64,
+    surface_id: u64,
+    client_id: u64,
+    commit_seq: u64,
+) {
+    if feedback_obj_id == 0u64 { return }
+    p.pending.push(PresentationFeedbackEntry {
+        feedback_obj_id,
+        surface_id,
+        client_id,
+        commit_seq,
+    })
+}
+
+pub fn PresentationState.discard_surface(mut p: PresentationState, surface_id: u64) needs { vein.VeinSys } {
+    let keep: Vec<PresentationFeedbackEntry> = []
+    for entry in p.pending {
+        if entry.surface_id == surface_id {
+            vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_DISCARDED, [], [])
+            vein.wl.destroy_resource(entry.feedback_obj_id)
+        } else {
+            keep.push(entry)
+        }
+    }
+    p.pending = move keep
+}
+
+pub fn PresentationState.mark_presented(
+    mut p: PresentationState,
+    surface_id: u64,
+    output_obj_id: u64,
+    when: vein.util.MonotonicTime,
+    refresh_ns: u32,
+    seq: u64,
+    flags: u32,
+) needs { vein.VeinSys } {
+    let keep: Vec<PresentationFeedbackEntry> = []
+    for entry in p.pending {
+        if entry.surface_id == surface_id {
+            if output_obj_id != 0u64 {
+                let sync_args: [vein.wl.RawArg; 1] = [vein.wl.RawArg.obj(output_obj_id)]
+                vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT, sync_args, [])
+            }
+            let seq_hi = (seq >> 32u64).to_u32()
+            let seq_lo = (seq & 0xFFFF_FFFFu64).to_u32()
+            let args: [vein.wl.RawArg; 7] = [
+                vein.wl.RawArg.uint(when.tv_sec_hi()),
+                vein.wl.RawArg.uint(when.tv_sec_lo()),
+                vein.wl.RawArg.uint(when.tv_nsec()),
+                vein.wl.RawArg.uint(refresh_ns),
+                vein.wl.RawArg.uint(seq_hi),
+                vein.wl.RawArg.uint(seq_lo),
+                vein.wl.RawArg.uint(flags),
+            ]
+            vein.wl.post_event(entry.feedback_obj_id, vein.proto.EV_WP_PRESENTATION_FEEDBACK_PRESENTED, args, [])
+            vein.wl.destroy_resource(entry.feedback_obj_id)
+        } else {
+            keep.push(entry)
+        }
+    }
+    p.pending = move keep
+}
+
+pub fn PresentationState.pending_count(p: PresentationState) -> u64 {
+    p.pending.len()
+}

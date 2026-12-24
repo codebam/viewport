@@ -1,0 +1,191 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Pure-Blood surface and validated shim wrappers for the WPEPlatform web engine backend.
+namespace artery.web;
+
+/// Maximum DMA-BUF planes representable in one frame.
+pub const MAX_PLANES: u64 = 4
+
+/// Probe bits returned by `wpe_probe()`.
+pub const PROBE_PLATFORM: u32 = 1
+pub const PROBE_WEBKIT: u32 = 2
+pub const PROBE_DIRECT: u32 = 4
+
+/// Native shim C bindings. Raw symbols stay `priv` inside the service so callers
+/// use only validated Blood wrappers below.
+pub extern service WpeShim {
+    priv fn probe() -> u32 = "artery_wpe_probe"
+    priv fn validate_planes(n_planes: u32, @ptr fds: [i32]) -> i32 = "artery_wpe_validate_planes"
+    priv fn map_button(evdev_button: u32) -> u32 = "artery_wpe_map_button"
+    priv fn reload_action_raw(has_current_uri: i32, origin_allowed: i32, has_shell_uri: i32) -> i32 = "artery_wpe_reload_action"
+}
+
+/// One exported DMA-BUF plane descriptor and layout metadata.
+@derive(Eq, Show)
+pub struct Plane {
+    pub fd: i32
+    pub offset: u32
+    pub stride: u32
+}
+
+/// A frame the engine finished painting.
+@derive(Eq, Show)
+pub struct Frame {
+    pub planes: Vec<Plane>
+    pub format: u32
+    pub modifier: u64
+    pub width: u32
+    pub height: u32
+    pub fence_fd: Option<i32>
+}
+
+/// Monotonic generation counter retiring `FrameToken` handles when a web process dies.
+@derive(Eq, Show)
+pub struct FrameGeneration {
+    priv current_gen: u64
+}
+
+pub fn FrameGeneration.new() -> FrameGeneration {
+    FrameGeneration { current_gen: 0 }
+}
+
+pub fn FrameGeneration.current(g: FrameGeneration) -> u64 {
+    g.current_gen
+}
+
+pub fn FrameGeneration.bump(mut g: FrameGeneration) {
+    g.current_gen = g.current_gen + 1
+}
+
+/// Opaque frame token stamped with the web-process generation that minted it.
+@derive(Copy, Eq, Show)
+pub struct FrameToken {
+    pub raw: u64
+    pub generation: u64
+}
+
+pub fn FrameToken.from_raw(raw: u64, generation: u64) -> FrameToken {
+    FrameToken { raw, generation }
+}
+
+pub fn FrameToken.is_live(t: FrameToken, gen: FrameGeneration) -> bool {
+    t.generation == gen.current()
+}
+
+/// Reason a WebKit web process terminated (`WebKitWebProcessTerminationReason`).
+@derive(Copy, Eq, Show)
+pub enum Termination {
+    Crashed
+    ExceededMemoryLimit
+    TerminatedByApi
+}
+
+pub fn termination_from_raw(reason: u32) -> Termination {
+    match reason {
+        1 => .ExceededMemoryLimit
+        2 => .TerminatedByApi
+        _ => .Crashed
+    }
+}
+
+pub fn termination_is_recoverable(t: Termination) -> bool {
+    match t {
+        .TerminatedByApi => false
+        _ => true
+    }
+}
+
+pub fn termination_message(t: Termination) -> str {
+    match t {
+        .Crashed => "the web process crashed"
+        .ExceededMemoryLimit => "the web process exceeded its memory limit"
+        .TerminatedByApi => "the web process was terminated by an API call"
+    }
+}
+
+/// Recovery decision for `WebView::reload` given the current URI and saved shell URL.
+@derive(Copy, Eq, Show)
+pub enum ReloadAction {
+    /// Re-request the current document, bypassing the HTTP cache.
+    Reload
+    /// Load the configured shell URL afresh (recovers off-origin or error pages).
+    LoadShell
+    /// No shell URL recorded to return to.
+    Nothing
+}
+
+/// Pure decision function for off-origin reload recovery.
+pub fn reload_action(current_uri: Option<str>, have_shell_uri: bool) -> ReloadAction {
+    match current_uri {
+        .Some(uri) if artery_ipc.shell_url_allowed(uri) => .Reload
+        _ if have_shell_uri => .LoadShell
+        _ => .Nothing
+    }
+}
+
+/// Validation errors for DMA-BUF frames and display config.
+@derive(Eq, Show)
+pub enum FrameError {
+    InvalidPlaneCount { count: u64 }
+    NegativePlaneFd { plane: u64, fd: i32 }
+    MissingDrmNode
+    WpeUnavailable { detail: str }
+}
+
+/// Validate a DMA-BUF frame descriptor before importing it into the compositor.
+/// Enforces 1..=4 planes and non-negative plane fds.
+pub fn validate_frame_planes(planes: [Plane]) fails { FrameError } {
+    let n = planes.len()
+    if n == 0 || n > MAX_PLANES {
+        fail FrameError.InvalidPlaneCount { count: n }
+    }
+    for i in 0..n {
+        if planes[i].fd < 0 {
+            fail FrameError.NegativePlaneFd { plane: i, fd: planes[i].fd }
+        }
+    }
+}
+
+/// Validate flat plane count and fd array through the C shim as well.
+pub fn shim_validate_planes(fds: [i32]) -> bool needs { WpeShim } {
+    if fds.len() == 0 || fds.len() > MAX_PLANES {
+        return false
+    }
+    WpeShim.validate_planes(fds.len().to_u32(), fds) == 0
+}
+
+/// Probe which WPE shared libraries are loadable via `dlopen` (or compiled directly).
+pub fn wpe_probe() -> u32 needs { WpeShim } {
+    WpeShim.probe()
+}
+
+/// Map evdev pointer button code (0x110..0x112) to WPE button number (1=left, 2=middle, 3=right).
+pub fn map_button(evdev_button: u32) -> u32 needs { WpeShim } {
+    WpeShim.map_button(evdev_button)
+}
+
+/// Display creation configuration. Both `primary_node` and `render_node` are required
+/// because `wpe_drm_device_new` asserts on a NULL primary node.
+@derive(Eq, Show)
+pub struct DisplayConfig {
+    pub primary_node: str
+    pub render_node: str
+    pub format_codes: Vec<u32>
+    pub format_modifiers: Vec<u64>
+}
+
+pub fn DisplayConfig.validate(cfg: DisplayConfig) fails { FrameError } {
+    if cfg.primary_node.is_empty() || cfg.render_node.is_empty() {
+        fail FrameError.MissingDrmNode {}
+    }
+}
+
+/// Re-export the shared JS bridge shim script for engines without `window.webkit`.
+pub fn bridge_shim() -> str {
+    artery_ipc.BRIDGE_SHIM
+}
+
+/// Build a percent-encoded `file://` URL using `artery_ipc.file_url`.
+pub fn file_url(path: str) -> str {
+    artery_ipc.file_url(path)
+}

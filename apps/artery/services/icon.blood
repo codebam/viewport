@@ -1,0 +1,253 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// XDG icon theme lookup, magic-byte validation, ARGB32 pixmap conversion,
+/// SVG rasterization via `pkg/svg` + `pkg/image`, and base64 data URLs.
+namespace artery.services
+
+pub const MAX_ICON_FILE: u64 = 524_288
+pub const MAX_ART_FILE: u64 = 8_388_608
+pub const MAX_ICON_URL: u64 = 32_768
+pub const MAX_ICON_DEPTH: u64 = 3
+
+/// Validate that a theme name is a single safe path component.
+pub fn safe_theme(theme: str) -> bool {
+    !theme.is_empty()
+        && theme != "."
+        && theme != ".."
+        && !theme.contains("/")
+        && !theme.contains("\\")
+        && !theme.starts_with("/")
+}
+
+/// Check file magic bytes against the claimed image extension.
+pub fn content_matches_ext(ext: str, bytes: [u8]) -> bool {
+    if ext == "png" {
+        return bytes.len() >= 8 && bytes[0..8].eq(b"\x89PNG\r\n\x1a\n")
+    }
+    if ext == "jpg" || ext == "jpeg" {
+        return bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff
+    }
+    if ext == "gif" {
+        return bytes.len() >= 6 && (bytes[0..6].eq(b"GIF87a") || bytes[0..6].eq(b"GIF89a"))
+    }
+    if ext == "webp" {
+        return bytes.len() >= 12 && bytes[0..4].eq(b"RIFF") && bytes[8..12].eq(b"WEBP")
+    }
+    if ext == "bmp" {
+        return bytes.len() >= 2 && bytes[0..2].eq(b"BM")
+    }
+    if ext == "avif" {
+        return avif_magic(bytes)
+    }
+    if ext == "svg" {
+        return svg_magic(bytes)
+    }
+    if ext == "svgz" {
+        return bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+    }
+    false
+}
+
+priv fn avif_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 16 || !bytes[4..8].eq(b"ftyp") {
+        return false
+    }
+    let major = bytes[8..12]
+    if major.eq(b"avif") || major.eq(b"avis") {
+        return true
+    }
+    let i: u64 = 16
+    while i + 4 <= bytes.len() {
+        let b = bytes[i..i + 4]
+        if b.eq(b"avif") || b.eq(b"avis") {
+            return true
+        }
+        i += 4
+    }
+    false
+}
+
+priv fn svg_magic(bytes: [u8]) -> bool {
+    let start: u64 = 0
+    if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        start = 3
+    }
+    while start < bytes.len() {
+        let c = bytes[start]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
+        start += 1
+    }
+    if start >= bytes.len() { return false }
+    let head = bytes[start..]
+    if head.len() >= 4 && head[0..4].eq(b"<svg") {
+        return true
+    }
+    let is_xml_prologue = (head.len() >= 5 && head[0..5].eq(b"<?xml"))
+        || (head.len() >= 9 && head[0..9].eq(b"<!DOCTYPE"))
+        || (head.len() >= 4 && head[0..4].eq(b"<!--"))
+    if is_xml_prologue {
+        let limit = if head.len() < 4096 { head.len() } else { 4096 }
+        let i: u64 = 0
+        while i + 4 <= limit {
+            if head[i..i + 4].eq(b"<svg") { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Extract lowercase file extension (without dot), or `""` if none.
+pub fn file_ext_lower(path: str) -> str {
+    let dot: u64 = path.len()
+    let i: u64 = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' { break }
+        if b == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot >= path.len() || dot + 1 >= path.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len() - dot - 1)
+    let j = dot + 1
+    while j < path.len() {
+        let b = path.byte(j)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lo)
+        j += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Base64 encode raw bytes into a standard padded ASCII string.
+pub fn base64_encode(input: [u8]) -> str {
+    let table: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out_len = ((input.len() + 2) / 3) * 4
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let i: u64 = 0
+    while i < input.len() {
+        let b0 = input[i].to_u32()
+        let b1 = if i + 1 < input.len() { input[i + 1].to_u32() } else { 0 }
+        let b2 = if i + 2 < input.len() { input[i + 2].to_u32() } else { 0 }
+        let n = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(table[((n >> 18) & 0x3f).to_u64()])
+        out.push_byte(table[((n >> 12) & 0x3f).to_u64()])
+        if i + 1 < input.len() {
+            out.push_byte(table[((n >> 6) & 0x3f).to_u64()])
+        } else {
+            out.push_byte('=')
+        }
+        if i + 2 < input.len() {
+            out.push_byte(table[(n & 0x3f).to_u64()])
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+/// Convert raw PNG bytes into a bounded `data:image/png;base64,...` URL.
+pub fn png_data_url(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 8 || !bytes[0..8].eq(b"\x89PNG\r\n\x1a\n") || bytes.len() > MAX_ICON_FILE {
+        return .None
+    }
+    let url = "data:image/png;base64,${base64_encode(bytes)}"
+    if url.len() <= MAX_ICON_URL { .Some(url) } else { .None }
+}
+
+/// Convert network-byte-order ARGB32 pixmap to straight RGBA8 pixels.
+pub fn argb32_be_to_rgba8(width: u32, height: u32, argb: [u8]) -> Option<Vec<u8>> {
+    let need = width.to_u64() * height.to_u64() * 4
+    if width == 0 || height == 0 || argb.len() < need {
+        return .None
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(need)
+    let i: u64 = 0
+    while i < need {
+        let a = argb[i]
+        let r = argb[i + 1]
+        let g = argb[i + 2]
+        let b = argb[i + 3]
+        rgba.push(r)
+        rgba.push(g)
+        rgba.push(b)
+        rgba.push(a)
+        i += 4
+    }
+    .Some(rgba)
+}
+
+/// Convert raw ARGB32 network-byte-order pixmap into a PNG data URL via `pkg/image`.
+pub fn pixmap_data_url(width: u32, height: u32, argb: [u8]) -> Option<str> {
+    let rgba = argb32_be_to_rgba8(width, height, argb)?
+    let png = try {
+        image.png_encode(image.Image {
+            w: width,
+            h: height,
+            pixels: move rgba,
+        })?
+    } catch {
+        _ => return .None,
+    }
+    png_data_url(png.view_of())
+}
+
+/// Rasterize an SVG document to a PNG data URL using `pkg/svg` + `pkg/image`.
+pub fn svg_to_png_data_url(doc: [u8], size: u64) -> Option<str> {
+    if !svg_magic(doc) || size == 0 || size > 512 {
+        return .None
+    }
+    let surf = try { svg.render(doc, size, size)? } catch { _ => return .None }
+    let png = try {
+        image.png_encode(image.Image {
+            w: surf.width.to_u32(),
+            h: surf.height.to_u32(),
+            pixels: move surf.pixels,
+        })?
+    } catch {
+        _ => return .None,
+    }
+    png_data_url(png.view_of())
+}
+
+/// Safe cover-art data URL loader: raster formats ONLY (no SVG/HTML), 8 MiB cap.
+pub fn art_data_url(path: str) -> Option<str> needs { std.sys.Fs } {
+    if in_pseudo_filesystem(path) { return .None }
+    let ext = file_ext_lower(path)
+    let mime = if ext == "png" { "image/png" }
+        else if ext == "jpg" || ext == "jpeg" { "image/jpeg" }
+        else if ext == "webp" { "image/webp" }
+        else if ext == "gif" { "image/gif" }
+        else if ext == "bmp" { "image/bmp" }
+        else if ext == "avif" { "image/avif" }
+        else { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    if bytes.len() > MAX_ART_FILE || !content_matches_ext(ext, bytes.view_of()) {
+        return .None
+    }
+    .Some("data:$mime;base64,${base64_encode(bytes.view_of())}")
+}
+
+/// Build the XDG icon base directories in priority order.
+pub fn icon_bases_from(home: Option<str>, data_home: Option<str>, data_dirs: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if data_home is .Some(dh) && !dh.is_empty() {
+        dirs.push(std.path.join(dh, "icons"))
+    } else if home is .Some(h) && !h.is_empty() {
+        dirs.push(std.path.join(h, ".local/share/icons"))
+    }
+    if home is .Some(h) && !h.is_empty() {
+        dirs.push(std.path.join(h, ".icons"))
+    }
+    for d in data_dirs.split(":") {
+        if !d.is_empty() {
+            dirs.push(std.path.join(d, "icons"))
+            dirs.push(std.path.join(d, "pixmaps"))
+        }
+    }
+    dirs
+}

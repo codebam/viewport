@@ -1,0 +1,66 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/protocol_globals.rs`.
+/// Covers wlr-gamma-control/output-power headless invariants, ext-idle-notify timers
+/// and pointer resume, and zwp-idle-inhibit lifetime tied to mapped surfaces/views.
+namespace artery.tests
+
+test "output management initializes headless flag and idle notify cycles blank and lock" {
+    let om = vein.handlers.OutputMgmtState.new(true)
+    assert om.headless
+    assert om.gammas.is_empty()
+    assert om.powers.is_empty()
+
+    let state = new_test_state()
+    state.input.idle.blank_after_ms = 5_000
+    state.input.idle.lock_after_ms = 10_000
+    state.input.idle.notify_activity(1_000)
+
+    assert state.input.idle.tick(5_000) == .None
+    assert state.input.idle.tick(6_000) == .Blank
+    // Repeated tick does not double-fire Blank.
+    assert state.input.idle.tick(7_000) == .None
+
+    // Pointer movement resumes from idle and resets timers.
+    state.input.move_pointer(120.0, 240.0, 8_000)
+    assert !state.input.idle.blanked_for_idle
+    assert !state.input.idle.locked_for_idle
+    assert state.input.idle.tick(12_000) == .None
+    assert state.input.idle.tick(13_000) == .Blank
+    assert state.input.idle.tick(18_000) == .Lock
+}
+
+test "idle inhibitor holds session awake while mapped and releases on unmap or close" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        state.input.idle.blank_after_ms = 2_000
+        state.input.idle.lock_after_ms = 4_000
+        state.input.idle.notify_activity(0)
+
+        let rect = artery.state.views.Rect { x: 0, y: 0, width: 1280, height: 720 }
+        let vid = add_placed_view(mut state, 600, "mpv", "Movie", rect, false)
+
+        dispatch_json(mut state, shell, "{\"type\":\"view.idle_inhibit\",\"id\":$vid,\"inhibit\":true}")
+        assert state.input.idle.inhibited
+        assert state.input.idle.tick(60_000) == .None
+
+        // Closing the view automatically drops its idle inhibitor.
+        artery.handlers.policy.on_view_closed(mut state, vid, 60_500)
+        assert !state.input.idle.inhibited
+        assert state.input.idle.tick(65_000) == .Lock
+    }
+}
+
+test "output power blanking and PrepareForSleep bypass lock_delay" {
+    let state = new_test_state()
+    state.lock_power.lock_delay_ms = 10_000
+    state.lock_power.request_lock(1_000)
+    assert !state.lock_power.locked
+    assert state.lock_power.outputs_blanked
+    assert state.lock_power.lock_delay_deadline_ms == .Some(11_000)
+
+    // Sleep hook ALWAYS locks immediately (never waits for lock_delay).
+    state.lock_power.lock_before_sleep()
+    assert state.lock_power.locked
+    assert state.lock_power.lock_delay_deadline_ms == .None
+}

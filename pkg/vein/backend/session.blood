@@ -1,0 +1,99 @@
+namespace vein.backend
+
+@derive(Copy, Eq, Show)
+pub enum SeatEvent {
+    EnableSeat
+    DisableSeat
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeatDeviceHandle {
+    pub device_id: i32
+    pub fd: i32
+}
+
+@derive(Eq, Show)
+pub enum SessionError {
+    OpenFailed
+    DeviceOpenFailed { path: str, code: i32 }
+    SwitchFailed { code: i32 }
+}
+
+pub struct LibSeatSession {
+    pub handle: u64
+    pub active: bool
+}
+
+pub fn LibSeatSession.open() -> LibSeatSession needs { VeinBackendSys } fails { SessionError } {
+    let h = VeinBackendSys.seat_open()
+    if h == 0u64 { fail .OpenFailed }
+    let active = VeinBackendSys.seat_is_active(h) != 0i32
+    LibSeatSession { handle: h, active }
+}
+
+pub fn LibSeatSession.close(move s: LibSeatSession) needs { VeinBackendSys } {
+    VeinBackendSys.seat_close(s.handle)
+}
+
+pub fn LibSeatSession.fd(s: LibSeatSession) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.seat_get_fd(s.handle)
+}
+
+pub fn LibSeatSession.name(s: LibSeatSession) -> str needs { VeinBackendSys } {
+    let buf: Vec<u8> = std.Vec.filled(128u64, 0u8)
+    let n = VeinBackendSys.seat_name(s.handle, mut buf.slice_mut(0u64, 128u64), std.ffi.CSize.from_u64(128u64))
+    if n <= 0i32 { return "seat0" }
+    let len = std.num.max(n.to_i64(), 0i64).to_u64()
+    std.text.from_utf8_slice(buf.view_of()[0..len]) ?? "seat0"
+}
+
+pub fn LibSeatSession.dispatch(mut s: LibSeatSession, timeout_ms: i32) -> i32 needs { VeinBackendSys } {
+    let rc = VeinBackendSys.seat_dispatch(s.handle, timeout_ms)
+    s.active = VeinBackendSys.seat_is_active(s.handle) != 0i32
+    rc
+}
+
+pub fn LibSeatSession.drain_events(mut s: LibSeatSession) -> Vec<SeatEvent> needs { VeinBackendSys } {
+    let out: Vec<SeatEvent> = []
+    loop {
+        let raw = RawSeatEvent { kind: 0u32, _pad: 0u32 }
+        let got = VeinBackendSys.seat_pop_event(s.handle, mut raw)
+        if got <= 0i32 { break }
+        if raw.kind == SEAT_EV_ENABLE {
+            s.active = true
+            out.push(.EnableSeat)
+        } else if raw.kind == SEAT_EV_DISABLE {
+            s.active = false
+            out.push(.DisableSeat)
+        }
+    }
+    out
+}
+
+pub fn LibSeatSession.switch_session(s: LibSeatSession, session: i32) needs { VeinBackendSys } fails { SessionError } {
+    let rc = VeinBackendSys.seat_switch_session(s.handle, session)
+    if rc < 0i32 {
+        fail SessionError.SwitchFailed { code: rc }
+    }
+}
+
+pub fn LibSeatSession.open_device(s: LibSeatSession, path: str) -> SeatDeviceHandle needs { VeinBackendSys } fails { SessionError } {
+    let out_fd: i32 = -1i32
+    let dev_id: i32 = -1i32
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(path) ?? c""
+        dev_id = VeinBackendSys.seat_open_device(s.handle, cs, mut out_fd)
+    }
+    if dev_id < 0i32 || out_fd < 0i32 {
+        fail SessionError.DeviceOpenFailed { path: path.clone(), code: dev_id }
+    }
+    SeatDeviceHandle { device_id: dev_id, fd: out_fd }
+}
+
+pub fn LibSeatSession.close_device(s: LibSeatSession, dev: SeatDeviceHandle) -> i32 needs { VeinBackendSys } {
+    let rc = VeinBackendSys.seat_close_device(s.handle, dev.device_id)
+    if dev.fd >= 0i32 {
+        VeinBackendSys.seat_fd_close(dev.fd)
+    }
+    rc
+}

@@ -1,170 +1,27 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-#
-# Most of what CI runs, run here instead, before the commit is made.
-#
-# The CI workflow runs on every push and pull request, so this is not the only
-# thing standing between a mistake and `main`; it is the cheaper half of it,
-# before the commit exists rather than after it is pushed. What it runs:
-# `scripts/check-versions.sh`, the vendored-dependency check and the node
-# layout tests (the `shell` job), then `cargo deny`, `fmt`, `clippy` and
-# `test` over the workspace, and a `cargo check` with and without the `wpe`
-# feature (the `rust` job's cargo steps). It adds two things CI does not run:
-# the `wpe` check, which CI cannot afford without a prebuilt wpewebkit — see
-# wpe_check below — and a plain `cargo check --workspace --all-targets`,
-# which CI only reaches through clippy.
-#
-# What it deliberately does not run, all of it in CI and none of it here:
-#
-#   * `cargo build --bin viewport --bin viewport-shell-gtk` and then
-#     `scripts/integration.sh target/debug/viewport` — the `rust` job's
-#     Wayland integration tests. They start a real compositor and drive
-#     Wayland clients through it, which is the slowest thing in that job by
-#     far and not a cost to pay on every commit.
-#   * `nix build .#chromium` — the `rust` job's packaged build. It builds the
-#     shipped derivation in release: the wrapper, the data files and the
-#     out-of-process shell. CI has a runner for that; a commit does not.
-#   * The `excluded-crates` job. The CEF and Servo crates sit outside the
-#     workspace with locks of their own, so no `cargo` step here sees them;
-#     the CEF build compiles libcef_dll against 1.3 GB of engine and the
-#     Servo half is never built automatically — it is compile-checked by hand
-#     with the command in docs/shell-backends.md when its source changes.
-#   * The AddressSanitizer job, which builds its own instrumented toolchain.
-#
-# Enable it once per clone:
-#
-#     git config core.hooksPath .githooks
-#
-# Skip it for a commit that does not need it:
-#
-#     git commit --no-verify
-#
-# It only runs what the staged changes could have broken: touching nothing but
-# a PKGBUILD or a document does not compile anything.
+# Zero-Rust Blood pre-commit checks: version consistency, zero-rust policy,
+# Blood check + test, and shell layout tests when their inputs are staged.
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel)
 cd "$root" || exit 1
 
-# Staged names only. A file changed in the working tree but not staged is not
-# what is about to be committed, and failing on it is how a hook trains people
-# to pass --no-verify by reflex.
 staged=$(git diff --cached --name-only --diff-filter=ACMR)
 [ -n "$staged" ] || exit 0
 
 touches() { printf '%s\n' "$staged" | grep -qE "$1"; }
 
-rust=false
+blood=false
 shell=false
 versions=false
-touches '^(crates/|Cargo\.(toml|lock)$|deny\.toml$|flake\.nix$)' && rust=true
+touches '^(apps/|pkg/|workspace\.blood$|package\.lock$|flake\.nix$|flake\.lock$)' && blood=true
 touches '^(data/shell/|examples/kiosk/|tests/.*\.(js|test\.js)$)' && shell=true
-# `package.json` carries a copy of the version too, and nothing above names
-# it, so a version-only bump there would run nothing.
 touches '^(package\.json$|scripts/check-versions\.sh$)' && versions=true
 
-if ! $rust && ! $shell && ! $versions; then
+if ! $blood && ! $shell && ! $versions; then
     exit 0
 fi
-
-# The one check that does not run on this machine's nix.
-#
-# `nix develop "$root#wpe"` is the shell with the web engine in it, and on a host
-# whose store does not already have wpewebkit that means building WebKit from
-# source — an hour of every core for a `cargo check`, which is how this hook
-# came to be answered with --no-verify. Arch has a built `wpewebkit` package
-# that pacman installs in seconds, so the wpe half runs there instead:
-# scripts/container-full is the image, and the two named volumes are what make
-# every run after the first take seconds.
-#
-# Everything else stays on nix. This is the only configuration nix is
-# expensive for, and a container per check would cost more than it saved.
-wpe_check() {
-    local engine=${CONTAINER_ENGINE:-}
-    if [ -z "$engine" ]; then
-        for candidate in podman docker; do
-            command -v "$candidate" >/dev/null 2>&1 && engine=$candidate && break
-        done
-    fi
-
-    # No container engine: fall back to nix rather than passing a check that
-    # was never run. Slow is the point — it says why, and --no-verify is there
-    # for anyone who cannot wait.
-    if [ -z "$engine" ]; then
-        echo "pre-commit: no podman or docker; falling back to the nix dev shell," >&2
-        echo "pre-commit: which builds wpewebkit from source if the store lacks it" >&2
-        nix develop "$root#wpe" --command cargo check -p viewport --features wpe
-        return
-    fi
-
-    "$engine" build -q -t viewport-check \
-        -f "$root/scripts/container-full/Containerfile" \
-        "$root/scripts/container-full" >/dev/null || return 1
-
-    # A target directory of the container's own, for the same reason the nix
-    # steps have one: a check run against Arch's libraries leaves artefacts
-    # that the host's toolchain would rebuild anyway.
-    #
-    # And one per worktree inside it, which is not a nicety. Every worktree is
-    # mounted at the same `/src`, so Cargo sees the same paths for every one of
-    # them and reuses whatever it built last — a check of this branch failing on
-    # `missing field background_terminal`, a field that exists only in another
-    # worktree entirely. The slug is the worktree's path, so the caching this
-    # volume exists for survives and the aliasing does not.
-    local slug
-    slug=$(printf '%s' "$root" | sha256sum | cut -c1-12)
-    "$engine" run --rm \
-        -v "$root:/src:z" \
-        -v viewport-check-cargo:/root/.cargo \
-        -v viewport-check-target:/target \
-        -e CARGO_TARGET_DIR=/target/$slug \
-        -w /src \
-        viewport-check \
-        bash -lc 'cargo check -p viewport --features wpe'
-}
-
-# The hook's own target directory grows without bound.
-#
-# `cargo test --workspace` links a `viewport` binary close to 500 MB, and every
-# commit that touches a crate leaves another generation of it under deps/, plus
-# the incremental-compilation scratch under incremental/. Measured on one
-# machine after five days of commits: 50 GB, of which 34 GB was incremental/
-# alone across 663 chunks, and 16 GB was deps/ holding 62 generations of the
-# same binary.
-#
-# None of that is a build input. incremental/ is scratch cargo throws away on a
-# cold start, and the stale deps/ generations are unreachable once a fingerprint
-# has moved on. So the directory stays — reuse between commits is the whole
-# reason it exists — but the scratch inside it gets bounded.
-#
-# Threshold is on total size and is checked once per commit, so the common case
-# is one `du`. Override with PRECOMMIT_TARGET_MB.
-precommit_target_prune() {
-    local dir=$root/target/pre-commit
-    local limit_mb=${PRECOMMIT_TARGET_MB:-20480}
-    local keep_days=${PRECOMMIT_TARGET_KEEP_DAYS:-14}
-    [ -d "$dir" ] || return 0
-
-    local kb
-    kb=$(du -sk "$dir" 2>/dev/null | cut -f1)
-    [ -n "$kb" ] || return 0
-    [ "$kb" -le $((limit_mb * 1024)) ] && return 0
-
-    echo "pre-commit: $dir is $((kb / 1024)) MB, over ${limit_mb} MB; dropping stale scratch" >&2
-
-    # Scratch first. Pure cache, no correctness cost, and the bulk of it.
-    rm -rf "$dir/debug/incremental" 2>/dev/null
-
-    # Then generations nothing has asked for in a while. Recent ones stay, so
-    # the next commit still gets its reuse.
-    for sub in deps examples build; do
-        [ -d "$dir/debug/$sub" ] || continue
-        find "$dir/debug/$sub" -type f -mtime +"$keep_days" -delete 2>/dev/null
-    done
-
-    kb=$(du -sk "$dir" 2>/dev/null | cut -f1)
-    echo "pre-commit: $dir is now $(( ${kb:-0} / 1024 )) MB" >&2
-}
 
 failed=0
 step() {
@@ -177,74 +34,30 @@ step() {
     fi
 }
 
-# The version is written across manifests, flakes, lockfiles, the manual page
-# and the AUR recipes; this is what ties them together (scripts/check-versions.sh
-# reads every site).
-# Text-only and instant, so it runs whenever anything the version touches
-# is staged rather than only when one half needs compiling.
-if $versions || $rust || $shell; then
+if $versions || $blood || $shell; then
     step "version consistency" scripts/check-versions.sh
+    step "zero-rust policy" tests/zero-rust-policy.test.sh
 fi
 
 if $shell; then
     step "vendored shell dependencies" scripts/vendor-shell-deps.sh --check
     step "shell layout tests" bash -c '
         set -eu
-        node tests/shell.test.js data/shell tiling
-        node tests/shell.test.js data/shell scrolling
-        node tests/shell.test.js data/shell solar
-        node tests/shell.test.js data/shell matrix
-        node tests/shell.test.js data/shell tiling session
-        node tests/shell.test.js data/shell scrolling session
-        node tests/shell.test.js data/shell solar session
-        node tests/shell.test.js data/shell matrix session
-        node tests/shell.test.js data/shell canvas
-        node tests/shell.test.js data/shell canvas session
+        for m in tiling scrolling solar matrix canvas; do
+            node tests/shell.test.js data/shell "$m"
+            node tests/shell.test.js data/shell "$m" session
+        done
         node tests/kiosk.test.js examples/kiosk
         node tests/wallpaper-oled-snake.test.js
     '
 fi
 
-if $rust; then
-    # A target directory of this hook's own.
-    #
-    # `cargo test` builds the `viewport` binary without `--features wpe`, and
-    # the default target directory is where a working `target/release/viewport`
-    # lives — the one with the web engine compiled in, the one run-drm.sh and
-    # the benchmarks use. Sharing the directory silently replaces it with a
-    # build that comes up grey and says nothing about why. Keeping a separate
-    # one costs disk and one slow first run, and nothing after that.
-    export CARGO_TARGET_DIR=$root/target/pre-commit
-
-    precommit_target_prune
-
-    # The dev shell, because none of this builds without it: the crates link
-    # Smithay, DRM, libinput and libseat, and `nix develop` is what puts them
-    # on the library path. `.#rust` rather than the default shell — it carries
-    # exactly the Rust toolchain and those libraries, and skips WPE and Servo.
-    step "dependency policy, fmt, clippy and tests" nix develop "$root#rust" --command bash -c '
+if $blood; then
+    step "blood check and test" nix develop "$root" --command bash -c '
         set -eu
-        cargo deny check
-        cargo fmt --all --check
-        cargo clippy --workspace --all-targets -- -D warnings
-        cargo test --workspace
+        blood check --all-errors
+        blood test
     '
-
-    # Both halves of the feature flag.
-    #
-    # `--features wpe` is off by default, so a plain check never compiles the
-    # shell, and a `#[cfg(feature = "wpe")]` left attached to the wrong item
-    # compiles clean in whichever configuration is tested and breaks the other.
-    # That has happened: removing a `mod` line left its cfg attribute on the
-    # next module and silently gated the whole of `handlers`, and the build
-    # with the feature on was green throughout.
-    #
-    # `cargo check`, not `build`: this is about whether both configurations
-    # compile, and the wpe one needs pkg-config to find wpe-webkit, which the
-    # `.#wpe` dev shell has and neither `.#rust` nor the default shell does.
-    step "check without the web engine" nix develop "$root#rust" --command \
-        cargo check --workspace --all-targets
-    step "check with the web engine" wpe_check
 fi
 
 if [ "$failed" -ne 0 ]; then

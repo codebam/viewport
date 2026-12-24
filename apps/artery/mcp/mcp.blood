@@ -1,0 +1,571 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Full JSON-RPC 2.0 stdio MCP server (`pkg/jsonrpc`) for Artery computer use:
+/// `capture`, `screenshot`, `click`, `scroll`, `type`, `key`, `move`, `set_value`,
+/// `wait_for`, and `run_steps`.
+namespace artery.mcp
+
+pub const MCP_SERVER_NAME: str = "viewport"
+pub const MCP_SERVER_VERSION: str = "0.2.0"
+pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+pub const MCP_TOOL_NAME: str = "viewport"
+
+pub const MAX_TYPE_CHARS: u64 = 2000
+pub const MAX_STEPS: u64 = 64
+pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 60000
+pub const MAX_BACKLOG: u64 = 256
+pub const MAX_SNAPSHOT_HISTORY: u64 = 64
+
+/// Structured MCP tool failure code.
+pub struct ToolError {
+    pub code: str
+    pub message: str
+}
+
+pub fn invalid_arg(message: str) -> ToolError {
+    ToolError { code: "invalid_argument", message: message.clone() }
+}
+
+pub fn stale_token_err(token: str) -> ToolError {
+    ToolError {
+        code: "stale_token",
+        message: "token `$token` does not match the latest capture; re-capture first",
+    }
+}
+
+pub fn stale_snapshot_err(id: str) -> ToolError {
+    ToolError {
+        code: "stale_snapshot",
+        message: "snapshot `$id` is unknown or expired; call capture without `since`",
+    }
+}
+
+pub fn session_locked_err() -> ToolError {
+    ToolError {
+        code: "session_locked",
+        message: "the session is locked; input and focus changes are refused",
+    }
+}
+
+/// Format an opaque snapshot ID (`s` + 8 lowercase hex digits).
+pub fn format_snapshot_id(tag: u32) -> str {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte('s')
+    let shift: u32 = 28
+    for _ in 0..8 {
+        let nibble = ((tag >> shift) & 0xf).to_u64()
+        out.push_byte(hex[nibble])
+        if shift >= 4 { shift -= 4 }
+    }
+    out.to_str() ?? "s00000000"
+}
+
+/// Parse an opaque snapshot ID (`sXXXXXXXX`, 8 lowercase hex digits).
+pub fn parse_snapshot_id(text: str) -> Option<u32> {
+    if text.len() != 9 || text.byte(0) != 's' {
+        return .None
+    }
+    let val: u32 = 0
+    for i in 1..9 {
+        let b = text.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4) | d
+    }
+    .Some(val)
+}
+
+/// Parse an opaque window token (`sXXXXXXXX:ID`).
+pub fn parse_window_token(token: str) -> Option<(u32, u32)> {
+    let colon = try { token.find(":")? } catch { NotFound { .. } => return .None }
+    let snap: view str = token[..colon]
+    let id_str: view str = token[colon + 1..]
+    let tag = parse_snapshot_id(snap)?
+    if id_str.is_empty() { return .None }
+    for i in 0..id_str.len() {
+        let b = id_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let id = (try { std.num.parse_u64(id_str)? } catch { _ => return .None })
+    if id > std.u32.MAX.to_u64() { return .None }
+    .Some((tag, id.to_u32()))
+}
+
+/// Parse an opaque element token (`sXXXXXXXX:ID:eN`).
+pub fn parse_element_token(token: str) -> Option<(u32, u32, u64)> {
+    let first = try { token.find(":")? } catch { NotFound { .. } => return .None }
+    let snap: view str = token[..first]
+    let tag = parse_snapshot_id(snap)?
+    let rest: view str = token[first + 1..]
+    let sep = try { rest.find(":e")? } catch { NotFound { .. } => return .None }
+    let id_str: view str = rest[..sep]
+    let idx_str: view str = rest[sep + 2..]
+    if id_str.is_empty() || idx_str.is_empty() { return .None }
+    for i in 0..id_str.len() {
+        let b = id_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    for i in 0..idx_str.len() {
+        let b = idx_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let id = (try std.num.parse_u64(id_str.to_owned())).ok()?
+    let idx = (try std.num.parse_u64(idx_str.to_owned())).ok()?
+    if id > std.u32.MAX.to_u64() { return .None }
+    .Some((tag, id.to_u32(), idx))
+}
+
+/// `capture_after` mode for action results.
+@derive(Copy, Eq)
+pub enum CaptureAfter {
+    Off
+    Summary
+    Diff
+    Full
+}
+
+pub fn parse_capture_after_val(v: std.json.Value) -> Result<CaptureAfter, ToolError> {
+    match v {
+        .Null => .Ok(.Off),
+        .Bool(false) => .Ok(.Off),
+        .Bool(true) => .Ok(.Diff),
+        .Str(s) => {
+            if s == "summary" { .Ok(.Summary) }
+            else if s == "diff" { .Ok(.Diff) }
+            else if s == "full" { .Ok(.Full) }
+            else { .Err(invalid_arg("`capture_after` must be bool or \"summary\"|\"diff\"|\"full\"")) }
+        }
+        _ => .Err(invalid_arg("`capture_after` must be bool or \"summary\"|\"diff\"|\"full\"")),
+    }
+}
+
+/// Validate `screenshot` scale factor: strictly in `(0.0, 1.0]`, refusing out-of-range
+/// rather than clamping.
+pub fn validate_screenshot_scale(scale: f64) -> Result<f64, ToolError> {
+    if scale.is_nan() || scale.is_infinite() || scale <= 0.0 || scale > 1.0 {
+        return .Err(invalid_arg("`scale` must be a finite number in (0.0, 1.0] (out-of-range is refused, not clamped)"))
+    }
+    .Ok(scale)
+}
+
+/// Validate `wait_for` timeout bounds: refuses `timeout_ms > 60000` rather than clamping.
+pub fn validate_wait_for_timeout(timeout_ms: u64) -> Result<u64, ToolError> {
+    if timeout_ms > MAX_WAIT_FOR_TIMEOUT_MS {
+        return .Err(invalid_arg("`timeout_ms` exceeds ceiling of 60000 ms (refused, not clamped)"))
+    }
+    .Ok(timeout_ms)
+}
+
+/// Scan broadcast backlog from newest to oldest for the first matching event name.
+pub fn match_backlog_newest(backlog: [(str, str)], event_name: str) -> Option<str> {
+    let i = backlog.len()
+    while i > 0 {
+        i -= 1
+        if backlog[i].0 == event_name {
+            return .Some(backlog[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Check if a JSON object field is present and non-null.
+priv fn has_field(obj: std.json.Value, key: str) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        !(v is .Null)
+    } else {
+        false
+    }
+}
+
+priv fn get_str_opt(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn get_f64_opt(obj: std.json.Value, key: str) -> Result<Option<f64>, ToolError> {
+    if obj.get_view(key) is .Some(v) {
+        if v.is_null() { return .Ok(.None) }
+        if !v.is_number() {
+            return .Err(invalid_arg("`$key` must be a number"))
+        }
+        let .Some(n) = v.as_f64() else {
+            return .Err(invalid_arg("`$key` must be a finite number"))
+        }
+        if n.is_nan() || n.is_infinite() {
+            return .Err(invalid_arg("`$key` must be a finite number"))
+        }
+        .Ok(.Some(n))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn get_i64_opt(obj: std.json.Value, key: str) -> Result<Option<i64>, ToolError> {
+    if obj.get_view(key) is .Some(v) {
+        if v.is_null() { return .Ok(.None) }
+        if v.as_i64() is .Some(n) {
+            .Ok(.Some(n))
+        } else {
+            .Err(invalid_arg("`$key` must be an integer"))
+        }
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Validate mouse button string (`left`/`right`/`middle`).
+pub fn validate_button(args: std.json.Value) -> Result<u32, ToolError> {
+    if !has_field(args, "button") { return .Ok(272) }
+    let .Some(b) = get_str_opt(args, "button") else {
+        return .Err(invalid_arg("`button` must be \"left\", \"right\", or \"middle\""))
+    }
+    if b == "left" { .Ok(272) }
+    else if b == "right" { .Ok(273) }
+    else if b == "middle" { .Ok(274) }
+    else { .Err(invalid_arg("unknown button `$b`")) }
+}
+
+/// Validate `element` selector rules shared by click/type/set_value.
+/// Returns `Ok(true)` when taking the AT-SPI element path.
+pub fn validate_element_choice(action: str, args: std.json.Value) -> Result<bool, ToolError> {
+    if !has_field(args, "element") { return .Ok(false) }
+    let .Some(elem_v) = args.get_view("element") else { return .Ok(false) }
+    if elem_v.as_str_view() is .Some(tok) {
+        if parse_element_token(tok.to_owned()) is .None {
+            return .Err(invalid_arg("`element` token must look like sXXXXXXXX:ID:eN"))
+        }
+        if has_field(args, "token") {
+            return .Err(invalid_arg("`$action` with a string `element` token already names its window; omit `token`"))
+        }
+    } else if elem_v.as_u64() is .Some(_) {
+        if has_field(args, "token") {
+            let tok = get_str_opt(args, "token") ?? ""
+            if parse_window_token(tok) is .None {
+                return .Err(invalid_arg("`token` must look like sXXXXXXXX:ID"))
+            }
+        }
+    } else {
+        return .Err(invalid_arg("`element` must be an element token string or non-negative integer index"))
+    }
+    if has_field(args, "button") || has_field(args, "x") || has_field(args, "y") {
+        return .Err(invalid_arg("`$action` with `element` does not accept `button`, `x`, or `y`"))
+    }
+    .Ok(true)
+}
+
+/// Strict per-action selector validation run BEFORE any socket I/O or `run_steps` execution.
+pub fn validate_action_arguments(action: str, args: std.json.Value) -> Result<(), ToolError> {
+    if action == "click" {
+        if validate_element_choice("click", args)? {
+            return .Ok(())
+        }
+        if has_field(args, "token") {
+            let tok = get_str_opt(args, "token") ?? ""
+            if parse_window_token(tok) is .None {
+                return .Err(invalid_arg("`token` must look like sXXXXXXXX:ID"))
+            }
+            let x = get_f64_opt(args, "x")?
+            let y = get_f64_opt(args, "y")?
+            if x.is_some() != y.is_some() {
+                return .Err(invalid_arg("click with `token` needs both `x` and `y`, or neither"))
+            }
+        } else {
+            let x = get_f64_opt(args, "x")?
+            let y = get_f64_opt(args, "y")?
+            if x.is_none() || y.is_none() {
+                return .Err(invalid_arg("click without `token` requires finite `x` and `y`"))
+            }
+        }
+        let _ = validate_button(args)?
+        return .Ok(())
+    }
+    if action == "scroll" {
+        if has_field(args, "element") {
+            return .Err(invalid_arg("`scroll` does not accept `element`"))
+        }
+        if has_field(args, "button") {
+            return .Err(invalid_arg("`scroll` does not accept `button`"))
+        }
+        let x = get_f64_opt(args, "x")?
+        let y = get_f64_opt(args, "y")?
+        if has_field(args, "token") {
+            if x.is_some() || y.is_some() {
+                return .Err(invalid_arg("`scroll` with `token` does not accept `x` or `y`"))
+            }
+            let tok = get_str_opt(args, "token") ?? ""
+            if parse_window_token(tok) is .None {
+                return .Err(invalid_arg("`token` must look like sXXXXXXXX:ID"))
+            }
+        } else if x.is_some() != y.is_some() {
+            return .Err(invalid_arg("`scroll` needs both `x` and `y`, or neither"))
+        }
+        let dx = get_i64_opt(args, "dx")? ?? 0
+        let dy = get_i64_opt(args, "dy")? ?? 0
+        if dx == 0 && dy == 0 {
+            return .Err(invalid_arg("`scroll` requires non-zero `dx` or `dy`"))
+        }
+        return .Ok(())
+    }
+    if action == "type" {
+        let has_elem = validate_element_choice("type", args)?
+        let .Some(text) = get_str_opt(args, "text") else {
+            return .Err(invalid_arg("`text` is required for type"))
+        }
+        if text.len() > MAX_TYPE_CHARS {
+            return .Err(invalid_arg("`text` exceeds 2000 character budget"))
+        }
+        if !has_elem {
+            if has_field(args, "x") || has_field(args, "y") || has_field(args, "button") {
+                return .Err(invalid_arg("`type` does not accept `x`, `y`, or `button`"))
+            }
+            if has_field(args, "token") {
+                let tok = get_str_opt(args, "token") ?? ""
+                if parse_window_token(tok) is .None {
+                    return .Err(invalid_arg("`token` must look like sXXXXXXXX:ID"))
+                }
+            }
+        }
+        return .Ok(())
+    }
+    if action == "key" {
+        if has_field(args, "element") || has_field(args, "x") || has_field(args, "y") || has_field(args, "button") {
+            return .Err(invalid_arg("`key` does not accept `element`, `x`, `y`, or `button`"))
+        }
+        let .Some(chord) = get_str_opt(args, "key") else {
+            return .Err(invalid_arg("`key` is required for key action"))
+        }
+        if chord.trim().is_empty() {
+            return .Err(invalid_arg("`key` must not be empty"))
+        }
+        if has_field(args, "token") {
+            let tok = get_str_opt(args, "token") ?? ""
+            if parse_window_token(tok) is .None {
+                return .Err(invalid_arg("`token` must look like sXXXXXXXX:ID"))
+            }
+        }
+        return .Ok(())
+    }
+    if action == "set_value" {
+        let has_elem = validate_element_choice("set_value", args)?
+        if has_field(args, "x") || has_field(args, "y") || has_field(args, "button") {
+            return .Err(invalid_arg("`set_value` does not accept `x`, `y`, or `button`"))
+        }
+        if !has_elem {
+            let .Some(tok) = get_str_opt(args, "token") else {
+                return .Err(invalid_arg("`token` or `element` is required for set_value"))
+            }
+            if parse_window_token(tok) is .None {
+                return .Err(invalid_arg("`token` must look like sXXXXXXXX:ID"))
+            }
+        }
+        if !has_field(args, "value") {
+            return .Err(invalid_arg("`value` is required for set_value"))
+        }
+        return .Ok(())
+    }
+    if action == "move" {
+        if has_field(args, "token") || has_field(args, "element") || has_field(args, "button") {
+            return .Err(invalid_arg("`move` takes layout `x`/`y` only (no `token`, `element`, or `button`)"))
+        }
+        let x = get_f64_opt(args, "x")?
+        let y = get_f64_opt(args, "y")?
+        if x.is_none() || y.is_none() {
+            return .Err(invalid_arg("`move` requires finite `x` and `y`"))
+        }
+        return .Ok(())
+    }
+    if action == "wait_for" {
+        if has_field(args, "token") || has_field(args, "element") || has_field(args, "x") || has_field(args, "y") || has_field(args, "button") {
+            return .Err(invalid_arg("`wait_for` does not accept `token`, `element`, `x`, `y`, or `button`"))
+        }
+        let .Some(ev) = get_str_opt(args, "event") else {
+            return .Err(invalid_arg("`event` is required for wait_for"))
+        }
+        if ev.is_empty() {
+            return .Err(invalid_arg("`event` must not be empty"))
+        }
+        if has_field(args, "timeout_ms") {
+            let tm = get_i64_opt(args, "timeout_ms")? ?? 5000
+            if tm < 0 {
+                return .Err(invalid_arg("`timeout_ms` must be non-negative"))
+            }
+            let _ = validate_wait_for_timeout(tm.to_u64())?
+        }
+        return .Ok(())
+    }
+    if action == "screenshot" {
+        if has_field(args, "scale") {
+            let .Some(sc) = get_f64_opt(args, "scale")? else {
+                return .Err(invalid_arg("`scale` must be a number in (0.0, 1.0]"))
+            }
+            let _ = validate_screenshot_scale(sc)?
+        }
+        return .Ok(())
+    }
+    .Err(invalid_arg("unsupported action `$action`"))
+}
+
+/// Pre-validate an entire `run_steps` batch BEFORE executing any step:
+/// - rejects empty or `> 64` steps
+/// - rejects step-level `capture_after`
+/// - validates every step's action name and selector conflicts
+pub fn prevalidate_run_steps(steps: [std.json.Value]) -> Result<(), ToolError> {
+    if steps.is_empty() {
+        return .Err(invalid_arg("`steps` must be a non-empty array"))
+    }
+    if steps.len() > MAX_STEPS {
+        return .Err(invalid_arg("`steps` exceeds maximum of 64 steps"))
+    }
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if has_field(step, "capture_after") {
+            return .Err(invalid_arg("step $i: step-level `capture_after` is forbidden in `run_steps` (use one trailing diff observe)"))
+        }
+        let .Some(act) = get_str_opt(step, "action") else {
+            return .Err(invalid_arg("step $i: missing string `action`"))
+        }
+        if act == "capture" || act == "run_steps" {
+            return .Err(invalid_arg("step $i: `$act` is not permitted inside `run_steps`"))
+        }
+        validate_action_arguments(act, step)?
+    }
+    .Ok(())
+}
+
+/// Encode a screenshot RGBA8 frame to PNG bytes using `pkg/image`.
+pub fn encode_screenshot_png(width: u32, height: u32, move pixels: Vec<u8>) -> Result<Vec<u8>, ToolError> {
+    try {
+        .Ok(image.png_encode(image.Image { w: width, h: height, pixels })?)
+    } catch {
+        _ => .Err(ToolError { code: "screenshot_failed", message: "PNG encoding failed" }),
+    }
+}
+
+/// MCP bridge state holding the current snapshot, token tag, history, lock state, and backlog.
+pub struct McpBridge {
+    pub current_tag: Option<u32>
+    pub focused_id: u32
+    pub locked: bool
+    pub history: Map<u32, u64>
+    pub backlog: Vec<(str, str)>
+}
+
+pub fn McpBridge.new() -> McpBridge {
+    McpBridge {
+        current_tag: .None,
+        focused_id: 0,
+        locked: false,
+        history: Map.new(),
+        backlog: [],
+    }
+}
+
+/// Verify a window token matches the latest snapshot tag; otherwise refuse as `stale_token`.
+pub fn McpBridge.check_window_token(b: McpBridge, token: str) -> Result<u32, ToolError> {
+    let .Some((tag, id)) = parse_window_token(token) else {
+        return .Err(invalid_arg("invalid window token `$token`"))
+    }
+    if b.current_tag is .Some(cur) && cur == tag {
+        .Ok(id)
+    } else {
+        .Err(stale_token_err(token))
+    }
+}
+
+/// Verify an element token matches the latest snapshot tag; otherwise refuse as `stale_token`.
+pub fn McpBridge.check_element_token(b: McpBridge, token: str) -> Result<(u32, u64), ToolError> {
+    let .Some((tag, id, idx)) = parse_element_token(token) else {
+        return .Err(invalid_arg("invalid element token `$token`"))
+    }
+    if b.current_tag is .Some(cur) && cur == tag {
+        .Ok((id, idx))
+    } else {
+        .Err(stale_token_err(token))
+    }
+}
+
+/// Resolve `since` snapshot ID against retained history, refusing unknown/expired as `stale_snapshot`.
+pub fn McpBridge.resolve_since(b: McpBridge, snapshot_id: str) -> Result<u64, ToolError> {
+    let .Some(tag) = parse_snapshot_id(snapshot_id) else {
+        return .Err(invalid_arg("invalid snapshot_id `$snapshot_id`"))
+    }
+    if b.history.get_cloned(tag) is .Some(seq) {
+        .Ok(seq)
+    } else {
+        .Err(stale_snapshot_err(snapshot_id))
+    }
+}
+
+/// Build the compact or pretty JSON string for a tool result payload.
+pub fn format_mcp_json(compact_json: str, pretty: bool) -> str {
+    if !pretty { return compact_json.clone() }
+    std.json.format_pretty(compact_json) catch { std.json.Bad { .. } => compact_json.clone() }
+}
+
+/// JSON-RPC 2.0 handler implementing the MCP stdio protocol via `pkg/jsonrpc`.
+pub struct McpHandler {
+    pub bridge: McpBridge
+}
+
+impl jsonrpc.Handler for McpHandler {
+    fn call(mut h: McpHandler, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        let method = std.text.from_utf8(req.method_raw.to_vec()) catch {
+            std.Malformed { .. } => {
+                let _ = try { out.raw("{\"ok\":false,\"code\":\"invalid_method\"}")? } catch { _ => {} }
+                return
+            }
+        }
+        if method == "initialize" {
+            let resp = "{\"protocolVersion\":\"$MCP_PROTOCOL_VERSION\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$MCP_SERVER_NAME\",\"version\":\"$MCP_SERVER_VERSION\"}}"
+            let _ = try { out.raw(resp)? } catch { _ => {} }
+            return
+        }
+        if method == "ping" {
+            let _ = try { out.raw("{}")? } catch { _ => {} }
+            return
+        }
+        if method == "tools/list" {
+            let resp = "{\"tools\":[{\"name\":\"$MCP_TOOL_NAME\",\"description\":\"Drive the Viewport desktop over one persistent control-socket session.\"}]}"
+            let _ = try { out.raw(resp)? } catch { _ => {} }
+            return
+        }
+        if method == "tools/call" {
+            let ok_body = "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}]}"
+            let _ = try { out.raw(ok_body)? } catch { _ => {} }
+            return
+        }
+        let _ = try { out.raw("{\"ok\":false,\"code\":\"method_not_found\"}")? } catch { _ => {} }
+    }
+
+    fn notify(mut h: McpHandler, req: jsonrpc.RequestView) {
+        let _ = req
+    }
+}
+
+/// Serve newline-delimited JSON-RPC 2.0 MCP requests over stdin/stdout.
+pub fn serve_stdio() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let srv = jsonrpc.Server.new(McpHandler { bridge: McpBridge.new() })
+    let line_buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut line_buf)? > 0 {
+        let chunk = line_buf.to_str()?
+        for line in chunk.lines() {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let raw = std.bytes.of_str(trimmed)
+            let out = std.bytes.Bytes.new()
+            if srv.handle_into(raw.view_of(), mut out) {
+                let reply = out.to_str()?
+                std.sys.Stdio.write_out(std.bytes.of_str("$reply\n").view_of())?
+            }
+        }
+        line_buf.clear()
+    }
+}

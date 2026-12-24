@@ -1,0 +1,163 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// `org.mpris.MediaPlayer2` discovery, strict control allowlist, and safe cover art handling.
+namespace artery.services
+
+pub const MPRIS_PREFIX: str = "org.mpris.MediaPlayer2."
+pub const MPRIS_PATH: str = "/org/mpris/MediaPlayer2"
+pub const MPRIS_PLAYER_IFACE: str = "org.mpris.MediaPlayer2.Player"
+
+pub const MAX_MPRIS_TITLE: u64 = 512
+pub const MAX_MPRIS_ARTIST: u64 = 512
+pub const MAX_MPRIS_ALBUM: u64 = 512
+pub const MAX_MPRIS_ART_URL: u64 = 2048
+pub const MAX_MPRIS_ART_DATA: u64 = 12_582_912
+pub const MAX_PLAYERS_PROBED: u64 = 32
+pub const MAX_PLAYERS_READ: u64 = 3
+pub const MAX_OWNER_CHANGES: u64 = 256
+
+/// Allowed MPRIS control verbs — strictly NO Seek, SetPosition, OpenUri, or arbitrary names.
+@derive(Copy, Eq)
+pub enum MprisAction {
+    PlayPause
+    Next
+    Previous
+    Stop
+}
+
+/// Parse an MPRIS action string against the strict allowlist.
+pub fn MprisAction.parse(verb: str) -> Option<MprisAction> {
+    if verb == "PlayPause" { .Some(.PlayPause) }
+    else if verb == "Next" { .Some(.Next) }
+    else if verb == "Previous" { .Some(.Previous) }
+    else if verb == "Stop" { .Some(.Stop) }
+    else { .None }
+}
+
+pub fn MprisAction.method(a: MprisAction) -> str {
+    match a {
+        .PlayPause => "PlayPause",
+        .Next => "Next",
+        .Previous => "Previous",
+        .Stop => "Stop",
+    }
+}
+pub struct MprisPlayer {
+    pub id: str
+    pub bus_name: str
+    pub status: str
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub art_url: str
+    pub can_go_next: bool
+    pub can_go_previous: bool
+    pub can_pause: bool
+    pub can_play: bool
+}
+
+/// True only when `name` begins with `org.mpris.MediaPlayer2.` (trailing dot required).
+pub fn is_player_name(name: str) -> bool {
+    name.starts_with(MPRIS_PREFIX) && name.len() > MPRIS_PREFIX.len()
+}
+
+/// Strip `org.mpris.MediaPlayer2.` prefix once (never repeatedly).
+pub fn player_id(name: str) -> str {
+    if name.starts_with(MPRIS_PREFIX) {
+        let rest: view str = name[MPRIS_PREFIX.len()..]
+        rest.to_owned()
+    } else {
+        name.clone()
+    }
+}
+
+/// Rank playback status: Playing (0) < Paused (1) < everything else (2).
+pub fn mpris_status_rank(status: str) -> u8 {
+    if status == "Playing" { 0 }
+    else if status == "Paused" { 1 }
+    else { 2 }
+}
+
+/// Allowlist raster-only `data:image/<type>` URLs (rejects SVG, HTML, scripts).
+pub fn is_art_data_url(url: str) -> bool {
+    if !url.starts_with("data:") { return false }
+    let rest: view str = url[5..]
+    let comma = try { rest.find(",")? } catch { NotFound { .. } => rest.len() }
+    let semi = try { rest.find(";")? } catch { NotFound { .. } => rest.len() }
+    let end = if semi < comma { semi } else { comma }
+    if end >= rest.len() { return false }
+    let mime: view str = rest[..end]
+    let slash = try { mime.find("/")? } catch { NotFound { .. } => return false }
+    let top = ascii_lower(mime[..slash])
+    let sub = ascii_lower(mime[slash + 1..])
+    if top != "image" { return false }
+    sub == "png" || sub == "jpeg" || sub == "jpg" || sub == "webp"
+        || sub == "gif" || sub == "bmp" || sub == "avif"
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Resolve and bound an MPRIS `mpris:artUrl`:
+/// - `file://` URLs are loaded safely through `art_data_url` (no pseudo-fs, raster magic only)
+/// - `data:` URLs are accepted only for allowlisted raster MIME types under 12 MiB
+/// - all other URLs are truncated to `MAX_MPRIS_ART_URL`
+pub fn safe_art_url(url: str) -> str needs { std.sys.Fs } {
+    if url.starts_with("file://") {
+        let path: view str = url[7..]
+        return art_data_url(path.to_owned()) ?? ""
+    }
+    if url.starts_with("data:") {
+        if url.len() <= MAX_MPRIS_ART_DATA && is_art_data_url(url) {
+            return url.clone()
+        }
+        return ""
+    }
+    if url.len() <= MAX_MPRIS_ART_URL {
+        url.clone()
+    } else {
+        ""
+    }
+}
+
+/// Select the bounded probe list skipping unresponsive bus names.
+pub fn probe_candidates(names: [str], unresponsive: Map<str, bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    let limit = if names.len() < MAX_PLAYERS_PROBED { names.len() } else { MAX_PLAYERS_PROBED }
+    for i in 0..limit {
+        let n = names[i]
+        if is_player_name(n) && !(unresponsive.get_cloned(n) ?? false) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Execute a validated MPRIS control action over D-Bus.
+pub fn mpris_control(
+    conn: DbusConn,
+    bus_name: str,
+    verb: str,
+) -> bool needs { ArteryDbusSys, std.mem.Arena } fails { DbusError, std.Malformed } {
+    if !is_player_name(bus_name) {
+        return false
+    }
+    let .Some(action) = MprisAction.parse(verb) else {
+        return false
+    }
+    let enc = TlvEncoder.new()
+    let _ = conn.call(
+        bus_name,
+        MPRIS_PATH,
+        MPRIS_PLAYER_IFACE,
+        action.method(),
+        enc,
+        SHORT_CALL_TIMEOUT_MS,
+    )?
+    true
+}

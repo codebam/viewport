@@ -1,0 +1,73 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Unit tests for `artery.shell.gtk`.
+namespace artery.shell.gtk;
+
+test "load failure shows fallback once and ignores superseded loads" {
+    assert load_failure_action("file:///shell/index.html", FALLBACK_URI, .Shell, false) == .ShowFallback
+    assert load_failure_action(FALLBACK_URI, FALLBACK_URI, .Shell, false) == .ShowWebKitError
+    assert load_failure_action("file:///other.html", FALLBACK_URI, .Fallback, false) == .ShowWebKitError
+    assert load_failure_action("file:///shell/index.html", FALLBACK_URI, .Shell, true) == .Ignore
+    assert load_failure_action(FALLBACK_URI, FALLBACK_URI, .Fallback, true) == .Ignore
+}
+
+test "crash_reload and forced_reload respect Showing and origin" {
+    assert crash_reload(.Shell, true) == .InPlace
+    assert crash_reload(.Shell, false) == .LoadShell
+    assert crash_reload(.Fallback, true) == .LoadFallback
+    assert crash_reload(.ErrorPage, true) == .LoadShell
+
+    assert forced_reload(.Shell, true) == .InPlace
+    assert forced_reload(.Shell, false) == .LoadShell
+    assert forced_reload(.Fallback, true) == .LoadShell
+    assert forced_reload(.ErrorPage, false) == .LoadShell
+}
+
+test "termination_action enforces exit 87 then 88 and quiet window reset" {
+    let counts = TerminationCounts.new()
+    assert termination_action(2, mut counts, false, 1000) == .Ignore
+    assert counts.died == 0
+
+    // Non-degraded: 2 immediate reloads, then exit 87 on 3rd crash.
+    assert termination_action(0, mut counts, false, 1000) == .ReloadNow
+    assert termination_action(0, mut counts, false, 2000) == .ReloadNow
+    assert termination_action(0, mut counts, false, 3000) == .Exit(RETRY_WITHOUT_DMABUF)
+
+    // Quiet window (>= 60s) resets run budget.
+    assert termination_action(0, mut counts, false, 63000) == .ReloadNow
+    assert counts.crashes == 1
+
+    // Degraded: 5 slow reloads (1s, 2s, 4s, 8s, 16s), then exit 88.
+    let deg = TerminationCounts.new()
+    assert termination_action(0, mut deg, true, 100) == .ReloadNow
+    assert termination_action(0, mut deg, true, 200) == .ReloadNow
+    assert termination_action(0, mut deg, true, 300) == .ReloadAfter(1000)
+    assert termination_action(0, mut deg, true, 400) == .ReloadAfter(2000)
+    assert termination_action(0, mut deg, true, 500) == .ReloadAfter(4000)
+    assert termination_action(0, mut deg, true, 600) == .ReloadAfter(8000)
+    assert termination_action(0, mut deg, true, 700) == .ReloadAfter(16000)
+    assert termination_action(0, mut deg, true, 800) == .Exit(DEGRADED_EXHAUSTED)
+}
+
+test "single-flight drain remembers overlapping commit" {
+    let d = Drain.new()
+    assert !d.is_active()
+    assert d.claim()
+    assert d.is_active()
+    assert !d.claim()
+    assert d.finish()
+    assert !d.is_active()
+    assert d.claim()
+    assert !d.finish()
+}
+
+test "origin gate allows only local or loopback URIs" {
+    let g = OriginGate.new()
+    assert !g.allows()
+    g.update_uri(.Some("file:///usr/share/viewport/index.html"))
+    assert g.allows()
+    g.update_uri(.Some("https://example.com/"))
+    assert !g.allows()
+    g.update_uri(.None)
+    assert !g.allows()
+}

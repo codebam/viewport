@@ -1,0 +1,326 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.outputs
+
+/// Variable refresh rate policy matching `viewport_ipc::event::VrrMode`.
+@derive(Copy, Eq)
+pub enum VrrMode {
+    Off
+    Always
+    Fullscreen
+    GameOrVideo
+}
+
+pub fn VrrMode.from_str(s: str) -> VrrMode {
+    match s {
+        "always" | "on" | "1" => .Always
+        "fullscreen" | "2" => .Fullscreen
+        "game-or-video" | "game_or_video" | "3" => .GameOrVideo
+        _ => .Off
+    }
+}
+
+pub fn vrr_effective(mode: VrrMode, fullscreen: bool, game_or_video: bool) -> bool {
+    match mode {
+        .Off => false
+        .Always => true
+        .Fullscreen => fullscreen
+        .GameOrVideo => fullscreen && game_or_video
+    }
+}
+
+/// Saved display parameters for provisional `output.configure` revert timer.
+pub struct OutputSnapshot {
+    pub width: u32
+    pub height: u32
+    pub refresh_mhz: u32
+    pub scale: f64
+    pub transform: str
+    pub enabled: bool
+    pub hdr: bool
+    pub x: i32
+    pub y: i32
+}
+pub struct ProvisionalChange {
+    pub output_name: str
+    pub previous: OutputSnapshot
+    pub deadline_ms: u64
+}
+
+pub const PROVISIONAL_REVERT_MS: u64 = 15_000
+pub const AUTO_HDR_MAX_RETRIES: u32 = 8
+pub const AUTO_HDR_RETRY_MAX_MS: u64 = 4000
+
+/// Connected physical or virtual output.
+pub struct OutputInfo {
+    pub name: str
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub refresh_mhz: u32 = 60000
+    pub scale: f64 = 1.0
+    pub transform: str = "normal"
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub enabled: bool = true
+    pub hdr: bool = false
+    pub hdr_capable: bool = false
+    pub vrr: VrrMode = .Off
+    pub mirror_of: Option<str> = .None
+    pub icc_path: Option<str> = .None
+    pub has_vcgt: bool = false
+    pub icc_generation: u64 = 0
+    pub gpu_index: u64 = 0
+}
+
+pub fn OutputInfo.logical_rect(r#self: OutputInfo) -> artery.state.views.Rect {
+    let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() { r#self.scale } else { 1.0 }
+    let lw = (r#self.width.to_f64() / s).round().to_i32()
+    let lh = (r#self.height.to_f64() / s).round().to_i32()
+    artery.state.views.Rect { x: r#self.x, y: r#self.y, width: lw, height: lh }
+}
+
+pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
+    OutputSnapshot {
+        width: r#self.width,
+        height: r#self.height,
+        refresh_mhz: r#self.refresh_mhz,
+        scale: r#self.scale,
+        transform: r#self.transform.clone(),
+        enabled: r#self.enabled,
+        hdr: r#self.hdr,
+        x: r#self.x,
+        y: r#self.y,
+    }
+}
+
+/// Auto-HDR plan (`render:cm_auto_hdr`): only switches made by compositor are reverted.
+pub struct AutoHdrPlan {
+    pub release: Vec<str> = []
+    pub adopt: Vec<(str, u32)> = []
+    pub engage: Vec<(str, u32)> = []
+}
+
+/// Exponential backoff delay for retrying refused atomic HDR commits.
+pub fn auto_hdr_retry_delay_ms(attempt: u32) -> Option<u64> {
+    if attempt >= AUTO_HDR_MAX_RETRIES {
+        return .None
+    }
+    let shift = if attempt < 4 { attempt } else { 4 }
+    let raw: u64 = 250 * (1u64 << shift)
+    .Some(std.num.min(raw, AUTO_HDR_RETRY_MAX_MS))
+}
+
+/// Decide auto-HDR release/adopt/engage sets from current view state.
+pub fn plan_auto_hdr(
+    enabled: bool,
+    views: [artery.state.views.View],
+    outputs: [OutputInfo],
+    tracked: Map<str, u32>
+) -> AutoHdrPlan {
+    let plan: AutoHdrPlan = AutoHdrPlan {}
+    let wanted: Map<str, u32> = Map.new()
+
+    if enabled {
+        for i in 0..views.len() {
+            let v = views[i]
+            if !v.mapped || v.minimized || !v.visible || !v.acked_fullscreen || !v.is_hdr_content {
+                continue
+            }
+            // Match output whose whole geometry is covered by this view.
+            for j in 0..outputs.len() {
+                let o = outputs[j]
+                if !o.enabled || !o.hdr_capable {
+                    continue
+                }
+                if artery.state.views.clip_covers(v.box_rect, o.logical_rect()) {
+                    wanted.insert(o.name.clone(), v.id)
+                }
+            }
+        }
+    }
+
+    let tracked_keys = tracked.keys_view()
+    for i in 0..tracked_keys.len() {
+        let name = tracked_keys[i]
+        if !wanted.contains_str(name) {
+            plan.release.push(name.clone())
+        }
+    }
+
+    let wanted_keys = wanted.keys_view()
+    for i in 0..wanted_keys.len() {
+        let name = wanted_keys[i]
+        let wid = wanted.get_cloned(name) ?? 0
+        match tracked.get_cloned(name) {
+            .Some(prev_owner) if prev_owner != wid => {
+                plan.adopt.push((name.clone(), wid))
+            }
+            .None => {
+                let already_hdr: bool = false
+                for j in 0..outputs.len() {
+                    if outputs[j].name == name && outputs[j].hdr {
+                        already_hdr = true
+                        break
+                    }
+                }
+                if !already_hdr {
+                    plan.engage.push((name.clone(), wid))
+                }
+            }
+            _ => {}
+        }
+    }
+    plan
+}
+
+/// Manages outputs, provisional revert timers, mirror lookup, VRR, and auto-HDR tracking.
+pub struct OutputManager {
+    pub list: Vec<OutputInfo> = []
+    pub provisional: Vec<ProvisionalChange> = []
+    pub adaptive_sync: bool = false
+    pub cm_auto_hdr: bool = true
+    pub auto_hdr_tracked: Map<str, u32> = Map.new()
+    pub auto_hdr_attempts: u32 = 0
+}
+
+pub fn OutputManager.new(width: u32, height: u32) -> OutputManager {
+    let mgr: OutputManager = OutputManager {}
+    mgr.list.push(OutputInfo { name: "HEADLESS-1", width, height })
+    mgr
+}
+
+pub fn OutputManager.find_index(r#self: OutputManager, name: str) -> Option<u64> {
+    for i in 0..r#self.list.len() {
+        if r#self.list[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn OutputManager.enabled_count(r#self: OutputManager) -> u64 {
+    let n: u64 = 0
+    for i in 0..r#self.list.len() {
+        if r#self.list[i].enabled && r#self.list[i].mirror_of.is_none() {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn OutputManager.mirror_source_name(r#self: OutputManager, name: str) -> str {
+    match r#self.find_index(name) {
+        .Some(idx) => match r#self.list[idx].mirror_of {
+            .Some(src) => src.clone()
+            .None => name.clone(),
+        }
+        .None => name.clone(),
+    }
+}
+
+pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now_ms: u64) {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i
+        .None => return,
+    }
+    let snap = r#self.list[idx].snapshot()
+    r#self.provisional.push(ProvisionalChange {
+        output_name: name.clone(),
+        previous: snap,
+        deadline_ms: now_ms + PROVISIONAL_REVERT_MS,
+    })
+}
+
+pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
+    let keep: Vec<ProvisionalChange> = []
+    let confirmed: bool = false
+    for i in 0..r#self.provisional.len() {
+        if r#self.provisional[i].output_name == name {
+            confirmed = true
+        } else {
+            keep.push(r#self.provisional[i].clone())
+        }
+    }
+    r#self.provisional = keep
+    confirmed
+}
+
+pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
+    let keep: Vec<ProvisionalChange> = []
+    let reverted: bool = false
+    for i in 0..r#self.provisional.len() {
+        let p = r#self.provisional[i].clone()
+        if p.output_name == name {
+            if r#self.find_index(name) is .Some(idx) {
+                r#self.list[idx].width = p.previous.width
+                r#self.list[idx].height = p.previous.height
+                r#self.list[idx].refresh_mhz = p.previous.refresh_mhz
+                r#self.list[idx].scale = p.previous.scale
+                r#self.list[idx].transform = p.previous.transform
+                r#self.list[idx].enabled = p.previous.enabled
+                r#self.list[idx].hdr = p.previous.hdr
+                r#self.list[idx].x = p.previous.x
+                r#self.list[idx].y = p.previous.y
+            }
+            reverted = true
+        } else {
+            keep.push(move p)
+        }
+    }
+    r#self.provisional = keep
+    reverted
+}
+
+pub fn OutputManager.tick_provisional(mut r#self: OutputManager, now_ms: u64) -> Vec<str> {
+    let expired: Vec<str> = []
+    let keep: Vec<ProvisionalChange> = []
+    for i in 0..r#self.provisional.len() {
+        let p = r#self.provisional[i].clone()
+        if now_ms >= p.deadline_ms {
+            if r#self.find_index(p.output_name) is .Some(idx) {
+                r#self.list[idx].width = p.previous.width
+                r#self.list[idx].height = p.previous.height
+                r#self.list[idx].refresh_mhz = p.previous.refresh_mhz
+                r#self.list[idx].scale = p.previous.scale
+                r#self.list[idx].transform = p.previous.transform
+                r#self.list[idx].enabled = p.previous.enabled
+                r#self.list[idx].hdr = p.previous.hdr
+                r#self.list[idx].x = p.previous.x
+                r#self.list[idx].y = p.previous.y
+            }
+            expired.push(p.output_name)
+        } else {
+            keep.push(move p)
+        }
+    }
+    r#self.provisional = keep
+    expired
+}
+
+pub fn OutputManager.desired_vrr(r#self: OutputManager, name: str, views: [artery.state.views.View]) -> bool {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i
+        .None => return false,
+    }
+    let out = r#self.list[idx]
+    if out.vrr is .Off || out.vrr is .Always {
+        return vrr_effective(out.vrr, false, false)
+    }
+    let area = out.logical_rect()
+    let has_fs: bool = false
+    let has_gov: bool = false
+    for i in 0..views.len() {
+        let v = views[i]
+        if !v.mapped || !v.visible || v.minimized {
+            continue
+        }
+        if v.box_rect.intersection(area) is .Some(_) {
+            if v.acked_fullscreen && artery.state.views.clip_covers(v.box_rect, area) {
+                has_fs = true
+            }
+            if v.content == "game" || v.content == "video" {
+                has_gov = true
+            }
+        }
+    }
+    vrr_effective(out.vrr, has_fs, has_gov)
+}

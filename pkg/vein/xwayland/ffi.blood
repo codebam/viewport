@@ -1,0 +1,171 @@
+namespace vein.xwayland
+
+// Indexed atom IDs matching pkg/vein/c/vein_xwayland.h
+pub const ATOM_WL_SURFACE_ID: u32 = 0u32
+pub const ATOM_WL_SURFACE_SERIAL: u32 = 1u32
+pub const ATOM_NET_WM_STATE: u32 = 2u32
+pub const ATOM_NET_WM_STATE_MAXIMIZED_VERT: u32 = 3u32
+pub const ATOM_NET_WM_STATE_MAXIMIZED_HORZ: u32 = 4u32
+pub const ATOM_NET_WM_STATE_FULLSCREEN: u32 = 5u32
+pub const ATOM_NET_WM_STATE_MODAL: u32 = 6u32
+pub const ATOM_NET_WM_STATE_HIDDEN: u32 = 7u32
+pub const ATOM_NET_WM_STATE_DEMANDS_ATTN: u32 = 8u32
+pub const ATOM_NET_WM_FULLSCREEN_MONITORS: u32 = 9u32
+pub const ATOM_NET_WM_MOVERESIZE: u32 = 10u32
+pub const ATOM_NET_WM_WINDOW_TYPE: u32 = 11u32
+pub const ATOM_NET_WM_WINDOW_TYPE_NORMAL: u32 = 12u32
+pub const ATOM_NET_WM_WINDOW_TYPE_DIALOG: u32 = 13u32
+pub const ATOM_NET_WM_WINDOW_TYPE_UTILITY: u32 = 14u32
+pub const ATOM_NET_WM_WINDOW_TYPE_POPUP_MENU: u32 = 15u32
+pub const ATOM_NET_WM_WINDOW_TYPE_DROPDOWN: u32 = 16u32
+pub const ATOM_NET_WM_WINDOW_TYPE_TOOLTIP: u32 = 17u32
+pub const ATOM_NET_WM_WINDOW_TYPE_NOTIF: u32 = 18u32
+pub const ATOM_NET_WM_WINDOW_TYPE_SPLASH: u32 = 19u32
+pub const ATOM_WM_PROTOCOLS: u32 = 20u32
+pub const ATOM_WM_DELETE_WINDOW: u32 = 21u32
+pub const ATOM_WM_TAKE_FOCUS: u32 = 22u32
+pub const ATOM_CLIPBOARD: u32 = 23u32
+pub const ATOM_PRIMARY: u32 = 24u32
+pub const ATOM_TARGETS: u32 = 25u32
+pub const ATOM_UTF8_STRING: u32 = 26u32
+pub const ATOM_INCR: u32 = 27u32
+pub const ATOM_XDND_AWARE: u32 = 28u32
+pub const ATOM_XDND_ENTER: u32 = 29u32
+pub const ATOM_XDND_POSITION: u32 = 30u32
+pub const ATOM_XDND_STATUS: u32 = 31u32
+pub const ATOM_XDND_DROP: u32 = 32u32
+pub const ATOM_XDND_FINISHED: u32 = 33u32
+pub const ATOM_XDND_SELECTION: u32 = 34u32
+pub const ATOM_XDND_TYPE_LIST: u32 = 35u32
+pub const ATOM_XDND_ACTION_COPY: u32 = 36u32
+pub const ATOM_XDND_ACTION_MOVE: u32 = 37u32
+pub const ATOM_XSETTINGS_S0: u32 = 38u32
+pub const ATOM_XSETTINGS_SETTINGS: u32 = 39u32
+pub const ATOM_NET_WM_NAME: u32 = 40u32
+
+// _NET_WM_STATE bitmask flags
+pub const X11_STATE_MAXIMIZED_VERT: u32 = 0x01u32
+pub const X11_STATE_MAXIMIZED_HORZ: u32 = 0x02u32
+pub const X11_STATE_FULLSCREEN: u32 = 0x04u32
+pub const X11_STATE_MODAL: u32 = 0x08u32
+pub const X11_STATE_HIDDEN: u32 = 0x10u32
+pub const X11_STATE_DEMANDS_ATTN: u32 = 0x20u32
+
+// X11Wm event kinds
+pub const X11_EV_NONE: u32 = 0u32
+pub const X11_EV_MAP_REQUEST: u32 = 1u32
+pub const X11_EV_CONFIGURE_REQUEST: u32 = 2u32
+pub const X11_EV_CONFIGURE_NOTIFY: u32 = 3u32
+pub const X11_EV_DESTROY_NOTIFY: u32 = 4u32
+pub const X11_EV_UNMAP_NOTIFY: u32 = 5u32
+pub const X11_EV_PROPERTY_NOTIFY: u32 = 6u32
+pub const X11_EV_CLIENT_MESSAGE: u32 = 7u32
+pub const X11_EV_FOCUS_IN: u32 = 8u32
+pub const X11_EV_FOCUS_OUT: u32 = 9u32
+pub const X11_EV_SELECTION_REQUEST: u32 = 10u32
+pub const X11_EV_SELECTION_NOTIFY: u32 = 11u32
+pub const X11_EV_SELECTION_CLEAR: u32 = 12u32
+pub const X11_EV_CREATE_NOTIFY: u32 = 13u32
+pub const X11_EV_ERROR: u32 = 14u32
+
+// XCB configure window mask bits
+pub const XCB_CFG_X: u32 = 1u32
+pub const XCB_CFG_Y: u32 = 2u32
+pub const XCB_CFG_WIDTH: u32 = 4u32
+pub const XCB_CFG_HEIGHT: u32 = 8u32
+
+@repr(C)
+@derive(Copy)
+pub struct RawX11Event {
+    pub kind: u32
+    pub window: u32
+    pub parent: u32
+    pub atom: u32
+    pub target: u32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub value_mask: u32
+    pub override_redirect: u32
+    pub data0: u32
+    pub data1: u32
+    pub data2: u32
+    pub data3: u32
+    pub data4: u32
+}
+
+pub fn RawX11Event.zero() -> RawX11Event {
+    RawX11Event {
+        kind: 0u32,
+        window: 0u32,
+        parent: 0u32,
+        atom: 0u32,
+        target: 0u32,
+        x: 0i32,
+        y: 0i32,
+        width: 0i32,
+        height: 0i32,
+        value_mask: 0u32,
+        override_redirect: 0u32,
+        data0: 0u32,
+        data1: 0u32,
+        data2: 0u32,
+        data3: 0u32,
+        data4: 0u32,
+    }
+}
+
+pub shareable extern service VeinXwaylandSys {
+    fn probe_ei_portal() -> i32 = "vein_xw_probe_ei_portal"
+    fn socketpair(mut out_fd0: i32, mut out_fd1: i32) -> i32 = "vein_xw_socketpair"
+    fn pipe(mut out_read_fd: i32, mut out_write_fd: i32) -> i32 = "vein_xw_pipe"
+    fn spawn(
+        wm_fd: i32,
+        wl_fd: i32,
+        display_write_fd: i32,
+        listen_fd: i32,
+        enable_ei_portal: i32,
+        dpi: i32,
+        cursor_size: i32,
+        xwayland_bin: std.ffi.CStr,
+        mut out_pid: i32,
+    ) -> i32 = "vein_xw_spawn"
+    fn read_display_fd(read_fd: i32, timeout_ms: i32, @ptr mut out_buf: [u8], out_cap: std.ffi.CSize) -> i32 = "vein_xw_read_display_fd"
+    fn waitpid(pid: i32, nohang: i32, mut out_status: i32) -> i32 = "vein_xw_waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "vein_xw_kill"
+    fn close_fd(fd: i32) = "vein_xw_close_fd"
+
+    fn wm_connect(wm_fd: i32) -> u64 = "vein_xw_wm_connect"
+    fn wm_disconnect(wm_id: u64) = "vein_xw_wm_disconnect"
+    fn wm_fd(wm_id: u64) -> i32 = "vein_xw_wm_fd"
+    fn wm_root(wm_id: u64) -> u32 = "vein_xw_wm_root"
+    fn wm_atom(wm_id: u64, atom_id: u32) -> u32 = "vein_xw_wm_atom"
+    fn wm_poll_event(wm_id: u64, mut out_ev: RawX11Event) -> i32 = "vein_xw_wm_poll_event"
+    fn wm_flush(wm_id: u64) -> i32 = "vein_xw_wm_flush"
+    fn wm_map_window(wm_id: u64, win: u32) -> i32 = "vein_xw_wm_map_window"
+    fn wm_unmap_window(wm_id: u64, win: u32) -> i32 = "vein_xw_wm_unmap_window"
+    fn wm_configure_window(wm_id: u64, win: u32, x: i32, y: i32, w: u32, h: u32, mask: u32) -> i32 = "vein_xw_wm_configure_window"
+    fn wm_set_focus(wm_id: u64, win: u32, time: u32) -> i32 = "vein_xw_wm_set_focus"
+    fn wm_send_delete(wm_id: u64, win: u32, time: u32) -> i32 = "vein_xw_wm_send_delete"
+    fn wm_grab_keyboard(wm_id: u64, win: u32, time: u32) -> i32 = "vein_xw_wm_grab_keyboard"
+    fn wm_ungrab_keyboard(wm_id: u64, time: u32) -> i32 = "vein_xw_wm_ungrab_keyboard"
+    fn wm_get_property_u32(wm_id: u64, win: u32, atom_id: u32, mut out_val: u32) -> i32 = "vein_xw_wm_get_property_u32"
+    fn wm_get_property_u64(wm_id: u64, win: u32, atom_id: u32, mut out_val: u64) -> i32 = "vein_xw_wm_get_property_u64"
+    fn wm_get_property_text(wm_id: u64, win: u32, atom_id: u32, @ptr mut out_buf: [u8], out_cap: std.ffi.CSize) -> i32 = "vein_xw_wm_get_property_text"
+    fn wm_get_window_attrs(
+        wm_id: u64,
+        win: u32,
+        mut out_x: i32,
+        mut out_y: i32,
+        mut out_w: i32,
+        mut out_h: i32,
+        mut out_or: u32,
+    ) -> i32 = "vein_xw_wm_get_window_attrs"
+    fn wm_set_net_wm_state(wm_id: u64, win: u32, flags: u32) -> i32 = "vein_xw_wm_set_net_wm_state"
+    fn wm_set_xsettings(wm_id: u64, @ptr data: [u8], data_len: std.ffi.CSize) -> i32 = "vein_xw_wm_set_xsettings"
+    fn wm_set_selection_owner(wm_id: u64, sel_atom_id: u32, time: u32) -> i32 = "vein_xw_wm_set_selection_owner"
+    fn wm_convert_selection(wm_id: u64, sel_atom_id: u32, target_atom: u32, prop_atom: u32, time: u32) -> i32 = "vein_xw_wm_convert_selection"
+    fn wm_change_property_bytes(wm_id: u64, win: u32, prop_atom: u32, type_atom: u32, @ptr data: [u8], data_len: std.ffi.CSize) -> i32 = "vein_xw_wm_change_property_bytes"
+    fn wm_send_selection_notify(wm_id: u64, requestor: u32, selection: u32, target: u32, property: u32, time: u32) -> i32 = "vein_xw_wm_send_selection_notify"
+}

@@ -1,0 +1,132 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// System statistics parsers (`/proc/stat`, `/proc/meminfo`, `/proc/net/dev`)
+/// and display-precision deduplication matching `data/shell/bar.js`.
+namespace artery.services
+pub struct CpuTimes {
+    pub total: u64
+    pub idle: u64
+}
+pub struct MountUsage {
+    pub path: str
+    pub free: f64
+    pub total: f64
+}
+pub struct StatusSample {
+    pub cpu: Option<f64>
+    pub memory: Option<f64>
+    pub load: [f64; 3]
+    pub net_rx: f64
+    pub net_tx: f64
+    pub disk_free: f64
+    pub disk_total: f64
+    pub mounts: Vec<MountUsage>
+    pub volume: Option<f64>
+    pub muted: Option<bool>
+    pub mic_volume: Option<f64>
+    pub mic_muted: Option<bool>
+    pub brightness: Option<f64>
+}
+
+/// Parse aggregate `cpu ` row from `/proc/stat`.
+pub fn parse_cpu(text: str) -> Option<CpuTimes> {
+    for line in text.lines() {
+        if !line.starts_with("cpu ") { continue }
+        let fields: Vec<u64> = []
+        for tok in line.split(" ") {
+            if tok.is_empty() || tok == "cpu" { continue }
+            if (try std.num.parse_u64(tok)).ok() is .Some(v) {
+                fields.push(v)
+            }
+        }
+        if fields.len() < 8 { return .None }
+        let total: u64 = 0
+        for i in 0..8 { total += fields[i] }
+        let idle = fields[3] + fields[4]
+        return .Some(CpuTimes { total, idle })
+    }
+    .None
+}
+
+/// Compute CPU usage percentage between two samples.
+pub fn cpu_percent(prev: CpuTimes, cur: CpuTimes) -> Option<f64> {
+    if prev.total == 0 || cur.total <= prev.total {
+        return .None
+    }
+    let total = (cur.total - prev.total).to_f64()
+    let idle = if cur.idle >= prev.idle { (cur.idle - prev.idle).to_f64() } else { 0.0 }
+    .Some(100.0 * (total - idle) / total)
+}
+
+/// Parse used memory percentage from `/proc/meminfo` using `MemAvailable`.
+pub fn parse_memory(text: str) -> Option<f64> {
+    let total: u64 = 0
+    let available: u64 = 0
+    for line in text.lines() {
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        let key: view str = line[..colon]
+        let rest: view str = line[colon + 1..]
+        let val: u64 = 0
+        for tok in rest.trim().split(" ") {
+            if !tok.is_empty() {
+                val = (try std.num.parse_u64(tok)).ok() ?? 0
+                break
+            }
+        }
+        if key == "MemTotal" { total = val }
+        else if key == "MemAvailable" { available = val }
+    }
+    if total == 0 { return .None }
+    let avail = if available < total { available } else { total }
+    .Some(100.0 * (total - avail).to_f64() / total.to_f64())
+}
+
+/// Sum rx/tx bytes across non-loopback interfaces from `/proc/net/dev`.
+pub fn parse_network(text: str) -> (u64, u64) {
+    let rx: u64 = 0
+    let tx: u64 = 0
+    let line_idx: u64 = 0
+    for line in text.lines() {
+        line_idx += 1
+        if line_idx <= 2 { continue }
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        let name: view str = line[..colon]
+        if name.trim() == "lo" { continue }
+        let counters = line[colon + 1..].clone()
+        let fields: Vec<u64> = []
+        for tok in counters.split(" ") {
+            if tok.is_empty() { continue }
+            fields.push(try { std.num.parse_u64(tok)? } catch { _ => 0 })
+        }
+        if fields.len() >= 9 {
+            rx += fields[0]
+            tx += fields[8]
+        }
+    }
+    (rx, tx)
+}
+
+/// Compute bytes/sec rate, returning 0 on counter reset or invalid interval.
+pub fn net_rate(prev: u64, cur: u64, seconds: f64) -> f64 {
+    if seconds <= 0.0 || cur < prev {
+        0.0
+    } else {
+        (cur - prev).to_f64() / seconds
+    }
+}
+
+/// Round audio level in `[0.0, 1.0]` to display percent; negative/non-finite hides widget.
+pub fn display_audio(volume: Option<f64>, muted: Option<bool>) -> Option<(i64, bool)> {
+    let .Some(v) = volume else { return .None }
+    if v.is_nan() || v.is_infinite() || v < 0.0 {
+        return .None
+    }
+    let clamped = if v > 1.0 { 1.0 } else { v }
+    .Some(((clamped * 100.0 + 0.5).floor().to_i64(), muted ?? false))
+}
+
+/// Round percentage for bar display; negative sentinel returns `None`.
+pub fn display_percent(value: Option<f64>) -> Option<i64> {
+    let .Some(v) = value else { return .None }
+    if v.is_nan() || v.is_infinite() || v < 0.0 { return .None }
+    .Some((v + 0.5).floor().to_i64())
+}

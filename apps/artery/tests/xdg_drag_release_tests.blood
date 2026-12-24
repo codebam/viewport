@@ -1,0 +1,44 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/xdg_drag_release.rs`.
+/// Covers client-initiated interactive move drag release leaving the compositor
+/// responsive to `output.query`, clearing grabs, settling deferred pointer refresh,
+/// and preserving pointer hit-test on the window under the cursor.
+namespace artery.tests
+
+test "releasing an interactive drag settles pointer refresh and keeps output.query answering" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let r = artery.state.views.Rect { x: 100, y: 100, width: 600, height: 400 }
+        let vid = add_placed_view(mut state, 900, "gtk.demo", "Draggable", r, false)
+
+        // Start drag grab and move window via coalesced view.layout.
+        state.input.grab_active = true
+        state.input.move_pointer(250.0, 200.0, 100)
+        dispatch_json(mut state, shell, "{\"type\":\"view.layout\",\"id\":$vid,\"x\":220,\"y\":180,\"width\":600,\"height\":400}")
+        assert state.restack_pending
+
+        // Release drag grab and schedule deferred pointer re-aim.
+        state.input.release_grabs()
+        assert !state.input.grab_active
+        assert state.input.constraints.pointer_refresh_pending
+
+        // Follow-up output.query triggers settle() and replies without hanging.
+        state.input.move_pointer(300.0, 250.0, 150)
+        dispatch_json(mut state, shell, "{\"type\":\"output.query\"}")
+        assert !state.restack_pending
+        assert !state.input.constraints.pointer_refresh_pending
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 1
+        assert lines[0].contains("output.layout")
+
+        // Pointer focus lands on the dragged window at its new coordinates.
+        let hit = artery.state.capture.surface_under(
+            state.input.pointer_x, state.input.pointer_y,
+            false, .None,
+            state.layers.view_of(), state.overlays.view_of(),
+            state.views.items.view_of(), state.stack_order.view_of(),
+        )
+        assert hit.kind == .View && hit.id == vid.to_u64()
+    }
+}

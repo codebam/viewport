@@ -1,0 +1,819 @@
+#define _POSIX_C_SOURCE 200809L
+#include "vein_abi.h"
+#include "vein_wl_protocols.gen.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wayland-server-core.h>
+
+#define MAX_DISPLAYS 16u
+#define MAX_CLIENTS  1024u
+#define MAX_OBJS     32768u
+#define MAX_GLOBALS  512u
+#define MAX_PAYLOAD  (64u * 1024u)
+
+typedef struct {
+    VeinWlEvent ev;
+    uint8_t *payload;
+    uint32_t payload_len;
+} QueuedWlEvent;
+
+typedef struct {
+    struct wl_display *wl;
+    struct wl_event_loop *loop;
+    struct wl_listener client_created_listener;
+    uint32_t gen;
+    uint8_t  in_use;
+    // Event ring
+    QueuedWlEvent *queue;
+    uint32_t q_head;
+    uint32_t q_tail;
+    uint32_t q_cap;
+    uint32_t q_count;
+} DispSlot;
+
+typedef struct {
+    struct wl_client *wl;
+    struct wl_listener destroy_listener;
+    uint32_t disp_idx;
+    uint32_t gen;
+    uint32_t cap_mask;
+    uint8_t  in_use;
+    int32_t  pid;
+    uint32_t uid;
+    uint32_t gid;
+} ClientSlot;
+
+typedef struct {
+    struct wl_resource *wl;
+    struct wl_listener destroy_listener;
+    uint64_t client_id;
+    uint32_t disp_idx;
+    uint32_t iface_idx;
+    uint32_t gen;
+    uint8_t  in_use;
+    uint8_t  suppress_destroy_ev;
+} ObjSlot;
+
+typedef struct {
+    struct wl_global *wl;
+    uint32_t disp_idx;
+    uint32_t iface_idx;
+    uint32_t version;
+    uint32_t required_caps;
+    uint32_t forbidden_caps;
+    uint8_t  in_use;
+} GlobalSlot;
+
+static DispSlot   g_disps[MAX_DISPLAYS];
+static ClientSlot g_clients[MAX_CLIENTS];
+static ObjSlot    g_objs[MAX_OBJS];
+static GlobalSlot g_globals[MAX_GLOBALS];
+
+static uint64_t make_handle(uint32_t gen, uint32_t idx) {
+    return ((uint64_t)gen << 32) | (uint64_t)idx;
+}
+
+static uint32_t handle_idx(uint64_t h) { return (uint32_t)(h & 0xFFFFFFFFu); }
+static uint32_t handle_gen(uint64_t h) { return (uint32_t)(h >> 32); }
+
+static DispSlot *get_disp(uint64_t h) {
+    uint32_t idx = handle_idx(h);
+    uint32_t gen = handle_gen(h);
+    if (h == 0 || idx >= MAX_DISPLAYS || !g_disps[idx].in_use || g_disps[idx].gen != gen) return NULL;
+    return &g_disps[idx];
+}
+
+static ClientSlot *get_client(uint64_t h) {
+    uint32_t idx = handle_idx(h);
+    uint32_t gen = handle_gen(h);
+    if (h == 0 || idx >= MAX_CLIENTS || !g_clients[idx].in_use || g_clients[idx].gen != gen) return NULL;
+    return &g_clients[idx];
+}
+
+static ObjSlot *get_obj(uint64_t h) {
+    uint32_t idx = handle_idx(h);
+    uint32_t gen = handle_gen(h);
+    if (h == 0 || idx >= MAX_OBJS || !g_objs[idx].in_use || g_objs[idx].gen != gen) return NULL;
+    return &g_objs[idx];
+}
+
+static void push_event(DispSlot *d, const VeinWlEvent *ev, const uint8_t *payload, uint32_t payload_len) {
+    if (!d) return;
+    if (d->q_count == d->q_cap) {
+        uint32_t new_cap = d->q_cap ? d->q_cap * 2u : 256u;
+        QueuedWlEvent *nq = (QueuedWlEvent *)calloc(new_cap, sizeof(QueuedWlEvent));
+        if (!nq) return;
+        for (uint32_t i = 0; i < d->q_count; i++) {
+            uint32_t src = (d->q_head + i) % d->q_cap;
+            nq[i] = d->queue[src];
+        }
+        free(d->queue);
+        d->queue = nq;
+        d->q_head = 0;
+        d->q_tail = d->q_count;
+        d->q_cap = new_cap;
+    }
+    uint8_t *p_copy = NULL;
+    if (payload && payload_len > 0) {
+        p_copy = malloc(payload_len);
+        if (p_copy) memcpy(p_copy, payload, payload_len);
+    }
+    d->queue[d->q_tail].ev = *ev;
+    d->queue[d->q_tail].payload = p_copy;
+    d->queue[d->q_tail].payload_len = p_copy ? payload_len : 0u;
+    d->q_tail = (d->q_tail + 1u) % d->q_cap;
+    d->q_count++;
+}
+
+static void set_cloexec_fd(int fd) {
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+static uint64_t alloc_client_slot(uint32_t disp_idx, struct wl_client *wl, uint32_t cap_mask);
+
+static ClientSlot *find_or_register_client(uint32_t disp_idx, struct wl_client *wl) {
+    for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
+        if (g_clients[i].in_use && g_clients[i].wl == wl) return &g_clients[i];
+    }
+    uint64_t ch = alloc_client_slot(disp_idx, wl, VEIN_CLIENT_CAP_DEFAULT);
+    return get_client(ch);
+}
+
+static void on_client_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    ClientSlot *cs = wl_container_of(listener, cs, destroy_listener);
+    uint64_t cid = make_handle(cs->gen, (uint32_t)(cs - g_clients));
+    if (cs->disp_idx < MAX_DISPLAYS && g_disps[cs->disp_idx].in_use) {
+        VeinWlEvent ev = {0};
+        ev.kind = VEIN_WL_EV_CLIENT_DISCONNECT;
+        ev.client_id = cid;
+        push_event(&g_disps[cs->disp_idx], &ev, NULL, 0);
+    }
+    cs->wl = NULL;
+    cs->in_use = 0;
+    cs->gen++;
+}
+
+static uint64_t alloc_client_slot(uint32_t disp_idx, struct wl_client *wl, uint32_t cap_mask) {
+    for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
+        if (!g_clients[i].in_use) {
+            g_clients[i].in_use = 1;
+            if (g_clients[i].gen == 0) g_clients[i].gen = 1;
+            g_clients[i].wl = wl;
+            g_clients[i].disp_idx = disp_idx;
+            g_clients[i].cap_mask = cap_mask;
+            pid_t pid = -1;
+            uid_t uid = 0;
+            gid_t gid = 0;
+            wl_client_get_credentials(wl, &pid, &uid, &gid);
+            g_clients[i].pid = (int32_t)pid;
+            g_clients[i].uid = (uint32_t)uid;
+            g_clients[i].gid = (uint32_t)gid;
+            g_clients[i].destroy_listener.notify = on_client_destroy;
+            wl_client_add_destroy_listener(wl, &g_clients[i].destroy_listener);
+            uint64_t cid = make_handle(g_clients[i].gen, i);
+            VeinWlEvent ev = {0};
+            ev.kind = VEIN_WL_EV_CLIENT_CONNECT;
+            ev.client_id = cid;
+            push_event(&g_disps[disp_idx], &ev, NULL, 0);
+            return cid;
+        }
+    }
+    return 0;
+}
+
+static void on_client_created(struct wl_listener *listener, void *data) {
+    DispSlot *d = wl_container_of(listener, d, client_created_listener);
+    struct wl_client *client = (struct wl_client *)data;
+    uint32_t disp_idx = (uint32_t)(d - g_disps);
+    find_or_register_client(disp_idx, client);
+}
+
+static void on_obj_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    ObjSlot *os = wl_container_of(listener, os, destroy_listener);
+    uint64_t oid = make_handle(os->gen, (uint32_t)(os - g_objs));
+    if (!os->suppress_destroy_ev && os->disp_idx < MAX_DISPLAYS && g_disps[os->disp_idx].in_use) {
+        VeinWlEvent ev = {0};
+        ev.kind = VEIN_WL_EV_OBJ_DESTROY;
+        ev.iface_idx = os->iface_idx;
+        ev.client_id = os->client_id;
+        ev.obj_id = oid;
+        push_event(&g_disps[os->disp_idx], &ev, NULL, 0);
+    }
+    os->wl = NULL;
+    os->in_use = 0;
+    os->suppress_destroy_ev = 0;
+    os->gen++;
+}
+
+static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
+                              const struct wl_message *message, union wl_argument *args);
+
+static uint64_t alloc_obj_slot(uint32_t disp_idx, uint64_t client_id, uint32_t iface_idx, struct wl_resource *res) {
+    for (uint32_t i = 0; i < MAX_OBJS; i++) {
+        if (!g_objs[i].in_use) {
+            g_objs[i].in_use = 1;
+            if (g_objs[i].gen == 0) g_objs[i].gen = 1;
+            g_objs[i].wl = res;
+            g_objs[i].disp_idx = disp_idx;
+            g_objs[i].client_id = client_id;
+            g_objs[i].iface_idx = iface_idx;
+            g_objs[i].suppress_destroy_ev = 0;
+            g_objs[i].destroy_listener.notify = on_obj_destroy;
+            wl_resource_add_destroy_listener(res, &g_objs[i].destroy_listener);
+            uint64_t oid = make_handle(g_objs[i].gen, i);
+            wl_resource_set_dispatcher(res, vein_wl_dispatcher, &g_objs[i], (void *)(uintptr_t)oid, NULL);
+            return oid;
+        }
+    }
+    return 0;
+}
+
+static uint64_t lookup_obj_for_resource(uint32_t disp_idx, struct wl_resource *res) {
+    if (!res) return 0;
+    struct wl_listener *l = wl_resource_get_destroy_listener(res, on_obj_destroy);
+    if (l) {
+        ObjSlot *os = wl_container_of(l, os, destroy_listener);
+        if (os->in_use && os->wl == res) {
+            return make_handle(os->gen, (uint32_t)(os - g_objs));
+        }
+    }
+    // Adopt externally created resources (e.g. libwayland-server wl_shm_buffer wl_buffer)
+    // without overwriting their dispatcher or user_data!
+    struct wl_client *wl_cli = wl_resource_get_client(res);
+    ClientSlot *cs = find_or_register_client(disp_idx, wl_cli);
+    if (!cs) return 0;
+    uint64_t client_id = make_handle(cs->gen, (uint32_t)(cs - g_clients));
+    int32_t found = vein_wl_find_iface(wl_resource_get_class(res));
+    uint32_t iface_idx = found >= 0 ? (uint32_t)found : 0u;
+    for (uint32_t i = 0; i < MAX_OBJS; i++) {
+        if (!g_objs[i].in_use) {
+            g_objs[i].in_use = 1;
+            if (g_objs[i].gen == 0) g_objs[i].gen = 1;
+            g_objs[i].wl = res;
+            g_objs[i].disp_idx = disp_idx;
+            g_objs[i].client_id = client_id;
+            g_objs[i].iface_idx = iface_idx;
+            g_objs[i].suppress_destroy_ev = 0;
+            g_objs[i].destroy_listener.notify = on_obj_destroy;
+            wl_resource_add_destroy_listener(res, &g_objs[i].destroy_listener);
+            return make_handle(g_objs[i].gen, i);
+        }
+    }
+    return 0;
+}
+
+static void parse_sig_args(uint32_t disp_idx, const char *sig, const union wl_argument *wl_args, VeinWlEvent *ev,
+                           uint8_t *payload, uint32_t *payload_len, size_t payload_cap) {
+    const char *p = sig;
+    while (*p >= '0' && *p <= '9') p++;
+    uint32_t wi = 0;
+    uint32_t ai = 0;
+    while (*p && ai < VEIN_MAX_ARGS) {
+        int allow_null = 0;
+        if (*p == '?') { allow_null = 1; p++; }
+        (void)allow_null;
+        VeinWlArg *a = &ev->args[ai];
+        switch (*p) {
+            case 'i':
+                a->kind = VEIN_ARG_INT;
+                a->i = wl_args[wi].i;
+                break;
+            case 'u':
+                a->kind = VEIN_ARG_UINT;
+                a->u = wl_args[wi].u;
+                break;
+            case 'f':
+                a->kind = VEIN_ARG_FIXED;
+                a->fixed_raw = wl_args[wi].f;
+                break;
+            case 's': {
+                a->kind = VEIN_ARG_STR;
+                const char *s = wl_args[wi].s;
+                if (s) {
+                    size_t sl = strlen(s);
+                    if (*payload_len + sl <= payload_cap) {
+                        a->offset = *payload_len;
+                        a->len = (uint32_t)sl;
+                        memcpy(payload + *payload_len, s, sl);
+                        *payload_len += (uint32_t)sl;
+                    }
+                } else {
+                    a->offset = 0;
+                    a->len = 0;
+                }
+                break;
+            }
+            case 'o':
+                a->kind = VEIN_ARG_OBJ;
+                a->obj_id = lookup_obj_for_resource(disp_idx, (struct wl_resource *)wl_args[wi].o);
+                break;
+            case 'n':
+                a->kind = VEIN_ARG_NEW_ID;
+                a->u = wl_args[wi].n;
+                break;
+            case 'a': {
+                a->kind = VEIN_ARG_ARRAY;
+                struct wl_array *arr = wl_args[wi].a;
+                if (arr && arr->size > 0 && (*payload_len + arr->size <= payload_cap)) {
+                    a->offset = *payload_len;
+                    a->len = (uint32_t)arr->size;
+                    memcpy(payload + *payload_len, arr->data, arr->size);
+                    *payload_len += (uint32_t)arr->size;
+                }
+                break;
+            }
+            case 'h':
+                a->kind = VEIN_ARG_FD;
+                a->fd = wl_args[wi].h;
+                set_cloexec_fd(a->fd);
+                break;
+            default:
+                break;
+        }
+        wi++;
+        ai++;
+        p++;
+    }
+    ev->arg_count = ai;
+}
+
+static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
+                              const struct wl_message *message, union wl_argument *args) {
+    (void)impl;
+    struct wl_resource *res = (struct wl_resource *)target;
+    struct wl_listener *dl = res ? wl_resource_get_destroy_listener(res, on_obj_destroy) : NULL;
+    if (!dl) return 0;
+    ObjSlot *os = wl_container_of(dl, os, destroy_listener);
+    if (!os->in_use || os->wl != res) return 0;
+    uint64_t oid = make_handle(os->gen, (uint32_t)(os - g_objs));
+
+    uint32_t disp_idx = os->disp_idx;
+    if (disp_idx >= MAX_DISPLAYS || !g_disps[disp_idx].in_use) return 0;
+    DispSlot *d = &g_disps[disp_idx];
+
+    uint32_t iface_idx = os->iface_idx;
+    if (iface_idx >= VEIN_WL_IFACE_COUNT) return 0;
+    const VeinWlIfaceDesc *desc = &vein_wl_ifaces[iface_idx];
+    if (opcode >= desc->req_count) return 0;
+    const VeinWlReqMeta *meta = &desc->reqs[opcode];
+
+    VeinWlEvent ev = {0};
+    ev.kind = VEIN_WL_EV_REQUEST;
+    ev.iface_idx = iface_idx;
+    ev.opcode = opcode;
+    ev.version = (uint32_t)wl_resource_get_version(res);
+    ev.client_id = os->client_id;
+    ev.obj_id = oid;
+
+    uint8_t *payload = (uint8_t *)malloc(MAX_PAYLOAD);
+    uint32_t payload_len = 0;
+    if (!payload) return -1;
+    parse_sig_args(disp_idx, message->signature, args, &ev, payload, &payload_len, MAX_PAYLOAD);
+
+    // Immediate new_id creation inside dispatcher so batched client requests resolve!
+    if (meta->new_id_arg_index >= 0 && (uint32_t)meta->new_id_arg_index < ev.arg_count) {
+        int32_t child_iface = meta->new_id_iface_idx;
+        if (child_iface >= 0 && (uint32_t)child_iface < VEIN_WL_IFACE_COUNT) {
+            uint32_t new_wl_id = ev.args[meta->new_id_arg_index].u;
+            struct wl_client *client = wl_resource_get_client(res);
+            uint32_t ver = (uint32_t)wl_resource_get_version(res);
+            if (ver > vein_wl_ifaces[child_iface].max_version) {
+                ver = vein_wl_ifaces[child_iface].max_version;
+            }
+            struct wl_resource *child_res = wl_resource_create(client, vein_wl_ifaces[child_iface].iface, (int)ver, new_wl_id);
+            if (!child_res) {
+                wl_client_post_no_memory(client);
+                return -1;
+            }
+            uint64_t child_oid = alloc_obj_slot(disp_idx, os->client_id, (uint32_t)child_iface, child_res);
+            ev.new_obj_id = child_oid;
+            ev.args[meta->new_id_arg_index].obj_id = child_oid;
+        }
+    }
+
+    push_event(d, &ev, payload, payload_len);
+    free(payload);
+
+    if (meta->is_destructor) {
+        wl_resource_destroy(res);
+    }
+    return 0;
+}
+
+static bool vein_global_filter(const struct wl_client *client, const struct wl_global *global, void *data) {
+    (void)data;
+    const struct wl_interface *iface = wl_global_get_interface(global);
+    if (iface && iface->name && strcmp(iface->name, "wl_shm") == 0) {
+        return true;
+    }
+    uintptr_t p = (uintptr_t)wl_global_get_user_data(global);
+    uintptr_t base = (uintptr_t)g_globals;
+    if (p < base || p >= base + sizeof(g_globals)) {
+        return false;
+    }
+    const GlobalSlot *gs = (const GlobalSlot *)p;
+    if (!gs->in_use) return false;
+    uint32_t caps = VEIN_CLIENT_CAP_DEFAULT;
+    for (uint32_t i = 0; i < MAX_CLIENTS; i++) {
+        if (g_clients[i].in_use && g_clients[i].wl == client) {
+            caps = g_clients[i].cap_mask;
+            break;
+        }
+    }
+    if ((caps & gs->required_caps) != gs->required_caps) return false;
+    if ((caps & gs->forbidden_caps) != 0u) return false;
+    return true;
+}
+
+static void on_global_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    GlobalSlot *gs = (GlobalSlot *)data;
+    if (!gs || !gs->in_use) return;
+    if (gs->disp_idx >= MAX_DISPLAYS || !g_disps[gs->disp_idx].in_use) return;
+    ClientSlot *cs = find_or_register_client(gs->disp_idx, client);
+    if (!cs) { wl_client_post_no_memory(client); return; }
+
+    // Enforce capability filter at bind time too so blind binds are rejected
+    if ((cs->cap_mask & gs->required_caps) != gs->required_caps || (cs->cap_mask & gs->forbidden_caps) != 0u) {
+        wl_client_post_implementation_error(client, "unauthorized global bind: %s", vein_wl_ifaces[gs->iface_idx].iface->name);
+        return;
+    }
+
+    uint32_t bound_ver = version;
+    if (bound_ver > gs->version) bound_ver = gs->version;
+    struct wl_resource *res = wl_resource_create(client, vein_wl_ifaces[gs->iface_idx].iface, (int)bound_ver, id);
+    if (!res) { wl_client_post_no_memory(client); return; }
+
+    uint64_t cid = make_handle(cs->gen, (uint32_t)(cs - g_clients));
+    uint64_t oid = alloc_obj_slot(gs->disp_idx, cid, gs->iface_idx, res);
+
+    VeinWlEvent ev = {0};
+    ev.kind = VEIN_WL_EV_GLOBAL_BIND;
+    ev.iface_idx = gs->iface_idx;
+    ev.version = bound_ver;
+    ev.client_id = cid;
+    ev.obj_id = oid;
+    ev.global_id = (uint32_t)(gs - g_globals) + 1u;
+    push_event(&g_disps[gs->disp_idx], &ev, NULL, 0);
+}
+
+uint64_t vein_wl_display_create(void) {
+    for (uint32_t i = 0; i < MAX_DISPLAYS; i++) {
+        if (!g_disps[i].in_use) {
+            struct wl_display *wl = wl_display_create();
+            if (!wl) return 0;
+            g_disps[i].in_use = 1;
+            if (g_disps[i].gen == 0) g_disps[i].gen = 1;
+            g_disps[i].wl = wl;
+            g_disps[i].loop = wl_display_get_event_loop(wl);
+            g_disps[i].q_head = 0;
+            g_disps[i].q_tail = 0;
+            g_disps[i].q_count = 0;
+            g_disps[i].client_created_listener.notify = on_client_created;
+            wl_display_add_client_created_listener(wl, &g_disps[i].client_created_listener);
+            wl_display_set_global_filter(wl, vein_global_filter, &g_disps[i]);
+            return make_handle(g_disps[i].gen, i);
+        }
+    }
+    return 0;
+}
+
+void vein_wl_display_destroy(uint64_t disp_id) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return;
+    uint32_t disp_idx = (uint32_t)(d - g_disps);
+    for (uint32_t i = 0; i < MAX_OBJS; i++) {
+        if (g_objs[i].in_use && g_objs[i].disp_idx == disp_idx) {
+            g_objs[i].suppress_destroy_ev = 1;
+        }
+    }
+    for (uint32_t i = 0; i < MAX_GLOBALS; i++) {
+        if (g_globals[i].in_use && g_globals[i].disp_idx == disp_idx) {
+            g_globals[i].wl = NULL;
+            g_globals[i].in_use = 0;
+        }
+    }
+    wl_display_destroy_clients(d->wl);
+    wl_display_destroy(d->wl);
+    for (uint32_t i = 0; i < d->q_count; i++) {
+        uint32_t idx = (d->q_head + i) % d->q_cap;
+        free(d->queue[idx].payload);
+    }
+    free(d->queue);
+    d->queue = NULL;
+    d->q_cap = 0;
+    d->q_count = 0;
+    d->wl = NULL;
+    d->loop = NULL;
+    d->in_use = 0;
+    d->gen++;
+}
+
+int32_t vein_wl_display_add_socket(uint64_t disp_id, const char *name) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || !name) return -1;
+    return wl_display_add_socket(d->wl, name);
+}
+
+int32_t vein_wl_display_add_socket_auto(uint64_t disp_id, uint8_t *out_buf, size_t out_cap) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || !out_buf || out_cap == 0) return -1;
+    const char *s = wl_display_add_socket_auto(d->wl);
+    if (!s) return -1;
+    size_t len = strlen(s);
+    if (len >= out_cap) return -1;
+    memcpy(out_buf, s, len + 1);
+    return (int32_t)len;
+}
+
+int32_t vein_wl_display_get_fd(uint64_t disp_id) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return -1;
+    return wl_event_loop_get_fd(d->loop);
+}
+
+uint64_t vein_wl_client_create_fd(uint64_t disp_id, int32_t fd, uint32_t cap_mask) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || fd < 0) return 0;
+    set_cloexec_fd(fd);
+    uint32_t disp_idx = (uint32_t)(d - g_disps);
+    struct wl_client *wl = wl_client_create(d->wl, fd);
+    if (!wl) return 0;
+    ClientSlot *cs = find_or_register_client(disp_idx, wl);
+    if (!cs) return 0;
+    cs->cap_mask = cap_mask;
+    return make_handle(cs->gen, (uint32_t)(cs - g_clients));
+}
+
+void vein_wl_client_set_caps(uint64_t client_id, uint32_t cap_mask) {
+    ClientSlot *cs = get_client(client_id);
+    if (cs) cs->cap_mask = cap_mask;
+}
+
+int32_t vein_wl_client_get_creds(uint64_t client_id, VeinClientCreds *out_creds) {
+    ClientSlot *cs = get_client(client_id);
+    if (!cs || !out_creds) return -1;
+    out_creds->cap_mask = cs->cap_mask;
+    out_creds->pid = cs->pid;
+    out_creds->uid = cs->uid;
+    out_creds->gid = cs->gid;
+    return 0;
+}
+
+void vein_wl_client_destroy(uint64_t client_id) {
+    ClientSlot *cs = get_client(client_id);
+    if (cs && cs->wl) wl_client_destroy(cs->wl);
+}
+
+uint32_t vein_wl_global_create(uint64_t disp_id, uint32_t iface_idx, uint32_t version, uint32_t required_caps, uint32_t forbidden_caps) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || iface_idx >= VEIN_WL_IFACE_COUNT) return 0;
+    uint32_t disp_idx = (uint32_t)(d - g_disps);
+    uint32_t ver = version;
+    if (ver > vein_wl_ifaces[iface_idx].max_version) ver = vein_wl_ifaces[iface_idx].max_version;
+    for (uint32_t i = 0; i < MAX_GLOBALS; i++) {
+        if (!g_globals[i].in_use) {
+            g_globals[i].in_use = 1;
+            g_globals[i].disp_idx = disp_idx;
+            g_globals[i].iface_idx = iface_idx;
+            g_globals[i].version = ver;
+            g_globals[i].required_caps = required_caps;
+            g_globals[i].forbidden_caps = forbidden_caps;
+            g_globals[i].wl = wl_global_create(d->wl, vein_wl_ifaces[iface_idx].iface, (int)ver, &g_globals[i], on_global_bind);
+            if (!g_globals[i].wl) {
+                g_globals[i].in_use = 0;
+                return 0;
+            }
+            return i + 1u;
+        }
+    }
+    return 0;
+}
+
+void vein_wl_global_destroy(uint64_t disp_id, uint32_t global_id) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || global_id == 0 || global_id > MAX_GLOBALS) return;
+    GlobalSlot *gs = &g_globals[global_id - 1u];
+    if (gs->in_use && gs->disp_idx == (uint32_t)(d - g_disps)) {
+        if (gs->wl) wl_global_destroy(gs->wl);
+        gs->wl = NULL;
+        gs->in_use = 0;
+    }
+}
+
+int32_t vein_wl_dispatch_once(uint64_t disp_id, int32_t timeout_ms) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return -1;
+    int rc = wl_event_loop_dispatch(d->loop, timeout_ms);
+    wl_display_flush_clients(d->wl);
+    return rc;
+}
+
+void vein_wl_flush_clients(uint64_t disp_id) {
+    DispSlot *d = get_disp(disp_id);
+    if (d) wl_display_flush_clients(d->wl);
+}
+
+uint32_t vein_wl_event_count(uint64_t disp_id) {
+    DispSlot *d = get_disp(disp_id);
+    return d ? d->q_count : 0u;
+}
+
+int32_t vein_wl_pop_event(uint64_t disp_id, VeinWlEvent *out_ev, uint8_t *payload_buf, size_t payload_cap) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d || !out_ev || d->q_count == 0) return 0;
+    uint32_t idx = d->q_head;
+    *out_ev = d->queue[idx].ev;
+    uint32_t plen = d->queue[idx].payload_len;
+    if (plen > 0 && payload_buf && plen <= payload_cap) {
+        memcpy(payload_buf, d->queue[idx].payload, plen);
+    }
+    free(d->queue[idx].payload);
+    d->queue[idx].payload = NULL;
+    d->queue[idx].payload_len = 0;
+    d->q_head = (d->q_head + 1u) % d->q_cap;
+    d->q_count--;
+    return 1;
+}
+
+uint64_t vein_wl_resource_create_server(uint64_t client_id, uint32_t iface_idx, uint32_t version) {
+    ClientSlot *cs = get_client(client_id);
+    if (!cs || !cs->wl || iface_idx >= VEIN_WL_IFACE_COUNT) return 0;
+    uint32_t ver = version;
+    if (ver > vein_wl_ifaces[iface_idx].max_version) ver = vein_wl_ifaces[iface_idx].max_version;
+    struct wl_resource *res = wl_resource_create(cs->wl, vein_wl_ifaces[iface_idx].iface, (int)ver, 0);
+    if (!res) return 0;
+    return alloc_obj_slot(cs->disp_idx, client_id, iface_idx, res);
+}
+
+void vein_wl_resource_destroy(uint64_t obj_id) {
+    ObjSlot *os = get_obj(obj_id);
+    if (os && os->wl) wl_resource_destroy(os->wl);
+}
+
+int32_t vein_wl_post_event(uint64_t obj_id, uint32_t opcode, const VeinWlArg *args, uint32_t arg_count,
+                           const uint8_t *payload, size_t payload_len) {
+    ObjSlot *os = get_obj(obj_id);
+    if (!os || !os->wl) return -1;
+    if (arg_count > VEIN_MAX_ARGS) return -1;
+    union wl_argument wl_args[VEIN_MAX_ARGS];
+    char *str_temps[VEIN_MAX_ARGS] = {0};
+    struct wl_array arr_temps[VEIN_MAX_ARGS] = {0};
+
+    for (uint32_t i = 0; i < arg_count; i++) {
+        switch (args[i].kind) {
+            case VEIN_ARG_INT: wl_args[i].i = args[i].i; break;
+            case VEIN_ARG_UINT: wl_args[i].u = args[i].u; break;
+            case VEIN_ARG_FIXED: wl_args[i].f = args[i].fixed_raw; break;
+            case VEIN_ARG_STR: {
+                if (args[i].len == 0 && args[i].u == 1u) {
+                    wl_args[i].s = NULL; // explicit nullable string
+                } else if (payload && (size_t)args[i].offset + (size_t)args[i].len <= payload_len) {
+                    str_temps[i] = malloc((size_t)args[i].len + 1u);
+                    if (!str_temps[i]) {
+                        for (uint32_t j = 0; j < i; j++) free(str_temps[j]);
+                        return -1;
+                    }
+                    memcpy(str_temps[i], payload + args[i].offset, args[i].len);
+                    str_temps[i][args[i].len] = '\0';
+                    wl_args[i].s = str_temps[i];
+                } else {
+                    wl_args[i].s = "";
+                }
+                break;
+            }
+            case VEIN_ARG_OBJ:
+            case VEIN_ARG_NEW_ID: {
+                ObjSlot *target = get_obj(args[i].obj_id);
+                wl_args[i].o = target ? (struct wl_object *)target->wl : NULL;
+                break;
+            }
+            case VEIN_ARG_ARRAY: {
+                arr_temps[i].size = args[i].len;
+                arr_temps[i].alloc = args[i].len;
+                arr_temps[i].data = (payload && (size_t)args[i].offset + (size_t)args[i].len <= payload_len)
+                    ? (void *)(payload + args[i].offset) : NULL;
+                wl_args[i].a = &arr_temps[i];
+                break;
+            }
+            case VEIN_ARG_FD:
+                wl_args[i].h = args[i].fd;
+                break;
+            default:
+                wl_args[i].u = 0;
+                break;
+        }
+    }
+
+    wl_resource_post_event_array(os->wl, opcode, wl_args);
+    for (uint32_t i = 0; i < arg_count; i++) free(str_temps[i]);
+    return 0;
+}
+
+void vein_wl_post_error(uint64_t obj_id, uint32_t code, const char *msg) {
+    ObjSlot *os = get_obj(obj_id);
+    if (os && os->wl) wl_resource_post_error(os->wl, code, "%s", msg ? msg : "protocol error");
+}
+
+void vein_wl_post_no_memory(uint64_t client_id) {
+    ClientSlot *cs = get_client(client_id);
+    if (cs && cs->wl) wl_client_post_no_memory(cs->wl);
+}
+
+uint32_t vein_wl_obj_version(uint64_t obj_id) {
+    ObjSlot *os = get_obj(obj_id);
+    return (os && os->wl) ? (uint32_t)wl_resource_get_version(os->wl) : 0u;
+}
+
+uint32_t vein_wl_obj_iface(uint64_t obj_id) {
+    ObjSlot *os = get_obj(obj_id);
+    return os ? os->iface_idx : 0xFFFFFFFFu;
+}
+
+uint64_t vein_wl_obj_client(uint64_t obj_id) {
+    ObjSlot *os = get_obj(obj_id);
+    return os ? os->client_id : 0u;
+}
+
+// SHM support using libwayland-server wl_shm_buffer + SIGBUS guard
+static _Thread_local sigjmp_buf g_shm_jmp;
+static _Thread_local volatile sig_atomic_t g_shm_active = 0;
+
+static void vein_shm_sigbus_handler(int sig) {
+    (void)sig;
+    if (g_shm_active) {
+        g_shm_active = 0;
+        siglongjmp(g_shm_jmp, 1);
+    }
+}
+
+int32_t vein_wl_shm_init(uint64_t disp_id) {
+    DispSlot *d = get_disp(disp_id);
+    if (!d) return -1;
+    return wl_display_init_shm(d->wl);
+}
+
+int32_t vein_wl_shm_copy_buffer(uint64_t buffer_obj_id, uint8_t *dst, size_t dst_cap, VeinShmCopyMeta *out_meta) {
+    ObjSlot *os = get_obj(buffer_obj_id);
+    if (!os || !os->wl || !out_meta) return -1;
+    struct wl_shm_buffer *shm = wl_shm_buffer_get(os->wl);
+    if (!shm) return -2; // not an shm buffer
+
+    int32_t w = wl_shm_buffer_get_width(shm);
+    int32_t h = wl_shm_buffer_get_height(shm);
+    int32_t stride = wl_shm_buffer_get_stride(shm);
+    uint32_t fmt = wl_shm_buffer_get_format(shm);
+    if (w <= 0 || h <= 0 || stride <= 0) return -3;
+    uint64_t total = (uint64_t)stride * (uint64_t)h;
+    if (total > dst_cap) return -4;
+
+    out_meta->width = (uint32_t)w;
+    out_meta->height = (uint32_t)h;
+    out_meta->stride = (uint32_t)stride;
+    out_meta->format = fmt;
+    out_meta->offset = 0;
+    out_meta->data_len = (uint32_t)total;
+
+    wl_shm_buffer_begin_access(shm);
+    void *data = wl_shm_buffer_get_data(shm);
+    if (!data) {
+        wl_shm_buffer_end_access(shm);
+        return -5;
+    }
+
+    struct sigaction sa = {0}, old_sa = {0};
+    sa.sa_handler = vein_shm_sigbus_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGBUS, &sa, &old_sa);
+
+    int faulted = 0;
+    g_shm_active = 1;
+    if (sigsetjmp(g_shm_jmp, 1) == 0) {
+        memcpy(dst, data, (size_t)total);
+    } else {
+        faulted = 1;
+    }
+    g_shm_active = 0;
+    sigaction(SIGBUS, &old_sa, NULL);
+    wl_shm_buffer_end_access(shm);
+    return faulted ? -6 : 0;
+}
+
+void vein_wl_close_fd(int32_t fd) {
+    if (fd >= 0) close(fd);
+}

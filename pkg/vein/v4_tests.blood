@@ -1,0 +1,225 @@
+namespace vein
+
+test "damage tracker age ring, partial union, and reset" {
+    let dt = render.DamageTracker.new(1920i32, 1080i32, 3u64)
+
+    // Initial state always demands full damage regardless of age.
+    let init = dt.damage_for_age(1u64)
+    assert init.len() == 1u64
+    assert init[0].width == 1920i32
+    assert init[0].height == 1080i32
+
+    let _ = dt.commit_frame()
+
+    // Partial overlapping rects union cleanly.
+    dt.add_damage(desktop.Rect.new(10i32, 10i32, 50i32, 50i32))
+    dt.add_damage(desktop.Rect.new(40i32, 30i32, 40i32, 40i32))
+    assert dt.pending.len() == 1u64
+    assert dt.pending[0].x == 10i32
+    assert dt.pending[0].y == 10i32
+    assert dt.pending[0].width == 70i32
+    assert dt.pending[0].height == 60i32
+    let _ = dt.commit_frame()
+
+    dt.add_damage(desktop.Rect.new(200i32, 200i32, 20i32, 20i32))
+    let d2 = dt.damage_for_age(2u64)
+    assert d2.len() == 2u64
+    if dt.union_for_age(2u64) is .Some(u) {
+        assert u.x == 10i32
+        assert u.y == 10i32
+        assert u.width == 210i32
+        assert u.height == 210i32
+    } else {
+        assert false
+    }
+
+    // Age == 0 or age > max_age returns full output damage.
+    let d0 = dt.damage_for_age(0u64)
+    assert d0.len() == 1u64
+    assert d0[0].width == 1920i32
+    let dover = dt.damage_for_age(9u64)
+    assert dover.len() == 1u64
+    assert dover[0].height == 1080i32
+
+    // reset() forces full damage again.
+    dt.reset()
+    assert dt.full_reset
+    let dreset = dt.damage_for_age(1u64)
+    assert dreset.len() == 1u64
+    assert dreset[0].width == 1920i32
+}
+
+test "mock renderer records elements and rasterizes deterministically" {
+    let m = render.MockRenderer.new(64i32, 64i32)
+    let tex = m.upload_shm([], 4u32, 4u32, 16u32, render.FOURCC_ABGR8888)
+    assert tex.is_valid()
+
+    let ctx = render.FrameContext.new(64i32, 64i32)
+    ctx.clear_color = render.Color4.rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let frame = render.OutputFrame.new(1u64, ctx)
+    frame.push(render.RenderElement.Solid {
+        rect: desktop.Rect.new(16i32, 16i32, 32i32, 32i32),
+        color: render.Color4.rgba(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+        radii: render.CornerRadii.uniform(4.0f32),
+        alpha: 1.0f32,
+    })
+    frame.push(render.RenderElement.Blur {
+        rect: desktop.Rect.new(0i32, 0i32, 32i32, 32i32),
+        radii: render.CornerRadii.zero(),
+        alpha: 0.75f32,
+        radius: 2.0f32,
+    })
+    frame.push(render.RenderElement.Texture {
+        tex,
+        dst: desktop.Rect.new(4i32, 4i32, 8i32, 8i32),
+        src_x: 0.0f32,
+        src_y: 0.0f32,
+        src_w: 1.0f32,
+        src_h: 1.0f32,
+        radii: render.CornerRadii.zero(),
+        alpha: 1.0f32,
+        transform: 0u32,
+        opaque: true,
+        color_desc: .Srgb,
+    })
+
+    m.render_frame(frame)
+    assert m.frames_rendered == 1u64
+    assert m.ops.len() == 4u64
+    let (cr, cg, cb, ca) = m.read_pixel(32i32, 32i32)
+    assert cr == 255u8 && cg == 0u8 && cb == 0u8 && ca == 255u8
+    let (br, bg, bb, ba) = m.read_pixel(2i32, 2i32)
+    assert br == 0u8 && bg == 0u8 && bb == 255u8 && ba == 255u8
+}
+
+test "ycbcr fallback and vulkan push constant color conversion" {
+    let sd = render.YcbcrInfo.auto().resolve_for_height(480u32)
+    assert sd.matrix == .Bt601
+    assert sd.range == .Narrow
+    let hd = render.YcbcrInfo.auto().resolve_for_height(1080u32)
+    assert hd.matrix == .Bt709
+    assert hd.range == .Narrow
+
+    let p_id = render.build_vk_push(
+        desktop.Rect.new(0i32, 0i32, 100i32, 100i32),
+        100i32, 100i32,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        render.Color4.rgb(1.0f32, 1.0f32, 1.0f32),
+        1.0f32,
+        false,
+        .Srgb,
+        .Srgb,
+        .Off,
+    )
+    assert p_id.csc0[0] == 1.0f32
+    assert p_id.csc1[1] == 1.0f32
+    assert p_id.csc2[2] == 1.0f32
+
+    let p_hdr = render.build_vk_push(
+        desktop.Rect.new(0i32, 0i32, 100i32, 100i32),
+        100i32, 100i32,
+        0.0f32, 0.0f32, 1.0f32, 1.0f32,
+        render.Color4.rgb(1.0f32, 1.0f32, 1.0f32),
+        1.0f32,
+        true,
+        render.ColorDescription.Bt2020Pq { max_luminance: 1000.0f32, ref_white: 203.0f32 },
+        .Srgb,
+        .On,
+    )
+    assert p_hdr.csc0[0] > 1.5f32
+    assert p_hdr.csc0[3] == 1.0f32
+    assert p_hdr.misc[1] == 4.0f32
+    assert p_hdr.misc[2] == 1.0f32
+}
+
+test "headless backend virtual outputs and monotonic vblank pacing" {
+    provide { render.VeinRenderSys } {
+        let b = backend.HeadlessBackend.create(.Mock)
+        let o1 = b.add_output("HEADLESS-1", 128i32, 72i32, 60000i32, 0u64)
+        let o2 = b.add_output("HEADLESS-2", 64i32, 64i32, 120000i32, 0u64)
+        assert b.outputs.len() == 2u64
+
+        // Before 8.33ms neither output is due
+        assert b.poll_vblanks(1000000u64).len() == 0u64
+        // At 10ms only 120Hz HEADLESS-2 is due
+        let due1 = b.poll_vblanks(10000000u64)
+        assert due1.len() == 1u64
+        assert due1[0] == o2
+        // At 20ms both are due
+        assert b.poll_vblanks(20000000u64).len() == 2u64
+
+        let ctx = render.FrameContext.new(128i32, 72i32)
+        ctx.clear_color = render.Color4.rgba(0.2f32, 0.4f32, 0.6f32, 1.0f32)
+        let frame = render.OutputFrame.new(o1, ctx)
+        let ok = try {
+            b.render_output(o1, frame, 20000000u64)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert ok
+        assert b.outputs[0].frame_count == 1u64
+        assert b.remove_output(o1)
+        assert !b.remove_output(999u64)
+        assert b.outputs.len() == 1u64
+        b.destroy()
+    }
+}
+
+test "surfaceless gles3 offscreen solid rounded rect blur and readPixels" {
+    provide { render.VeinRenderSys } {
+        let g_opt: Option<render.GlesRenderer> = try {
+            .Some(render.GlesRenderer.create_surfaceless()?)
+        } catch {
+            _ => .None,
+        }
+        match g_opt {
+            .Some(g) => {
+                assert g.is_gles3()
+                assert g.background_effects_available()
+
+                let fbo = g.create_fbo(64i32, 64i32, render.FOURCC_ABGR8888)?
+                let ctx = render.FrameContext.new(64i32, 64i32)
+                ctx.clear_color = render.Color4.rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+                let frame = render.OutputFrame.new(1u64, ctx)
+                frame.push(render.RenderElement.Solid {
+                    rect: desktop.Rect.new(16i32, 16i32, 32i32, 32i32),
+                    color: render.Color4.rgba(1.0f32, 0.0f32, 0.0f32, 1.0f32),
+                    radii: render.CornerRadii.uniform(4.0f32),
+                    alpha: 1.0f32,
+                })
+                frame.push(render.RenderElement.Blur {
+                    rect: desktop.Rect.new(0i32, 0i32, 32i32, 32i32),
+                    radii: render.CornerRadii.uniform(4.0f32),
+                    alpha: 0.8f32,
+                    radius: 1.5f32,
+                })
+                g.render_frame(fbo, frame)?
+                let px = g.read_pixels(fbo, 0i32, 0i32, 64i32, 64i32)?
+                assert px.len() == 64u64 * 64u64 * 4u64
+
+                // Center (32,32) is solid red
+                let ci = (32u64 * 64u64 + 32u64) * 4u64
+                assert px[ci] > 240u8
+                assert px[ci + 2u64] < 15u8
+                assert px[ci + 3u64] == 255u8
+
+                // Corner outside both solid and blur (58,4) is pure blue
+                let bg = (4u64 * 64u64 + 58u64) * 4u64
+                assert px[bg] < 15u8
+                assert px[bg + 2u64] > 240u8
+                assert px[bg + 3u64] == 255u8
+
+                // Blur overlap zone (20,20) mixes red + blue through quarter-res 9-tap Gaussian blur
+                let bl = (20u64 * 64u64 + 20u64) * 4u64
+                assert px[bl] > 20u8
+                assert px[bl + 2u64] > 20u8
+                assert px[bl + 3u64] == 255u8
+
+                g.destroy_fbo(fbo)
+                g.destroy()
+            }
+            .None => {}
+        }
+    }
+}

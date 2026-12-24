@@ -1,0 +1,168 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Out-of-process CEF shell state machine, bounded UI-thread task budget, and CAPI launcher.
+namespace artery.shell.cef;
+
+pub const QUEUE_LIMIT: u64 = 512
+
+/// Native CEF CAPI shim probe.
+pub extern service CefShim {
+    priv fn available() -> i32 = "artery_cef_available"
+}
+
+pub fn cef_available() -> bool needs { CefShim } {
+    CefShim.available() != 0
+}
+
+/// Bounded counter tracking `Deliver` tasks in flight on CEF's unbounded UI task queue.
+/// Enforces both message count (`QUEUE_LIMIT`) and byte budget (`DEFAULT_QUEUE_BYTES`).
+@derive(Copy, Eq, Show)
+pub struct InFlightBudget {
+    pub count: u64
+    pub bytes: u64
+    pub limit: u64
+    pub bytes_limit: u64
+    warned: bool
+}
+
+pub fn InFlightBudget.new(
+    limit: u64 = QUEUE_LIMIT,
+    bytes_limit: u64 = artery.bridge.DEFAULT_QUEUE_BYTES,
+) -> InFlightBudget {
+    InFlightBudget { count: 0, bytes: 0, limit, bytes_limit, warned: false }
+}
+
+/// Try to reserve capacity for one task of `size` bytes before `post_task`.
+pub fn InFlightBudget.try_acquire(mut b: InFlightBudget, size: u64) -> bool {
+    if b.count >= b.limit || b.bytes + size > b.bytes_limit {
+        return false
+    }
+    b.count = b.count + 1
+    b.bytes = b.bytes + size
+    true
+}
+
+/// Release capacity once the `Deliver` task has run on the UI thread.
+pub fn InFlightBudget.release(mut b: InFlightBudget, size: u64) {
+    if b.count > 0 {
+        b.count = b.count - 1
+    }
+    if b.bytes >= size {
+        b.bytes = b.bytes - size
+    } else {
+        b.bytes = 0
+    }
+}
+
+/// Should the caller log a drop warning (once per stall)?
+pub fn InFlightBudget.should_warn_drop(mut b: InFlightBudget) -> bool {
+    if b.warned {
+        return false
+    }
+    b.warned = true
+    true
+}
+
+/// Build CEF browser-process arguments matching the Chromium backend flags.
+/// Defaults to `--in-process-gpu` unless `gpu_process` (`VIEWPORT_CHROMIUM_GPU_PROCESS`) is on.
+pub fn build_cef_args(
+    base_argv: [str],
+    gpu_process: bool,
+    extra_args: [str],
+) -> Vec<str> {
+    let args: Vec<str> = []
+    for a in base_argv {
+        args.push(a.clone())
+    }
+    args.push("--ozone-platform=wayland")
+    args.push("--no-sandbox")
+    args.push("--enable-logging=stderr")
+    if !gpu_process {
+        args.push("--in-process-gpu")
+    }
+    for extra in extra_args {
+        args.push(extra.clone())
+    }
+    args
+}
+
+/// CEF bridge state tying `DocumentGuard`, `EventQueue`, `PENDING_RELOAD`, and `READY_PROBE`.
+pub struct CefBridgeState {
+    pub doc: artery.bridge.DocumentGuard
+    pub queue: artery.bridge.EventQueue
+    pub pending_reload: bool
+    pub ready_probe_id: i64
+    next_cmd_id: i64
+}
+
+pub fn CefBridgeState.new() -> CefBridgeState {
+    CefBridgeState {
+        doc: artery.bridge.DocumentGuard.new()
+        queue: artery.bridge.EventQueue.new(QUEUE_LIMIT)
+        pending_reload: false
+        ready_probe_id: 0
+        next_cmd_id: 1
+    }
+}
+
+pub fn CefBridgeState.next_id(mut s: CefBridgeState) -> i64 {
+    let id = s.next_cmd_id
+    s.next_cmd_id = s.next_cmd_id + 1
+    id
+}
+
+/// Handle a compositor line arriving on the UI thread.
+/// Returns `true` if a reload should be issued immediately.
+pub fn CefBridgeState.on_compositor_event(mut s: CefBridgeState, json: str, has_browser: bool) -> bool {
+    if artery.bridge.is_reload(json) {
+        if has_browser {
+            s.ready_probe_id = 0
+            s.doc.gate.reload_requested()
+            return true
+        }
+        s.pending_reload = true
+        return false
+    }
+    let _ = s.queue.push(json)
+    false
+}
+
+/// Handle renderer process termination by closing the load gate for recovery.
+pub fn CefBridgeState.on_render_process_terminated(mut s: CefBridgeState) {
+    s.ready_probe_id = 0
+    s.doc.gate.reload_requested()
+}
+
+/// Entry point for the out-of-process CEF shell.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { artery.bridge.BridgeSys, CefShim } {
+        let argv = std.os.args()
+        let opts = try {
+            artery.bridge.parse_checked(argv.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_cef: $e")
+                return 1
+            }
+        }
+        let cache = try {
+            artery.bridge.PrivateDir.new("viewport-shell-cef")?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("artery_shell_cef: $e")
+                return 1
+            }
+        }
+        let gpu_proc = artery.bridge.env_flag("VIEWPORT_CHROMIUM_GPU_PROCESS")
+        let extra = artery.bridge.extra_args_env("VIEWPORT_CEF_ARGS")
+        let _args = build_cef_args(argv.view_of(), gpu_proc, extra.view_of())
+        let _state = CefBridgeState.new()
+        let ok = cef_available()
+        artery.bridge.PrivateDir.cleanup(move cache)
+        if !ok {
+            std.sys.Stdio.eprintln("artery_shell_cef: CEF headers not available (${opts.url}); set CEF_PATH")
+            return 1
+        }
+        0
+    }
+}

@@ -1,0 +1,65 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/frame_clock.rs`.
+/// Covers per-output vblank tracking, wp-fifo-v1 and wp-commit-timing-v1 barrier release,
+/// independent multi-output clocks (two clocks never swallow each other), and 1s safety tick.
+namespace artery.tests
+
+test "frame clock releases fifo and commit-timing barriers per output without swallowing" {
+    let fc = artery.state.frame_clock.FrameClock.new()
+    fc.record_vblank("DP-1", 1000)
+    fc.record_vblank("HDMI-A-1", 1000)
+
+    fc.enqueue_barrier(artery.state.frame_clock.FrameBarrier {
+        surface_id: 10,
+        output_name: "DP-1",
+        queued_ms: 1000,
+        target_present_ms: 1016,
+        is_fifo: true,
+    })
+    fc.enqueue_barrier(artery.state.frame_clock.FrameBarrier {
+        surface_id: 20,
+        output_name: "HDMI-A-1",
+        queued_ms: 1000,
+        target_present_ms: 1050,
+        is_fifo: false,
+    })
+
+    // Vblank on DP-1 releases surface 10 only; HDMI-A-1 barrier stays pending.
+    let r1 = fc.release_frame_barriers("DP-1", 1016)
+    assert r1.len() == 1 && r1[0] == 10
+    assert fc.barriers.len() == 1
+    assert fc.barriers[0].surface_id == 20
+
+    // Early vblank on HDMI-A-1 before target_present_ms leaves timing barrier pending.
+    let r2 = fc.release_frame_barriers("HDMI-A-1", 1030)
+    assert r2.is_empty()
+    assert fc.barriers.len() == 1
+
+    // Vblank at target_present_ms releases HDMI-A-1 barrier.
+    let r3 = fc.release_frame_barriers("HDMI-A-1", 1050)
+    assert r3.len() == 1 && r3[0] == 20
+    assert fc.barriers.is_empty()
+    assert fc.released_count == 2
+}
+
+test "frame clock 1s safety tick releases stalled barriers when outputs are blank" {
+    let fc = artery.state.frame_clock.FrameClock.new()
+    fc.enqueue_barrier(artery.state.frame_clock.FrameBarrier {
+        surface_id: 99,
+        output_name: "DP-1",
+        queued_ms: 500,
+        target_present_ms: 999_999,
+        is_fifo: false,
+    })
+
+    // Before BARRIER_TICK_MS (1000ms): does not fire.
+    let early = fc.tick_barriers(999)
+    assert early.is_empty()
+    assert fc.barriers.len() == 1
+
+    // At 1500ms (>= queued_ms + 1000ms): safety tick drains the stalled barrier.
+    let fired = fc.tick_barriers(1500)
+    assert fired.len() == 1 && fired[0] == 99
+    assert fc.barriers.is_empty()
+    assert fc.released_count == 1
+}

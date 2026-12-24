@@ -1,0 +1,128 @@
+namespace vein.wl
+
+@derive(Eq, Show)
+pub enum WlError {
+    DisplayCreateFailed
+    SocketFailed { msg: str }
+    PostFailed
+}
+
+pub struct Display {
+    pub handle: u64
+}
+
+pub fn Display.create() -> Display needs { vein.VeinSys } fails { WlError } {
+    let h = vein.VeinSys.wl_display_create()
+    if h == 0u64 { fail .DisplayCreateFailed }
+    Display { handle: h }
+}
+
+pub fn Display.destroy(move d: Display) needs { vein.VeinSys } {
+    vein.VeinSys.wl_display_destroy(d.handle)
+}
+
+pub fn Display.add_socket(d: Display, name: str) needs { vein.VeinSys } fails { WlError } {
+    provide { std.mem.Arena } {
+        let cs = try {
+            std.ffi.CStr.from_str(name)?
+        } catch {
+            std.Malformed { .. } => fail WlError.SocketFailed { msg: "socket name has NUL" },
+        }
+        if vein.VeinSys.wl_display_add_socket(d.handle, cs) < 0i32 {
+            fail WlError.SocketFailed { msg: "wl_display_add_socket failed for $name" }
+        }
+    }
+}
+
+pub fn Display.add_socket_auto(d: Display) -> str needs { vein.VeinSys } fails { WlError } {
+    let buf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+    let n = vein.VeinSys.wl_display_add_socket_auto(d.handle, mut buf.slice_mut(0u64, 256u64), std.ffi.CSize.from_u64(256u64))
+    if n <= 0i32 {
+        fail WlError.SocketFailed { msg: "wl_display_add_socket_auto failed" }
+    }
+    let len = std.num.max(n.to_i64(), 0i64).to_u64()
+    std.text.from_utf8_slice(buf.view_of()[0..len]) ?? ""
+}
+
+pub fn Display.fd(d: Display) -> i32 needs { vein.VeinSys } {
+    vein.VeinSys.wl_display_get_fd(d.handle)
+}
+
+pub fn Display.add_global(d: Display, iface_idx: u32, version: u32, req_caps: u32, forbid_caps: u32) -> u32 needs { vein.VeinSys } {
+    vein.VeinSys.wl_global_create(d.handle, iface_idx, version, req_caps, forbid_caps)
+}
+
+pub fn Display.remove_global(d: Display, global_id: u32) needs { vein.VeinSys } {
+    vein.VeinSys.wl_global_destroy(d.handle, global_id)
+}
+
+pub fn Display.dispatch(d: Display, timeout_ms: i32) -> i32 needs { vein.VeinSys } {
+    vein.VeinSys.wl_dispatch_once(d.handle, timeout_ms)
+}
+
+pub fn Display.flush(d: Display) needs { vein.VeinSys } {
+    vein.VeinSys.wl_flush_clients(d.handle)
+}
+
+pub fn Display.drain_events(d: Display) -> Vec<WlEvent> needs { vein.VeinSys } {
+    let out: Vec<WlEvent> = []
+    let scratch: Vec<u8> = std.Vec.filled(65536u64, 0u8)
+    loop {
+        let ev = RawEvent.zero()
+        let got = vein.VeinSys.wl_pop_event(d.handle, mut ev, mut scratch.slice_mut(0u64, 65536u64), std.ffi.CSize.from_u64(65536u64))
+        if got <= 0i32 { break }
+        // Find max offset+len across args
+        let max_end: u64 = 0u64
+        for i in 0..ev.arg_count.to_u64() {
+            let a = ev.args[i]
+            if a.kind == ARG_STR || a.kind == ARG_ARRAY {
+                let end = a.offset.to_u64() + a.len.to_u64()
+                if end > max_end && end <= 65536u64 {
+                    max_end = end
+                }
+            }
+        }
+        let payload = if max_end > 0u64 { scratch.view_of()[0..max_end].to_vec() } else { [] }
+        out.push(WlEvent { raw: ev, payload })
+    }
+    out
+}
+
+pub fn Display.create_client_fd(d: Display, fd: i32, cap_mask: u32) -> u64 needs { vein.VeinSys } {
+    vein.VeinSys.wl_client_create_fd(d.handle, fd, cap_mask)
+}
+
+pub fn post_event(obj_id: u64, opcode: u32, args: [RawArg], payload: [u8]) needs { vein.VeinSys } {
+    let _ = vein.VeinSys.wl_post_event(
+        obj_id,
+        opcode,
+        args,
+        args.len().to_u32(),
+        payload,
+        std.ffi.CSize.from_u64(payload.len()),
+    )
+}
+
+pub fn post_error(obj_id: u64, code: u32, msg: str) needs { vein.VeinSys } {
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(msg) ?? c"protocol error"
+        vein.VeinSys.wl_post_error(obj_id, code, cs)
+    }
+}
+
+pub fn destroy_resource(obj_id: u64) needs { vein.VeinSys } {
+    vein.VeinSys.wl_resource_destroy(obj_id)
+}
+
+pub fn create_server_resource(client_id: u64, iface_idx: u32, version: u32) -> u64 needs { vein.VeinSys } {
+    vein.VeinSys.wl_resource_create_server(client_id, iface_idx, version)
+}
+
+pub fn client_creds(client_id: u64) -> Option<ClientCreds> needs { vein.VeinSys } {
+    let c = ClientCreds { cap_mask: 0u32, pid: 0i32, uid: 0u32, gid: 0u32 }
+    if vein.VeinSys.wl_client_get_creds(client_id, mut c) == 0i32 {
+        .Some(c)
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,97 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+namespace artery.state.multigpu
+
+/// Default cross-GPU dmabuf advertisement mode (`crates/viewport/src/multigpu.rs`).
+@derive(Copy, Eq)
+pub enum CrossGpu {
+    /// Default: advertise primary render card formats; foreign buffers use shadow copy.
+    Native
+    /// Intersect advertised formats across all GPUs on the seat.
+    Portable
+}
+
+pub fn parse_cross_gpu(s: str) -> Result<CrossGpu, str> {
+    let t = s.trim()
+    if t == "native" {
+        .Ok(.Native)
+    } else if t == "portable" {
+        .Ok(.Portable)
+    } else {
+        .Err("unknown cross_gpu mode \"$s\" (expected native or portable)")
+    }
+}
+
+/// GPU reset/hotplug recovery ladder.
+@derive(Copy, Eq)
+pub enum RecoveryStep {
+    Healthy
+    RetryAtomic
+    ReimportBuffers
+    RebuildPipeline
+    SoftReset
+    Lost
+}
+
+pub fn next_recovery_step(step: RecoveryStep) -> RecoveryStep {
+    match step {
+        .Healthy => .RetryAtomic
+        .RetryAtomic => .ReimportBuffers
+        .ReimportBuffers => .RebuildPipeline
+        .RebuildPipeline => .SoftReset
+        .SoftReset => .Lost
+        .Lost => .Lost
+    }
+}
+
+/// Deduplicate connector names across multiple GPUs (e.g. `DP-1`, `DP-1-gpu1`).
+pub fn unique_output_name(base: str, device: u64, taken: [str]) -> str {
+    if !contains_name(taken, base) {
+        return base.clone()
+    }
+    let suffixed = "$base-gpu$device"
+    if !contains_name(taken, suffixed) {
+        return suffixed
+    }
+    loop (n: u64 = 2) {
+        let candidate = "$base-gpu$device-$n"
+        if !contains_name(taken, candidate) {
+            return candidate
+        }
+        continue(n + 1)
+    }
+}
+
+priv fn contains_name(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Tracks multi-GPU routing, cross-GPU shadow-copy decisions, and once-per-pair warnings.
+pub struct MultiGpuState {
+    pub primary_gpu_index: u64 = 0
+    pub mode: CrossGpu = .Native
+    pub recovery: RecoveryStep = .Healthy
+    pub shadow_copies: u64 = 0
+    pub reported_pairs: Set<str> = Set.new()
+}
+
+pub fn MultiGpuState.new() -> MultiGpuState {
+    MultiGpuState {}
+}
+
+/// Record a cross-GPU shadow copy when a foreign buffer cannot be imported directly.
+/// Returns `true` the first time a `(src_gpu, dst_gpu, format)` pair is reported.
+pub fn MultiGpuState.record_shadow_copy(mut r#self: MultiGpuState, src_gpu: u64, dst_gpu: u64, format: str) -> bool {
+    r#self.shadow_copies += 1
+    let key = "$src_gpu->$dst_gpu:$format"
+    if r#self.reported_pairs.contains(key) {
+        false
+    } else {
+        let _ = r#self.reported_pairs.insert(key)
+        true
+    }
+}

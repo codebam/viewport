@@ -1,0 +1,62 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Port of `crates/viewport/tests/popup_fade.rs`.
+/// Covers `fadePopups` multi-output safety: a popup fade finished or rendered on one
+/// monitor is never pruned while its global duration is still active for another monitor.
+namespace artery.tests
+
+test "popup fade survives multi-output rendering until global duration expires" {
+    let fade = artery.state.ghost.FadeState.new()
+    fade.popup_fades.push(artery.state.ghost.PopupFade {
+        surface_id: 7001,
+        output_name: "DP-1",
+        started_ms: 1000,
+        duration_ms: 250,
+        curve: .Linear,
+        rendered_outputs: ["DP-1"],
+    })
+    fade.popup_fades.push(artery.state.ghost.PopupFade {
+        surface_id: 7001,
+        output_name: "DP-2",
+        started_ms: 1000,
+        duration_ms: 250,
+        curve: .Linear,
+        rendered_outputs: [],
+    })
+
+    // Mid-fade: both entries remain alive even though DP-1 already sampled it.
+    fade.prune(1100)
+    assert fade.popup_fades.len() == 2
+
+    // Just before end (249ms elapsed): still alive.
+    fade.prune(1249)
+    assert fade.popup_fades.len() == 2
+
+    // At 250ms elapsed: pruned cleanly.
+    fade.prune(1250)
+    assert fade.popup_fades.is_empty()
+}
+
+test "popup fade with independent start times prunes only expired monitor entries" {
+    let fade = artery.state.ghost.FadeState.new()
+    fade.popup_fades.push(artery.state.ghost.PopupFade {
+        surface_id: 7002,
+        output_name: "DP-1",
+        started_ms: 1000,
+        duration_ms: 200,
+        curve: .Linear,
+    })
+    fade.popup_fades.push(artery.state.ghost.PopupFade {
+        surface_id: 7002,
+        output_name: "DP-2",
+        started_ms: 1150,
+        duration_ms: 200,
+        curve: .Linear,
+    })
+
+    fade.prune(1220)
+    assert fade.popup_fades.len() == 1
+    assert fade.popup_fades[0].output_name == "DP-2"
+
+    fade.prune(1350)
+    assert fade.popup_fades.is_empty()
+}

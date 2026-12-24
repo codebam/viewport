@@ -1,0 +1,279 @@
+namespace vein.backend
+
+pub const SEAT_EV_NONE: u32 = 0u32
+pub const SEAT_EV_ENABLE: u32 = 1u32
+pub const SEAT_EV_DISABLE: u32 = 2u32
+
+pub const UDEV_DEV_NONE: u32 = 0u32
+pub const UDEV_DEV_DRM: u32 = 1u32
+pub const UDEV_DEV_INPUT: u32 = 2u32
+
+pub const UDEV_ACT_NONE: u32 = 0u32
+pub const UDEV_ACT_ADD: u32 = 1u32
+pub const UDEV_ACT_REMOVE: u32 = 2u32
+pub const UDEV_ACT_CHANGE: u32 = 3u32
+
+pub const DRM_COLORSPACE_DEFAULT: u32 = 0u32
+pub const DRM_COLORSPACE_BT2020RGB: u32 = 1u32
+pub const HDR_EOTF_TRADITIONAL_GAMMA: u32 = 0u32
+pub const HDR_EOTF_PQ: u32 = 2u32
+pub const DRM_MASTER_DROP_DENIED: i32 = 1i32
+
+@repr(C)
+@derive(Copy)
+pub struct RawSeatEvent {
+    pub kind: u32
+    pub _pad: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawUdevDevice {
+    pub devnum: u64
+    pub kind: u32
+    pub boot_vga: u32
+    pub devnode: [u8; 128]
+    pub sysname: [u8; 64]
+    pub syspath: [u8; 256]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawUdevEvent {
+    pub action: u32
+    pub kind: u32
+    pub devnum: u64
+    pub boot_vga: u32
+    pub _pad: u32
+    pub devnode: [u8; 128]
+    pub sysname: [u8; 64]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawInputEvent {
+    pub kind: u32
+    pub device_id: u32
+    pub time_usec: u64
+    pub code: u32
+    pub state: u32
+    pub slot: i32
+    pub _pad: u32
+    pub dx: f64
+    pub dy: f64
+    pub unaccel_dx: f64
+    pub unaccel_dy: f64
+    pub v120_x: f64
+    pub v120_y: f64
+    pub tool_serial: u64
+    pub tool_id: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawXkbKeyResult {
+    pub keysym: u32
+    pub mods_depressed: u32
+    pub mods_latched: u32
+    pub mods_locked: u32
+    pub group: u32
+    pub utf8_len: u32
+    pub utf8: [u8; 32]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawDrmMode {
+    pub width: u32
+    pub height: u32
+    pub refresh_mhz: u32
+    pub flags: u32
+    pub mode_type: u32
+    pub preferred: u32
+    pub clock_khz: u32
+    pub _pad: u32
+    pub name: [u8; 32]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawDrmConnectorInfo {
+    pub connector_id: u32
+    pub connector_type: u32
+    pub connector_type_id: u32
+    pub connected: u32
+    pub crtc_id: u32
+    pub physical_w_mm: u32
+    pub physical_h_mm: u32
+    pub non_desktop: u32
+    pub mode_count: u32
+    pub has_hdr_metadata: u32
+    pub hdr_max_cll: u32
+    pub hdr_max_fall: u32
+    pub hdr_min_luma_0001: u32
+    pub _pad: u32
+    pub make: [u8; 32]
+    pub model: [u8; 32]
+    pub serial: [u8; 32]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawDrmCrtcInfo {
+    pub crtc_id: u32
+    pub active: u32
+    pub mode_valid: u32
+    pub width: u32
+    pub height: u32
+    pub refresh_mhz: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawDrmPlaneInfo {
+    pub plane_id: u32
+    pub possible_crtcs: u32
+    pub plane_type: u32
+    pub crtc_id: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawDrmFlipEvent {
+    pub crtc_id: u32
+    pub frame: u32
+    pub sec: u32
+    pub usec: u32
+    pub user_data: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawGbmExport {
+    pub bo_handle: u64
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub num_planes: u32
+    pub modifier: u64
+    pub fds: [i32; 4]
+    pub strides: [u32; 4]
+    pub offsets: [u32; 4]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawHdrStaticMeta {
+    pub eotf: u32
+    pub max_cll: u32
+    pub max_fall: u32
+    pub max_luma: u32
+    pub min_luma_0001: u32
+    pub _pad: u32
+}
+
+pub shareable extern service VeinBackendSys {
+    // libseat session management
+    fn seat_open() -> u64 = "vein_seat_open"
+    fn seat_close(seat_id: u64) = "vein_seat_close"
+    fn seat_get_fd(seat_id: u64) -> i32 = "vein_seat_get_fd"
+    fn seat_dispatch(seat_id: u64, timeout_ms: i32) -> i32 = "vein_seat_dispatch"
+    fn seat_switch_session(seat_id: u64, session: i32) -> i32 = "vein_seat_switch_session"
+    fn seat_open_device(seat_id: u64, path: std.ffi.CStr, mut out_fd: i32) -> i32 = "vein_seat_open_device"
+    fn seat_close_device(seat_id: u64, device_id: i32) -> i32 = "vein_seat_close_device"
+    fn seat_pop_event(seat_id: u64, mut out_ev: RawSeatEvent) -> i32 = "vein_seat_pop_event"
+    fn seat_name(seat_id: u64, @ptr mut out_buf: [u8], cap: std.ffi.CSize) -> i32 = "vein_seat_name"
+    fn seat_is_active(seat_id: u64) -> i32 = "vein_seat_is_active"
+
+    // POSIX UNIX socketpair helpers for pure-Blood EIS
+    fn seat_socketpair_unix(mut out_fd0: i32, mut out_fd1: i32) -> i32 = "vein_seat_socketpair_unix"
+    fn seat_fd_read(fd: i32, @ptr mut buf: [u8], cap: std.ffi.CSize) -> i32 = "vein_seat_fd_read"
+    fn seat_fd_write(fd: i32, @ptr buf: [u8], len: std.ffi.CSize) -> i32 = "vein_seat_fd_write"
+    fn seat_fd_close(fd: i32) = "vein_seat_fd_close"
+
+    // libudev enumeration & monitor
+    fn udev_enum_drm(@ptr mut out_devs: [RawUdevDevice], max_devs: u32) -> i32 = "vein_udev_enum_drm"
+    fn udev_enum_input(@ptr mut out_devs: [RawUdevDevice], max_devs: u32) -> i32 = "vein_udev_enum_input"
+    fn udev_monitor_open(subsystem: std.ffi.CStr) -> u64 = "vein_udev_monitor_open"
+    fn udev_monitor_close(mon_id: u64) = "vein_udev_monitor_close"
+    fn udev_monitor_get_fd(mon_id: u64) -> i32 = "vein_udev_monitor_get_fd"
+    fn udev_monitor_pop_event(mon_id: u64, mut out_ev: RawUdevEvent) -> i32 = "vein_udev_monitor_pop_event"
+
+    // libinput
+    fn input_create(seat_id: u64, seat_name: std.ffi.CStr) -> u64 = "vein_input_create"
+    fn input_destroy(ctx_id: u64) = "vein_input_destroy"
+    fn input_get_fd(ctx_id: u64) -> i32 = "vein_input_get_fd"
+    fn input_dispatch(ctx_id: u64) -> i32 = "vein_input_dispatch"
+    fn input_pop_event(ctx_id: u64, mut out_ev: RawInputEvent) -> i32 = "vein_input_pop_event"
+    fn input_suspend(ctx_id: u64) -> i32 = "vein_input_suspend"
+    fn input_resume(ctx_id: u64) -> i32 = "vein_input_resume"
+    fn input_device_name(ctx_id: u64, device_id: u32, @ptr mut out_buf: [u8], cap: std.ffi.CSize) -> i32 = "vein_input_device_name"
+    fn input_device_config_i32(ctx_id: u64, device_id: u32, cfg_id: u32, val: i32) -> i32 = "vein_input_device_config_i32"
+    fn input_device_config_f64(ctx_id: u64, device_id: u32, cfg_id: u32, val: f64) -> i32 = "vein_input_device_config_f64"
+    fn input_device_config_calib_matrix(ctx_id: u64, device_id: u32, @ptr matrix6: [f32]) -> i32 = "vein_input_device_config_calib_matrix"
+
+    // xkbcommon
+    fn xkb_create_rmlvo(rules: std.ffi.CStr, model: std.ffi.CStr, layout: std.ffi.CStr, variant: std.ffi.CStr, options: std.ffi.CStr) -> u64 = "vein_xkb_create_rmlvo"
+    fn xkb_keymap_from_fd_safe(fd: i32, claimed_size: u64) -> u64 = "vein_xkb_keymap_from_fd_safe"
+    fn xkb_destroy(xkb_id: u64) = "vein_xkb_destroy"
+    fn xkb_feed_key(xkb_id: u64, evdev_keycode: u32, pressed: u32, mut out_res: RawXkbKeyResult) -> i32 = "vein_xkb_feed_key"
+    fn xkb_get_mods(xkb_id: u64, mut out_dep: u32, mut out_lat: u32, mut out_lock: u32, mut out_group: u32) -> i32 = "vein_xkb_get_mods"
+    fn xkb_export_keymap_memfd(xkb_id: u64, mut out_size: u64) -> i32 = "vein_xkb_export_keymap_memfd"
+    fn xkb_create_test_memfd(@ptr data: [u8], len: std.ffi.CSize, truncate_size: u64) -> i32 = "vein_xkb_create_test_memfd"
+
+    // libdrm atomic KMS
+    fn drm_open_fd(fd: i32) -> u64 = "vein_drm_open_fd"
+    fn drm_close(drm_id: u64) = "vein_drm_close"
+    fn drm_get_fd(drm_id: u64) -> i32 = "vein_drm_get_fd"
+    fn drm_snapshot_state(drm_id: u64) -> i32 = "vein_drm_snapshot_state"
+    fn drm_restore_state(drm_id: u64) -> i32 = "vein_drm_restore_state"
+    fn drm_enum_connectors(drm_id: u64, @ptr mut out_conns: [RawDrmConnectorInfo], max_conns: u32) -> i32 = "vein_drm_enum_connectors"
+    fn drm_get_connector_modes(drm_id: u64, connector_id: u32, @ptr mut out_modes: [RawDrmMode], max_modes: u32) -> i32 = "vein_drm_get_connector_modes"
+    fn drm_enum_crtcs(drm_id: u64, @ptr mut out_crtcs: [RawDrmCrtcInfo], max_crtcs: u32) -> i32 = "vein_drm_enum_crtcs"
+    fn drm_enum_planes(drm_id: u64, @ptr mut out_planes: [RawDrmPlaneInfo], max_planes: u32) -> i32 = "vein_drm_enum_planes"
+    fn drm_set_vrr(drm_id: u64, crtc_id: u32, enabled: u32) -> i32 = "vein_drm_set_vrr"
+    fn drm_set_hdr_metadata(drm_id: u64, connector_id: u32, colorspace: u32, @ptr meta: [RawHdrStaticMeta]) -> i32 = "vein_drm_set_hdr_metadata"
+    fn drm_set_gamma_lut(drm_id: u64, crtc_id: u32, @ptr rgb: [u16], lut_size: u32) -> i32 = "vein_drm_set_gamma_lut"
+    fn drm_set_ctm(drm_id: u64, crtc_id: u32, @ptr matrix9: [i64]) -> i32 = "vein_drm_set_ctm"
+    fn drm_atomic_modeset_commit(
+        drm_id: u64,
+        connector_id: u32,
+        crtc_id: u32,
+        plane_id: u32,
+        fb_id: u32,
+        mode_index: u32,
+        test_only: u32,
+        allow_modeset: u32,
+        user_data: u64,
+    ) -> i32 = "vein_drm_atomic_modeset_commit"
+    fn drm_handle_events(drm_id: u64) -> i32 = "vein_drm_handle_events"
+    fn drm_pop_flip_event(drm_id: u64, mut out_ev: RawDrmFlipEvent) -> i32 = "vein_drm_pop_flip_event"
+    fn drm_create_lease(drm_id: u64, @ptr object_ids: [u32], object_count: u32, mut out_lessee_id: u32) -> i32 = "vein_drm_create_lease"
+    fn drm_revoke_lease(drm_id: u64, lessee_id: u32) -> i32 = "vein_drm_revoke_lease"
+    fn drm_drop_master_safe(drm_id: u64) -> i32 = "vein_drm_drop_master_safe"
+    fn drm_parse_edid(@ptr edid: [u8], len: std.ffi.CSize, mut out_info: RawDrmConnectorInfo) -> i32 = "vein_drm_parse_edid"
+
+    // libgbm
+    fn gbm_create_device(drm_fd: i32) -> u64 = "vein_gbm_create_device"
+    fn gbm_destroy_device(gbm_id: u64) = "vein_gbm_destroy_device"
+    fn gbm_bo_create(
+        gbm_id: u64,
+        width: u32,
+        height: u32,
+        format: u32,
+        @ptr modifiers: [u64],
+        modifier_count: u32,
+        flags: u32,
+        mut out_export: RawGbmExport,
+    ) -> u64 = "vein_gbm_bo_create"
+    fn gbm_bo_destroy(gbm_id: u64, bo_handle: u64) = "vein_gbm_bo_destroy"
+}
+
+pub fn c_bytes_to_str(bytes: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < bytes.len() && bytes[n] != 0u8 {
+        n += 1u64
+    }
+    if n == 0u64 { return "" }
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}

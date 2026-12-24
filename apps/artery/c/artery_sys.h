@@ -1,0 +1,157 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef ARTERY_SYS_H
+#define ARTERY_SYS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Process exit skipping glibc atexit handlers (avoids WebKit wrong-thread abort). */
+void artery_sys_exit_now(int32_t code);
+
+/* Return effective UID of current process. */
+uint32_t artery_sys_geteuid(void);
+
+/* Return current process ID. */
+int32_t artery_sys_getpid(void);
+
+/* Return monotonic clock in nanoseconds. */
+uint64_t artery_sys_monotonic_ns(void);
+
+/* Return realtime clock in seconds. */
+int64_t artery_sys_realtime_sec(void);
+
+/* Dynamic PAM authenticator backed by dlopen("libpam.so.0"). */
+typedef struct ArteryPamHandle ArteryPamHandle;
+
+/* Open libpam.so.0 and resolve the 6 PAM entrypoints. Returns NULL on failure. */
+ArteryPamHandle *artery_pam_open(char *err_buf, size_t err_cap);
+
+/* Close a previously opened PAM handle. Safe on NULL. */
+void artery_pam_close(ArteryPamHandle *handle);
+
+/* Run pam_start / pam_authenticate / pam_acct_mgmt / pam_end.
+ * Returns 0 on success, non-zero PAM error code on failure (message written to err_buf). */
+int32_t artery_pam_authenticate(
+    ArteryPamHandle *handle,
+    const char *service,
+    const char *user,
+    const char *password,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Resolve current user name from getpwuid_r(geteuid()). Returns bytes written or <0. */
+int32_t artery_sys_current_user(char *out_buf, size_t out_cap);
+
+/* Return 1 if /etc/pam.d/<service> exists and is readable, 0 otherwise. */
+int32_t artery_sys_pam_service_exists(const char *service);
+
+/* Create connected AF_UNIX SOCK_STREAM|SOCK_CLOEXEC socket pair.
+ * Writes fd0, fd1 into out_fds[2]. Returns 0 on success or -errno. */
+int32_t artery_sys_socketpair(int32_t *out_fds);
+
+/* Query SO_PEERCRED for a connected AF_UNIX socket.
+ * Writes pid, uid, gid. Returns 0 on success or -errno. */
+int32_t artery_sys_peercred(
+    int32_t fd,
+    int32_t *out_pid,
+    uint32_t *out_uid,
+    uint32_t *out_gid
+);
+
+/* Listen on a private 0600 AF_UNIX SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK socket.
+ * Unlinks any stale regular socket at path only if caller passes unlink_existing != 0.
+ * Returns listening fd >= 0 on success or -errno. */
+int32_t artery_sys_unix_listen(const char *path, int32_t backlog, int32_t unlink_existing);
+
+/* Connect to an AF_UNIX SOCK_STREAM|SOCK_CLOEXEC socket (nonblock if nonblock != 0).
+ * Returns fd >= 0 on success or -errno. */
+int32_t artery_sys_unix_connect(const char *path, int32_t nonblock);
+
+/* Accept a pending client on a listening AF_UNIX socket with SOCK_CLOEXEC|SOCK_NONBLOCK.
+ * Returns client fd >= 0, 0 if EAGAIN/EWOULDBLOCK? No: returns -EAGAIN on would-block. */
+int32_t artery_sys_unix_accept(int32_t listen_fd);
+
+/* Nonblocking read into buf. Returns bytes >= 0, or -errno (e.g. -EAGAIN). */
+int64_t artery_sys_fd_read(int32_t fd, uint8_t *buf, size_t cap);
+
+/* Nonblocking write from buf. Returns bytes >= 0, or -errno (e.g. -EAGAIN). */
+int64_t artery_sys_fd_write(int32_t fd, const uint8_t *buf, size_t len);
+
+/* Close an fd safely (retries EINTR ignored per POSIX close). Returns 0 or -errno. */
+int32_t artery_sys_fd_close(int32_t fd);
+
+/* Set O_NONBLOCK on an fd. Returns 0 or -errno. */
+int32_t artery_sys_fd_set_nonblock(int32_t fd, int32_t nonblock);
+
+/* Poll a single fd for readability (events & 1) or writability (events & 2) with timeout_ms.
+ * Returns bitmask (1=readable, 2=writable, 4=hup/err), 0 on timeout, or -errno. */
+int32_t artery_sys_fd_poll(int32_t fd, int32_t events, int32_t timeout_ms);
+
+/* Unlink a filesystem path. Returns 0 or -errno. */
+int32_t artery_sys_unlink(const char *path);
+
+/* Check lstat on a Unix socket path: returns 0 if private 0600 socket owned by euid,
+ * 1 if symlink, 2 if not a socket, 3 if wrong uid, 4 if wrong mode, or -errno. */
+int32_t artery_sys_validate_unix_socket(const char *path, uint32_t *out_uid, uint32_t *out_mode);
+
+/* Read /proc/<pid>/exe canonical link into out_buf. Returns length >= 0 or -errno. */
+int32_t artery_sys_peer_exe(int32_t pid, char *out_buf, size_t out_cap);
+
+/* Read /proc/self/exe canonical link into out_buf. Returns length >= 0 or -errno. */
+int32_t artery_sys_self_exe(char *out_buf, size_t out_cap);
+
+/* Create an inotify instance (IN_NONBLOCK | IN_CLOEXEC). Returns fd >= 0 or -errno. */
+int32_t artery_sys_inotify_init(void);
+
+/* Add watch for IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ATTRIB.
+ * Returns watch descriptor >= 0 or -errno. */
+int32_t artery_sys_inotify_add_watch(int32_t inotify_fd, const char *path);
+
+/* Drain pending inotify events. Returns count of events read (>= 0) or -errno. */
+int32_t artery_sys_inotify_drain(int32_t inotify_fd);
+
+/* Remove an inotify watch descriptor. Returns 0 or -errno. */
+int32_t artery_sys_inotify_rm_watch(int32_t inotify_fd, int32_t wd);
+
+/* Spawn a child executable with argv (NULL-terminated), optional envp (NULL to inherit),
+ * and an optional inherited Wayland socket fd placed at inherit_fd_target (>= 0).
+ * Writes child pid into *out_pid. Returns 0 on success or -errno. */
+int32_t artery_sys_spawn_child(
+    const char *exec_path,
+    const char *const *argv,
+    const char *const *envp,
+    int32_t inherit_fd_src,
+    const char *inherit_env_key,
+    int32_t *out_pid
+);
+
+/* Nonblocking waitpid(WNOHANG).
+ * Returns 0 if still running, 1 if exited (exit code in *out_status),
+ * 2 if signaled (signal in *out_status), or -errno. */
+int32_t artery_sys_try_wait(int32_t pid, int32_t *out_status);
+
+/* Send a POSIX signal to pid. Returns 0 or -errno. */
+int32_t artery_sys_kill(int32_t pid, int32_t sig);
+
+/* Set an environment variable (before spawning threads). Returns 0 or -errno. */
+int32_t artery_sys_setenv(const char *key, const char *val);
+
+/* Volatile zero memory (for clearing password buffers before drop). */
+void artery_sys_zero(void *ptr, size_t len);
+
+/* Sleep for duration_ms milliseconds (handles EINTR). */
+void artery_sys_sleep_ms(uint32_t duration_ms);
+
+/* Flush stdout and stderr. */
+void artery_sys_flush_stdio(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ARTERY_SYS_H */
