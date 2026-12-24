@@ -79,6 +79,7 @@ pub const X11_EV_SELECTION_CLEAR: u32 = 12u32
 pub const X11_EV_CREATE_NOTIFY: u32 = 13u32
 pub const X11_EV_ERROR: u32 = 14u32
 pub const X11_EV_XFIXES_SEL_NOTIFY: u32 = 15u32
+pub const X11_EV_MAP_NOTIFY: u32 = 16u32
 
 // XCB configure window mask bits
 pub const XCB_CFG_X: u32 = 1u32

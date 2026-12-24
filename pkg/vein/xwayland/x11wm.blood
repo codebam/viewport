@@ -729,6 +729,60 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         if !wm.windows[idx].override_redirect && wm.auto_focus_on_map {
             wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
         }
+    } else if ev.kind == X11_EV_MAP_NOTIFY {
+        if ev.window == wm.root || ev.window == wm.wm_window {
+            return
+        }
+        let idx = wm.ensure_window(ev.window)
+        let x: i32 = 0i32
+        let y: i32 = 0i32
+        let w: i32 = 0i32
+        let h: i32 = 0i32
+        let or_flag: u32 = ev.override_redirect
+        if VeinXwaylandSys.wm_get_window_attrs(wm.handle, ev.window, mut x, mut y, mut w, mut h, mut or_flag) == 0i32 {
+            wm.windows[idx].x = scale_x11_to_logical(x, wm.client_scale)
+            wm.windows[idx].y = scale_x11_to_logical(y, wm.client_scale)
+            wm.windows[idx].width = scale_x11_size_to_logical(std.num.max(w, 1i32).to_u32(), wm.client_scale).to_i32()
+            wm.windows[idx].height = scale_x11_size_to_logical(std.num.max(h, 1i32).to_u32(), wm.client_scale).to_i32()
+            wm.windows[idx].override_redirect = or_flag != 0u32
+        } else if ev.override_redirect != 0u32 {
+            wm.windows[idx].override_redirect = true
+        }
+        let _ = VeinXwaylandSys.wm_select_window_events(wm.handle, ev.window, if wm.windows[idx].override_redirect { 1u32 } else { 0u32 })
+        let sid: u32 = 0u32
+        if VeinXwaylandSys.wm_get_property_u32(wm.handle, ev.window, ATOM_WL_SURFACE_ID, mut sid) == 0i32 {
+            wm.windows[idx].wl_surface_id = sid.to_u64()
+        }
+        let sser: u64 = 0u64
+        if VeinXwaylandSys.wm_get_property_u64(wm.handle, ev.window, ATOM_WL_SURFACE_SERIAL, mut sser) == 0i32 {
+            wm.windows[idx].wl_surface_serial = sser
+        }
+        wm.windows[idx].mapped = true
+        if wm.windows[idx].override_redirect && idx + 1u64 < wm.windows.len() {
+            let moved = wm.windows[idx].clone()
+            wm.windows.retain { w => w.x11_win != ev.window }
+            wm.windows.push(move moved)
+        }
+    } else if ev.kind == X11_EV_CONFIGURE_NOTIFY {
+        if ev.window == wm.root || ev.window == wm.wm_window {
+            return
+        }
+        for i in 0..wm.windows.len() {
+            if wm.windows[i].x11_win == ev.window {
+                if ev.override_redirect != 0u32 || wm.windows[i].override_redirect {
+                    wm.windows[i].override_redirect = true
+                    wm.windows[i].x = scale_x11_to_logical(ev.x, wm.client_scale)
+                    wm.windows[i].y = scale_x11_to_logical(ev.y, wm.client_scale)
+                    if ev.width > 0i32 {
+                        wm.windows[i].width = scale_x11_size_to_logical(ev.width.to_u32(), wm.client_scale).to_i32()
+                    }
+                    if ev.height > 0i32 {
+                        wm.windows[i].height = scale_x11_size_to_logical(ev.height.to_u32(), wm.client_scale).to_i32()
+                    }
+                }
+                break
+            }
+        }
     } else if ev.kind == X11_EV_CONFIGURE_REQUEST {
         let idx = wm.ensure_window(ev.window)
         let mask = ev.value_mask

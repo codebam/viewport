@@ -1179,12 +1179,10 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
                 xwi -= 1
                 let xw = wm.windows[xwi]
                 if !xw.mapped || !xw.override_redirect { continue }
-                let xsurf = if xw.wl_surface_id != 0u64 {
-                    xw.wl_surface_id
-                } else if xw.wl_surface_serial != 0u64 {
-                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                let xsurf = if xw.wl_surface_serial != 0u64 {
+                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? xw.wl_surface_id
                 } else {
-                    0u64
+                    xw.wl_surface_id
                 }
                 if xsurf == 0u64 { continue }
                 let rx = xw.x.to_f64()
@@ -1492,12 +1490,10 @@ priv fn ArteryRuntime.dispatch_pointer_button(
                     xwi -= 1
                     let xw = wm.windows[xwi]
                     if !xw.mapped || !xw.override_redirect { continue }
-                    let xsurf = if xw.wl_surface_id != 0u64 {
-                        xw.wl_surface_id
-                    } else if xw.wl_surface_serial != 0u64 {
-                        rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                    let xsurf = if xw.wl_surface_serial != 0u64 {
+                        rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? xw.wl_surface_id
                     } else {
-                        0u64
+                        xw.wl_surface_id
                     }
                     if xsurf == 0u64 { continue }
                     let rx = xw.x.to_f64()
@@ -3104,12 +3100,10 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                             for xwi in 0..wm.windows.len() {
                                 let xw = wm.windows[xwi]
                                 if !xw.mapped || !xw.override_redirect { continue }
-                                let xsurf = if xw.wl_surface_id != 0u64 {
-                                    xw.wl_surface_id
-                                } else if xw.wl_surface_serial != 0u64 {
-                                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                                let xsurf = if xw.wl_surface_serial != 0u64 {
+                                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? xw.wl_surface_id
                                 } else {
-                                    0u64
+                                    xw.wl_surface_id
                                 }
                                 if xsurf != 0u64 {
                                     rt.push_vk_surface_tree(mut frame, xsurf, xw.x, xw.y, 0i32, 0i32, xw.width, xw.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
@@ -3285,12 +3279,10 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                             for xwi in 0..wm.windows.len() {
                                 let xw = wm.windows[xwi]
                                 if !xw.mapped || !xw.override_redirect { continue }
-                                let xsurf = if xw.wl_surface_id != 0u64 {
-                                    xw.wl_surface_id
-                                } else if xw.wl_surface_serial != 0u64 {
-                                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+                                let xsurf = if xw.wl_surface_serial != 0u64 {
+                                    rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? xw.wl_surface_id
                                 } else {
-                                    0u64
+                                    xw.wl_surface_id
                                 }
                                 if xsurf != 0u64 {
                                     rt.draw_gles_surface_tree(gles, xsurf, xw.x, xw.y, 0i32, 0i32, xw.width, xw.height, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32)
@@ -4597,12 +4589,10 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
         for xwi in 0..wm.windows.len() {
             let xw = wm.windows[xwi]
             if !xw.mapped || !xw.override_redirect { continue }
-            let xsurf = if xw.wl_surface_id != 0u64 {
-                xw.wl_surface_id
-            } else if xw.wl_surface_serial != 0u64 {
-                rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+            let xsurf = if xw.wl_surface_serial != 0u64 {
+                rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? xw.wl_surface_id
             } else {
-                0u64
+                xw.wl_surface_id
             }
             if xsurf != 0u64 {
                 rt.composite_surface_tree(xsurf, xw.x, xw.y, xw.width, xw.height, 0i32)
@@ -5481,12 +5471,10 @@ pub fn ArteryRuntime.sync_x11_views(mut rt: ArteryRuntime, mut state: artery.sta
         if !xw.mapped || xw.override_redirect {
             continue
         }
-        let resolved_surf = if xw.wl_surface_id != 0u64 {
-            xw.wl_surface_id
-        } else if xw.wl_surface_serial != 0u64 {
-            rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? 0u64
+        let resolved_surf = if xw.wl_surface_serial != 0u64 {
+            rt.xw.surface_by_serial.lookup(xw.wl_surface_serial) ?? xw.wl_surface_id
         } else {
-            0u64
+            xw.wl_surface_id
         }
         let link_idx: Option<u64> = .None
         for li in 0..rt.x11_links.len() {

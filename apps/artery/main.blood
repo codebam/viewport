@@ -614,7 +614,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             rt.x11wm = .None
             if taken is .Some(wm_inner) {
                 let wm = wm_inner.clone()
-                let _ = wm.poll_events()
+                if !wm.poll_events().is_empty() {
+                    state.needs_render = true
+                }
                 rt.x11wm = .Some(move wm)
             }
             rt.sync_x11_selections()

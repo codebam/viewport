@@ -559,6 +559,13 @@ int32_t vein_xw_wm_poll_event(uint64_t wm_id, VeinX11Event *out_ev) {
         out_ev->parent = e->parent;
         break;
     }
+    case XCB_MAP_NOTIFY: {
+        xcb_map_notify_event_t *e = (xcb_map_notify_event_t *)ev;
+        out_ev->kind = VEIN_X11_EV_MAP_NOTIFY;
+        out_ev->window = e->window;
+        out_ev->override_redirect = e->override_redirect;
+        break;
+    }
     case XCB_CONFIGURE_REQUEST: {
         xcb_configure_request_event_t *e = (xcb_configure_request_event_t *)ev;
         out_ev->kind = VEIN_X11_EV_CONFIGURE_REQUEST;

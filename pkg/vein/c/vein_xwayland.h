@@ -85,6 +85,7 @@
 #define VEIN_X11_EV_CREATE_NOTIFY      13u
 #define VEIN_X11_EV_ERROR              14u
 #define VEIN_X11_EV_XFIXES_SEL_NOTIFY  15u
+#define VEIN_X11_EV_MAP_NOTIFY         16u
 
 typedef struct {
     uint32_t kind;
