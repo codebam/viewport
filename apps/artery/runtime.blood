@@ -2319,7 +2319,21 @@ priv fn ArteryRuntime.draw_gles_surface_tree(
                 ox = node.pos_x
                 oy = node.pos_y
             }
-            rt.draw_gles_surface_tree(gles, cid, base_x + ox - src_x, base_y + oy - src_y, 0i32, 0i32, 0i32, 0i32, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+            let cx = base_x + ox - src_x
+            let cy = base_y + oy - src_y
+            if max_w > 0 && max_h > 0 {
+                let csx = if base_x > cx { base_x - cx } else { 0i32 }
+                let csy = if base_y > cy { base_y - cy } else { 0i32 }
+                let cdx = cx + csx
+                let cdy = cy + csy
+                let cmw = (base_x + max_w) - cdx
+                let cmh = (base_y + max_h) - cdy
+                if cmw > 0 && cmh > 0 {
+                    rt.draw_gles_surface_tree(gles, cid, cdx, cdy, csx, csy, cmw, cmh, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+                }
+            } else {
+                rt.draw_gles_surface_tree(gles, cid, cx, cy, 0i32, 0i32, 0i32, 0i32, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+            }
         }
     }
 }
@@ -2427,7 +2441,21 @@ priv fn ArteryRuntime.push_vk_surface_tree(
                 ox = node.pos_x
                 oy = node.pos_y
             }
-            rt.push_vk_surface_tree(mut frame, cid, base_x + ox - src_x, base_y + oy - src_y, 0i32, 0i32, 0i32, 0i32, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+            let cx = base_x + ox - src_x
+            let cy = base_y + oy - src_y
+            if max_w > 0 && max_h > 0 {
+                let csx = if base_x > cx { base_x - cx } else { 0i32 }
+                let csy = if base_y > cy { base_y - cy } else { 0i32 }
+                let cdx = cx + csx
+                let cdy = cy + csy
+                let cmw = (base_x + max_w) - cdx
+                let cmh = (base_y + max_h) - cdy
+                if cmw > 0 && cmh > 0 {
+                    rt.push_vk_surface_tree(mut frame, cid, cdx, cdy, csx, csy, cmw, cmh, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+                }
+            } else {
+                rt.push_vk_surface_tree(mut frame, cid, cx, cy, 0i32, 0i32, 0i32, 0i32, 0.0f32, alpha, out_x, out_y, out_w, out_h, depth + 1i32)
+            }
         }
     }
 }
@@ -3550,25 +3578,35 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             state.views.items[vidx].title = tl.title.clone()
             state.views.items[vidx].min_width = tl.min_w
             state.views.items[vidx].min_height = tl.min_h
-            let wl_state_changed = false
             if link_idx is .Some(li_s) {
                 if rt.links[li_s].last_wl_fullscreen != tl.fullscreen {
                     rt.links[li_s].last_wl_fullscreen = tl.fullscreen
                     state.views.items[vidx].fullscreen = tl.fullscreen
-                    wl_state_changed = true
+                    if rt.links[li_s].logged_map {
+                        let fs_s = if tl.fullscreen { "true" } else { "false" }
+                        state.ipc.broadcast("{\"type\":\"window.fullscreen.set\",\"id\":$vid,\"fullscreen\":$fs_s}", false)
+                    }
+                    state.needs_render = true
                 }
                 if rt.links[li_s].last_wl_maximized != tl.maximized {
                     rt.links[li_s].last_wl_maximized = tl.maximized
                     state.views.items[vidx].maximized = tl.maximized
-                    wl_state_changed = true
+                    if rt.links[li_s].logged_map {
+                        let mx_s = if tl.maximized { "true" } else { "false" }
+                        state.ipc.broadcast("{\"type\":\"window.maximized.set\",\"id\":$vid,\"maximized\":$mx_s}", false)
+                    }
+                    state.needs_render = true
                 }
                 if rt.links[li_s].last_wl_minimized != tl.minimized {
                     rt.links[li_s].last_wl_minimized = tl.minimized
                     state.views.items[vidx].minimized = tl.minimized
-                    wl_state_changed = true
+                    if rt.links[li_s].logged_map {
+                        let mn_s = if tl.minimized { "true" } else { "false" }
+                        state.ipc.broadcast("{\"type\":\"window.minimized.set\",\"id\":$vid,\"minimized\":$mn_s}", false)
+                    }
+                    state.needs_render = true
                 }
             }
-            let _ = wl_state_changed
             artery.runtime_lock_clip.sync_window_rules(mut rt.lc, mut state, vidx, vid, tl.app_id, tl.title, now_ms)
             // Keep vein.desktop.Window metadata synchronized for foreign-toplevel & capture queries.
             for wi in 0..rt.space.windows.len() {
@@ -3634,6 +3672,15 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             "{\"type\":\"view.added\",\"id\":$vid,\"app_id\":\"${escape_json(tl.app_id)}\",\"title\":\"${escape_json(tl.title)}\",\"visible\":true,\"minimized\":false,\"capture\":$cap}",
                             false
                         )
+                        if state.views.items[vidx].fullscreen {
+                            state.ipc.broadcast("{\"type\":\"window.fullscreen.set\",\"id\":$vid,\"fullscreen\":true}", false)
+                        }
+                        if state.views.items[vidx].maximized {
+                            state.ipc.broadcast("{\"type\":\"window.maximized.set\",\"id\":$vid,\"maximized\":true}", false)
+                        }
+                        if state.views.items[vidx].minimized {
+                            state.ipc.broadcast("{\"type\":\"window.minimized.set\",\"id\":$vid,\"minimized\":true}", false)
+                        }
                         state.ipc.broadcast("{\"type\":\"view.focused\",\"id\":$vid}", false)
                         rt.focus_wl_surface(surf_id)
                     }

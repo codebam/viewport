@@ -363,8 +363,17 @@ priv fn SelectionState.send_offer_to_device(
         vein.wl.post_event(dev_id, sel_ev, [sel_obj_arg(0u64)], [])
         return
     }
+    // Never bounce a selection offer back to the client that owns the source
+    // (prevents Wayland <-> XWayland clipboard ping-pong floods that overflow client sockets).
+    if src_id != 0u64 && !is_internal {
+        let src_cid = vein.VeinSys.wl_obj_client(src_id)
+        if src_cid != 0u64 && src_cid == cid {
+            return
+        }
+    }
     let offer_id = vein.VeinSys.wl_resource_create_server(cid, offer_iface, ver)
     if offer_id == 0u64 { return }
+    s.offers.retain { o => !(o.device_id == dev_id && o.is_primary == is_primary) }
     s.offers.push(DataOfferRecord { obj_id: offer_id, device_id: dev_id, source_id: src_id, is_internal, is_primary })
     vein.wl.post_event(dev_id, data_offer_ev, [sel_new_id_arg(offer_id)], [])
     for m in mimes {

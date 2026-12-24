@@ -453,7 +453,7 @@ priv fn ArteryRuntime.broadcast_wl_offer(mut rt: ArteryRuntime, is_primary: bool
 
 pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: bool, mimes: Vec<str>, bytes: Vec<u8>, from_x11: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
     if is_primary {
-        if rt.xw.primary_active && !bytes.is_empty() && rt.xw.wl_primary_bytes == bytes {
+        if rt.xw.primary_active && rt.xw.wl_primary_bytes == bytes && rt.xw.wl_primary_mimes == mimes {
             return
         }
         rt.xw.wl_primary_mimes = mimes.clone()
@@ -472,7 +472,7 @@ pub fn ArteryRuntime.publish_clipboard_bytes(mut rt: ArteryRuntime, is_primary: 
             }
         }
     } else {
-        if rt.xw.clip_active && !bytes.is_empty() && rt.xw.wl_clip_bytes == bytes {
+        if rt.xw.clip_active && rt.xw.wl_clip_bytes == bytes && rt.xw.wl_clip_mimes == mimes {
             return
         }
         rt.xw.wl_clip_mimes = mimes.clone()
