@@ -191,6 +191,24 @@ int32_t artery_sys_file_exists(const char *path);
 /* Write text/bytes to path (0644, truncating). Returns 0 or -errno. */
 int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len);
 
+/* Fast C BGRA/XRGB8888 surface blit onto framebuffer. */
+void artery_sys_blit_surface(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    const uint8_t *src,
+    size_t src_len,
+    int32_t sw,
+    int32_t sh,
+    uint32_t stride,
+    uint32_t fmt,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t src_x,
+    int32_t src_y
+);
+
 #ifdef __cplusplus
 }
 #endif

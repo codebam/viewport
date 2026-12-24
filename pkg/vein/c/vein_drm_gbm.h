@@ -154,6 +154,13 @@ int32_t  vein_drm_present_dumb_region(
     uint32_t out_w,
     uint32_t out_h
 );
+int32_t  vein_drm_move_cursor(
+    uint64_t drm_id,
+    uint32_t crtc_id,
+    int32_t x,
+    int32_t y,
+    int32_t visible
+);
 
 // libgbm buffer objects
 uint64_t vein_gbm_create_device(int32_t drm_fd);

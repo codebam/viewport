@@ -89,6 +89,22 @@ pub shareable extern service ArterySys {
     fn fd_write_all(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_fd_write_all";
     fn file_exists(path: std.ffi.CStr) -> i32 = "artery_sys_file_exists";
     fn write_file(path: std.ffi.CStr, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_write_file";
+    fn blit_surface(
+        @ptr mut dst: [u8],
+        dst_len: u64,
+        fw: i32,
+        fh: i32,
+        @ptr src: [u8],
+        src_len: u64,
+        sw: i32,
+        sh: i32,
+        stride: u32,
+        fmt: u32,
+        dst_x: i32,
+        dst_y: i32,
+        src_x: i32,
+        src_y: i32
+    ) = "artery_sys_blit_surface";
 }
 
 /// Safe wrapper creating a nonblocking CLOEXEC pipe pair (a=read, b=write).

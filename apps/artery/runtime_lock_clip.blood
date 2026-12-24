@@ -166,39 +166,24 @@ pub fn blend_surface_onto(
     dst_y: i32,
     src_x: i32,
     src_y: i32,
-) {
-    let opaque = fmt == 1u32
-    for row in 0..sh {
-        let sy = dst_y + row
-        if sy < 0i32 || sy >= fh { continue }
-        let ry = src_y + row
-        if ry < 0i32 { continue }
-        for col in 0..sw {
-            let sx = dst_x + col
-            if sx < 0i32 || sx >= fw { continue }
-            let rx = src_x + col
-            if rx < 0i32 { continue }
-            let soff = ry.to_u64() * stride.to_u64() + rx.to_u64() * 4u64
-            let doff = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
-            if soff + 3u64 >= src.len() || doff + 3u64 >= dst.len() { continue }
-            let sa = if opaque { 255u32 } else { src[soff + 3u64].to_u32() }
-            if sa >= 255u32 {
-                dst[doff] = src[soff]
-                dst[doff + 1u64] = src[soff + 1u64]
-                dst[doff + 2u64] = src[soff + 2u64]
-                dst[doff + 3u64] = 0xffu8
-            } else if sa > 0u32 {
-                let inv = 255u32 - sa
-                let b = src[soff].to_u32() + (dst[doff].to_u32() * inv) / 255u32
-                let g = src[soff + 1u64].to_u32() + (dst[doff + 1u64].to_u32() * inv) / 255u32
-                let r = src[soff + 2u64].to_u32() + (dst[doff + 2u64].to_u32() * inv) / 255u32
-                dst[doff] = if b > 255u32 { 255u8 } else { b.to_u8() }
-                dst[doff + 1u64] = if g > 255u32 { 255u8 } else { g.to_u8() }
-                dst[doff + 2u64] = if r > 255u32 { 255u8 } else { r.to_u8() }
-                dst[doff + 3u64] = 0xffu8
-            }
-        }
-    }
+) needs { artery.sys.ArterySys } {
+    let dlen = dst.len()
+    artery.sys.ArterySys.blit_surface(
+        mut dst.slice_mut(0u64, dlen),
+        dlen,
+        fw,
+        fh,
+        src,
+        src.len(),
+        sw,
+        sh,
+        stride,
+        fmt,
+        dst_x,
+        dst_y,
+        src_x,
+        src_y
+    )
 }
 
 /// Composite a foreign-toplevel capture buffer INCLUDING any child `xdg_popup`
@@ -211,7 +196,7 @@ pub fn composite_window_capture_with_popups(
     gy: i32,
     gw: u32,
     gh: u32,
-) -> Option<Vec<u8>> {
+) -> Option<Vec<u8>> needs { artery.sys.ArterySys } {
     let pi = match rt.find_surface_pixels(base_surf_id) {
         .Some(i) => i
         .None => return .None,

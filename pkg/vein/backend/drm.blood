@@ -331,3 +331,7 @@ pub fn DrmDevice.present_dumb_region(
         src_x, src_y, out_w, out_h
     )
 }
+
+pub fn DrmDevice.move_cursor(d: DrmDevice, crtc_id: u32, x: i32, y: i32, visible: bool) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_move_cursor(d.handle, crtc_id, x, y, if visible { 1i32 } else { 0i32 })
+}

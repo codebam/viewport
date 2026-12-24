@@ -990,3 +990,67 @@ int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) 
     close(fd);
     return 0;
 }
+
+void artery_sys_blit_surface(
+    uint8_t *dst,
+    size_t dst_len,
+    int32_t fw,
+    int32_t fh,
+    const uint8_t *src,
+    size_t src_len,
+    int32_t sw,
+    int32_t sh,
+    uint32_t stride,
+    uint32_t fmt,
+    int32_t dst_x,
+    int32_t dst_y,
+    int32_t src_x,
+    int32_t src_y
+) {
+    if (!dst || !src || fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0) return;
+    int opaque = (fmt == 1u);
+    int32_t y0 = dst_y < 0 ? -dst_y : 0;
+    int32_t y1 = sh;
+    if (dst_y + y1 > fh) y1 = fh - dst_y;
+    int32_t x0 = dst_x < 0 ? -dst_x : 0;
+    int32_t x1 = sw;
+    if (dst_x + x1 > fw) x1 = fw - dst_x;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    for (int32_t row = y0; row < y1; row++) {
+        int32_t ry = src_y + row;
+        if (ry < 0) continue;
+        size_t srow = (size_t)ry * (size_t)stride + (size_t)(src_x + x0) * 4u;
+        size_t drow = ((size_t)(dst_y + row) * (size_t)fw + (size_t)(dst_x + x0)) * 4u;
+        size_t count = (size_t)(x1 - x0);
+        if (srow + count * 4u > src_len || drow + count * 4u > dst_len) continue;
+        if (opaque) {
+            memcpy(dst + drow, src + srow, count * 4u);
+            uint8_t *dp = dst + drow;
+            for (size_t i = 0; i < count; i++) {
+                dp[i * 4u + 3u] = 0xffu;
+            }
+        } else {
+            const uint8_t *sp = src + srow;
+            uint8_t *dp = dst + drow;
+            for (size_t i = 0; i < count; i++) {
+                uint32_t sa = sp[i * 4u + 3u];
+                if (sa == 255u) {
+                    dp[i * 4u + 0u] = sp[i * 4u + 0u];
+                    dp[i * 4u + 1u] = sp[i * 4u + 1u];
+                    dp[i * 4u + 2u] = sp[i * 4u + 2u];
+                    dp[i * 4u + 3u] = 0xffu;
+                } else if (sa > 0u) {
+                    uint32_t inv = 255u - sa;
+                    uint32_t b = sp[i * 4u + 0u] + (dp[i * 4u + 0u] * inv) / 255u;
+                    uint32_t g = sp[i * 4u + 1u] + (dp[i * 4u + 1u] * inv) / 255u;
+                    uint32_t r = sp[i * 4u + 2u] + (dp[i * 4u + 2u] * inv) / 255u;
+                    dp[i * 4u + 0u] = b > 255u ? 255u : (uint8_t)b;
+                    dp[i * 4u + 1u] = g > 255u ? 255u : (uint8_t)g;
+                    dp[i * 4u + 2u] = r > 255u ? 255u : (uint8_t)r;
+                    dp[i * 4u + 3u] = 0xffu;
+                }
+            }
+        }
+    }
+}

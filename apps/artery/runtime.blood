@@ -82,6 +82,8 @@ pub struct ArteryRuntime {
     pub drm_crtc_id: u32 = 0
     pub drm_mode_idx: u32 = 0
     pub drm_outputs: Vec<DrmOutputSlot> = []
+    pub hw_cursor_ok: bool = false
+    pub evdev_mods: u32 = 0
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
     pub shell_surface_id: u64 = 0
@@ -787,7 +789,7 @@ pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.
     }
 }
 
-pub fn ArteryRuntime.present_nested(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.render.VeinRenderSys } {
+pub fn ArteryRuntime.present_nested(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
     if rt.nested is .None {
         return
     }
@@ -1076,11 +1078,24 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 if c.connected && !c.non_desktop && c.mode_count > 0u32 {
                     let modes = d.connector_modes(c.connector_id)
                     if !modes.is_empty() {
-                        let mi: u32 = 0u32
+                        let pref_w = modes[0].width
+                        let pref_h = modes[0].height
                         for j in 0..modes.len() {
                             if modes[j].preferred {
-                                mi = j.to_u32()
+                                pref_w = modes[j].width
+                                pref_h = modes[j].height
                                 break
+                            }
+                        }
+                        // Pick highest refresh rate at the preferred resolution.
+                        let mi: u32 = 0u32
+                        let best_refresh: u32 = 0u32
+                        for j in 0..modes.len() {
+                            if modes[j].width == pref_w && modes[j].height == pref_h {
+                                if modes[j].refresh_mhz >= best_refresh {
+                                    best_refresh = modes[j].refresh_mhz
+                                    mi = j.to_u32()
+                                }
                             }
                         }
                         let m = modes[mi.to_u64()]
@@ -1118,7 +1133,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                                 refresh_mhz: r_mhz,
                                 name: oname,
                             })
-                            artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${m.width}x${m.height} at +${total_w}+0")
+                            artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${m.width}x${m.height}@${r_mhz}mHz at +${total_w}+0")
                             total_w += m.width
                             if m.height > max_h { max_h = m.height }
                             if drm_outs.len() == 1u64 { primary_refresh = r_mhz }
@@ -1223,9 +1238,26 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             let tms = (ev.time_usec / 1000u64).to_u32()
             if ev.kind == vein.backend.IN_KEY {
                 let pressed = ev.state == 1u32
+                // Always track raw evdev modifier keys directly so Mod4/Shift/Ctrl/Alt
+                // keybindings work even when XKB_CONFIG_ROOT is unavailable.
+                let mod_bit: u32 = match ev.code {
+                    42u32 | 54u32 => artery.input.binding.MOD_SHIFT
+                    29u32 | 97u32 => artery.input.binding.MOD_CTRL
+                    56u32 | 100u32 => artery.input.binding.MOD_ALT
+                    125u32 | 126u32 => artery.input.binding.MOD_LOGO
+                    _ => 0u32
+                }
+                if mod_bit != 0u32 {
+                    if pressed {
+                        rt.evdev_mods |= mod_bit
+                    } else {
+                        rt.evdev_mods = rt.evdev_mods & (0xffffffffu32 ^ mod_bit)
+                    }
+                    state.input.modifiers = rt.evdev_mods
+                }
                 if rt.xkb is .Some(xkb) {
                     if xkb.feed_key(ev.code, pressed) is .Some(xo) {
-                        state.input.modifiers = xkb_mods_to_bind_mask(xo.mods.depressed)
+                        state.input.modifiers = xkb_mods_to_bind_mask(xo.mods.depressed) | rt.evdev_mods
                         if rt.focused_wl_surface != 0u64 {
                             let fcid = rt.surface_client_id(rt.focused_wl_surface)
                             let ser = rt.next_wl_serial
@@ -1269,7 +1301,27 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 let cx = if nx < 0.0 { 0.0 } else if nx > max_x { max_x } else { nx }
                 let cy = if ny < 0.0 { 0.0 } else if ny > max_y { max_y } else { ny }
                 rt.dispatch_pointer_motion(mut state, cx, cy, tms, now_ms)
-                state.needs_render = true
+                let hw_ok = false
+                if rt.drm is .Some(d) {
+                    let px_i = cx.to_i32()
+                    let py_i = cy.to_i32()
+                    for oi in 0..rt.drm_outputs.len() {
+                        let o = rt.drm_outputs[oi]
+                        let ox = o.x.to_i32()
+                        let oy = o.y.to_i32()
+                        let ow = o.width.to_i32()
+                        let oh = o.height.to_i32()
+                        let on_out = px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+                        let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
+                        if rc == 0i32 && on_out {
+                            hw_ok = true
+                        }
+                    }
+                }
+                rt.hw_cursor_ok = hw_ok
+                if !hw_ok {
+                    state.needs_render = true
+                }
             } else if ev.kind == vein.backend.IN_POINTER_BUTTON {
                 rt.dispatch_pointer_button(mut state, ev.code, ev.state, tms, now_ms)
             }
@@ -1283,7 +1335,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     }
 }
 
-pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> bool needs { vein.backend.VeinBackendSys } {
+pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.ArteryState) -> bool needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     if rt.drm is .None {
         return true
     }
@@ -1293,25 +1345,27 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
         }
     }
     rt.composite_framebuffer(state, false)
-    // Draw a crisp 10x10 software cursor (white core with black outline) at pointer_x/pointer_y.
-    let cx = state.input.pointer_x.to_i32()
-    let cy = state.input.pointer_y.to_i32()
-    let fw = rt.fb_width.to_i32()
-    let fh = rt.fb_height.to_i32()
-    for dy in 0i32..12i32 {
-        let sy = cy + dy
-        if sy < 0 || sy >= fh { continue }
-        for dx in 0i32..(12i32 - dy) {
-            let sx = cx + dx
-            if sx < 0 || sx >= fw { continue }
-            let border = dx == 0i32 || dy == 0i32 || dx == (11i32 - dy)
-            let col: u8 = if border { 0x00u8 } else { 0xffu8 }
-            let off = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
-            if off + 3 < rt.framebuffer.len() {
-                rt.framebuffer[off] = col
-                rt.framebuffer[off + 1] = col
-                rt.framebuffer[off + 2] = col
-                rt.framebuffer[off + 3] = 0xffu8
+    // Only draw software cursor if DRM hardware cursor is unavailable.
+    if !rt.hw_cursor_ok {
+        let cx = state.input.pointer_x.to_i32()
+        let cy = state.input.pointer_y.to_i32()
+        let fw = rt.fb_width.to_i32()
+        let fh = rt.fb_height.to_i32()
+        for dy in 0i32..12i32 {
+            let sy = cy + dy
+            if sy < 0 || sy >= fh { continue }
+            for dx in 0i32..(12i32 - dy) {
+                let sx = cx + dx
+                if sx < 0 || sx >= fw { continue }
+                let border = dx == 0i32 || dy == 0i32 || dx == (11i32 - dy)
+                let col: u8 = if border { 0x00u8 } else { 0xffu8 }
+                let off = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
+                if off + 3 < rt.framebuffer.len() {
+                    rt.framebuffer[off] = col
+                    rt.framebuffer[off + 1] = col
+                    rt.framebuffer[off + 2] = col
+                    rt.framebuffer[off + 3] = 0xffu8
+                }
             }
         }
     }
@@ -1908,7 +1962,7 @@ priv fn ArteryRuntime.composite_surface_tree(
     max_w: i32,
     max_h: i32,
     depth: i32
-) {
+) needs { artery.sys.ArterySys } {
     if surf_id == 0u64 || depth > 8i32 {
         return
     }
@@ -1938,7 +1992,7 @@ priv fn ArteryRuntime.composite_surface_tree(
 
 /// Composite all visible mapped views into `rt.framebuffer` (XRGB8888).
 /// When `redact_private` is true, views with `!capture_allowed` are painted solid black.
-pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.state.ArteryState, redact_private: bool) {
+pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.state.ArteryState, redact_private: bool) needs { artery.sys.ArterySys } {
     let fw = rt.fb_width.to_i32()
     let fh = rt.fb_height.to_i32()
     let total = fw.to_u64() * fh.to_u64() * 4u64
@@ -2136,7 +2190,7 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
     }
 }
 
-priv fn ArteryRuntime.complete_pending_captures(mut rt: ArteryRuntime, state: artery.state.ArteryState, now_ns: u64) needs { vein.VeinSys } {
+priv fn ArteryRuntime.complete_pending_captures(mut rt: ArteryRuntime, state: artery.state.ArteryState, now_ns: u64) needs { vein.VeinSys, artery.sys.ArterySys } {
     let sec = now_ns / 1_000_000_000u64
     let nsec = (now_ns % 1_000_000_000u64).to_u32()
 

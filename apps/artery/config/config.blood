@@ -100,6 +100,8 @@ pub struct ConfigFile {
     pub rules: Vec<artery.config.rules.WindowRule> = []
     pub layer_rules: Vec<artery.config.rules.LayerRule> = []
     pub binds: Vec<(str, str)> = []
+    pub wallpaper_extensions: Vec<(str, str)> = []
+    pub raw_json: str = ""
 }
 
 /// Default config path: `~/.config/artery/config.json`, falling back to
@@ -171,6 +173,7 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     let raw = std.bytes.of_str(text)
     let root = std.json.Cursor.new(raw.view_of())
     let cfg: ConfigFile = ConfigFile {}
+    cfg.raw_json = text.trim().clone()
     cfg.layout = read_opt_str(root, "layout")
     cfg.terminal = read_opt_str(root, "terminal")
     cfg.menu = read_opt_str(root, "menu")
@@ -336,6 +339,43 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
                         if ve >= text.len() { break }
                         let v = text[vs..ve].clone()
                         cfg.binds.push((k, v))
+                        pos = ve + 1
+                        continue
+                    }
+                }
+                pos += 1
+            }
+        }
+    }
+    // Parse wallpaper_extensions object ("wallpaper_extensions": { "oled-snake": "wallpapers/oled-snake.js", ... }).
+    let we_key = text.find("\"wallpaper_extensions\"") catch { NotFound => text.len() }
+    if we_key < text.len() {
+        let after_we = text[we_key..]
+        let br_open = after_we.find("{") catch { NotFound => after_we.len() }
+        if br_open < after_we.len() {
+            let pos: u64 = we_key + br_open + 1
+            loop {
+                if pos >= text.len() { break }
+                let ch = text.byte(pos)
+                if ch == '}' { break }
+                if ch == '"' {
+                    let ks = pos + 1
+                    let ke = ks
+                    while ke < text.len() && text.byte(ke) != '"' { ke += 1 }
+                    if ke >= text.len() { break }
+                    let k = text[ks..ke].clone()
+                    pos = ke + 1
+                    while pos < text.len() && text.byte(pos) != ':' && text.byte(pos) != '}' { pos += 1 }
+                    if pos >= text.len() || text.byte(pos) == '}' { break }
+                    pos += 1
+                    while pos < text.len() && (text.byte(pos) == ' ' || text.byte(pos) == '\t' || text.byte(pos) == '\n' || text.byte(pos) == '\r') { pos += 1 }
+                    if pos < text.len() && text.byte(pos) == '"' {
+                        let vs = pos + 1
+                        let ve = vs
+                        while ve < text.len() && text.byte(ve) != '"' { ve += 1 }
+                        if ve >= text.len() { break }
+                        let v = text[vs..ve].clone()
+                        cfg.wallpaper_extensions.push((k, v))
                         pos = ve + 1
                         continue
                     }

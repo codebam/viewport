@@ -144,18 +144,57 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
     let g_smart = if state.config.gaps_smart { "true" } else { "false" }
     let b_smart = if state.config.border_smart { "true" } else { "false" }
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"type\":\"config\",\"layout\":\"${esc_json(state.active_layout)}\",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str")
+    out.push_str("{\"type\":\"config\"")
+    // Forward all user config.json fields (wallpaper_extension, wallpaper_extensions,
+    // wallpaper_options, bar_items, theme, opacity, etc.) verbatim first so the shell
+    // receives the full bootstrap config, then overlay live compositor state fields.
+    let raw = state.config.raw_json.trim()
+    if raw.len() >= 2 && raw.starts_with("{") && raw.ends_with("}") {
+        let inner = raw[1..raw.len() - 1].trim()
+        if !inner.is_empty() {
+            out.push_byte(',')
+            out.push_str(inner)
+        }
+    }
+    out.push_str(",\"layout\":\"${esc_json(state.active_layout)}\",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str")
     out.push_str(",\"gaps\":{\"inner\":${state.config.gaps_inner},\"outer\":${state.config.gaps_outer},\"smart\":$g_smart}")
     out.push_str(",\"border\":{\"radius\":${state.corner_radius},\"width\":${state.config.border_width},\"smart\":$b_smart}")
     if state.config.wallpaper is .Some(wp) {
         if !wp.is_empty() {
-            out.push_str(",\"wallpaper\":\"${esc_json(wp)}\"")
+            let wp_url = if wp.starts_with("/") { "file://$wp" } else { wp.clone() }
+            out.push_str(",\"wallpaper\":\"${esc_json(wp_url)}\"")
         }
     }
     if state.config.wallpaper_mode is .Some(wm) {
         if !wm.is_empty() {
             out.push_str(",\"wallpaper_mode\":\"${esc_json(wm)}\"")
         }
+    }
+    if !state.config.wallpaper_extensions.is_empty() {
+        let cfg_dir = match state.config_path {
+            .Some(cp) => {
+                let sl = cp.rfind("/") catch { NotFound => cp.len() }
+                if sl > 0 && sl < cp.len() { cp[0..sl].clone() } else { "" }
+            }
+            .None => ""
+        }
+        out.push_str(",\"wallpaper_extensions\":[")
+        for i in 0..state.config.wallpaper_extensions.len() {
+            if i > 0 { out.push_byte(',') }
+            let pair = state.config.wallpaper_extensions[i]
+            let raw_p = pair.1
+            let full_url = if raw_p.starts_with("file://") || raw_p.starts_with("http://") || raw_p.starts_with("https://") {
+                raw_p.clone()
+            } else if raw_p.starts_with("/") {
+                "file://$raw_p"
+            } else if !cfg_dir.is_empty() {
+                "file://$cfg_dir/$raw_p"
+            } else {
+                raw_p.clone()
+            }
+            out.push_str("{\"name\":\"${esc_json(pair.0)}\",\"url\":\"${esc_json(full_url)}\"}")
+        }
+        out.push_str("]")
     }
     out.push_str(",\"binds\":[")
     for i in 0..state.config.binds.len() {
