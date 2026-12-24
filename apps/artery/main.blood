@@ -57,6 +57,7 @@ pub enum LogLevel {
 }
 pub struct LaunchOptions {
     pub backend: BackendKind = .Nested
+    pub backend_explicit: bool = false
     pub width: u32 = 1920
     pub height: u32 = 1080
     pub config_path: Option<str> = .None
@@ -142,9 +143,9 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
         }
 
         match flag_name {
-            "--drm" => opts.backend = .Drm
-            "--nested" | "--winit" => opts.backend = .Nested
-            "--headless" => opts.backend = .Headless
+            "--drm" => { opts.backend = .Drm; opts.backend_explicit = true }
+            "--nested" | "--winit" => { opts.backend = .Nested; opts.backend_explicit = true }
+            "--headless" => { opts.backend = .Headless; opts.backend_explicit = true }
             "--width" => {
                 let s = val ?? "1920"
                 let n = std.num.parse_u64(s) catch {
@@ -205,7 +206,7 @@ pub fn parse_launch_options(args: [str]) -> Result<LaunchOptions, str> {
     }
 }
 
-priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
+priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     for i in 0..args.len() {
         if args[i] == "--help" || args[i] == "-h" {
             print_help()
@@ -313,17 +314,43 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         }
     }
 
-    // Connect nested host window BEFORE overwriting WAYLAND_DISPLAY with our own socket.
+    // Connect nested host window OR DRM/KMS + libseat + libinput BEFORE overwriting WAYLAND_DISPLAY.
+    let want_drm = opts.backend == .Drm
     if opts.backend == .Nested {
-        let nb = vein.backend.NestedBackend.create("Artery", opts.width.to_i32(), opts.height.to_i32(), true) catch {
-            e => {
-                artery.sys.log_err("artery: failed to open nested Wayland window: $e")
-                rt.shutdown(mut state)
-                return 1
+        let has_parent_wl = std.sys.Env.var("WAYLAND_DISPLAY").is_some()
+        if has_parent_wl {
+            let nb_res = try {
+                Option<vein.backend.NestedBackend>.Some(vein.backend.NestedBackend.create("Artery", opts.width.to_i32(), opts.height.to_i32(), true)?)
+            } catch {
+                e => {
+                    if opts.backend_explicit {
+                        artery.sys.log_err("artery: failed to open nested Wayland window: $e")
+                        rt.shutdown(mut state)
+                        return 1
+                    }
+                    artery.sys.log_err("artery: no live host Wayland display ($e); falling back to DRM/KMS")
+                    want_drm = true
+                    Option<vein.backend.NestedBackend>.None
+                }
             }
+            if nb_res is .Some(nb) {
+                rt.attach_nested(move nb)
+                artery.sys.log_err("nested Wayland window ready (${opts.width}x${opts.height})")
+            }
+        } else if opts.backend_explicit {
+            artery.sys.log_err("artery: --nested requires WAYLAND_DISPLAY")
+            rt.shutdown(mut state)
+            return 1
+        } else {
+            want_drm = true
         }
-        rt.attach_nested(move nb)
-        artery.sys.log_err("nested Wayland window ready (${opts.width}x${opts.height})")
+    }
+    if want_drm {
+        if rt.init_drm(mut state) is .Err(e) {
+            artery.sys.log_err("artery: DRM init failed: $e")
+            rt.shutdown(mut state)
+            return 1
+        }
     }
 
     let _ = provide { std.mem.Arena } {
@@ -439,8 +466,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             break
         }
 
-        // Poll nested host window events (if running --nested).
+        // Poll nested host window or DRM/libseat/libinput events.
         rt.poll_nested(mut state, now_ms)
+        rt.poll_drm(mut state, now_ms)
         if state.quit_requested {
             break
         }
@@ -547,6 +575,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         if state.needs_render {
             let _ = state.compose_outputs(now_ms)
             rt.present_nested(state)
+            rt.present_drm(state)
             state.needs_render = false
         }
     }
@@ -560,7 +589,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 /// - Always exits via `ArterySys.exit_now(code)` to skip glibc atexit handlers
 ///   that abort WebKit/WPE when destroyed on the main thread.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
+    provide { artery.sys.ArterySys, vein.VeinSys, vein.loop.VeinLoopSys, vein.render.VeinRenderSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "msg" {
             let code = artery.msg.run_main(args[1..])

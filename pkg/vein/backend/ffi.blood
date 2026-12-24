@@ -251,6 +251,16 @@ pub shareable extern service VeinBackendSys {
     fn drm_create_lease(drm_id: u64, @ptr object_ids: [u32], object_count: u32, mut out_lessee_id: u32) -> i32 = "vein_drm_create_lease"
     fn drm_revoke_lease(drm_id: u64, lessee_id: u32) -> i32 = "vein_drm_revoke_lease"
     fn drm_drop_master_safe(drm_id: u64) -> i32 = "vein_drm_drop_master_safe"
+    fn drm_present_dumb(
+        drm_id: u64,
+        connector_id: u32,
+        crtc_id: u32,
+        mode_index: u32,
+        @ptr bgra: [u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> i32 = "vein_drm_present_dumb"
     fn drm_parse_edid(@ptr edid: [u8], len: std.ffi.CSize, mut out_info: RawDrmConnectorInfo) -> i32 = "vein_drm_parse_edid"
 
     // libgbm

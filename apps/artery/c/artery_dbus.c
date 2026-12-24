@@ -138,6 +138,7 @@ typedef struct LibDbus {
     DBusMessage *(*message_new_error)(DBusMessage *reply_to, const char *name, const char *msg);
     DBusMessage *(*message_new_signal)(const char *path, const char *iface, const char *name);
     DBusMessage *(*message_new)(int msg_type);
+    void (*message_set_serial)(DBusMessage *msg, uint32_t serial);
     void (*message_set_reply_serial)(DBusMessage *msg, uint32_t serial);
     dbus_bool_t (*message_set_destination)(DBusMessage *msg, const char *dest);
     void (*message_set_no_reply)(DBusMessage *msg, dbus_bool_t no_reply);
@@ -231,6 +232,7 @@ static int ensure_libdbus(void) {
     LOAD_SYM(message_new_error, "dbus_message_new_error");
     LOAD_SYM(message_new_signal, "dbus_message_new_signal");
     LOAD_SYM(message_new, "dbus_message_new");
+    LOAD_SYM(message_set_serial, "dbus_message_set_serial");
     LOAD_SYM(message_set_reply_serial, "dbus_message_set_reply_serial");
     LOAD_SYM(message_set_destination, "dbus_message_set_destination");
     LOAD_SYM(message_set_no_reply, "dbus_message_set_no_reply");
@@ -1145,7 +1147,7 @@ int32_t artery_dbus_send_reply(
     const int32_t *fds,
     uint32_t fd_count
 ) {
-    if (!bus || !bus->conn) return -1;
+    if (!bus || !bus->conn || reply_serial == 0) return 0;
     DBusMessage *msg = g_lib.message_new(DBUS_MESSAGE_TYPE_METHOD_RETURN);
     if (!msg) return -1;
     g_lib.message_set_reply_serial(msg, reply_serial);
@@ -1168,7 +1170,7 @@ int32_t artery_dbus_send_error(
     const char *error_name,
     const char *error_msg
 ) {
-    if (!bus || !bus->conn || !error_name) return -1;
+    if (!bus || !bus->conn || !error_name || reply_serial == 0) return 0;
     DBusMessage *msg = g_lib.message_new(DBUS_MESSAGE_TYPE_ERROR);
     if (!msg) return -1;
     g_lib.message_set_reply_serial(msg, reply_serial);
@@ -1180,6 +1182,7 @@ int32_t artery_dbus_send_error(
         NULL, "/org/freedesktop/DBus", "org.freedesktop.DBus", "Dummy"
     );
     if (!dummy) return -1;
+    g_lib.message_set_serial(dummy, reply_serial);
     DBusMessage *err_msg = g_lib.message_new_error(
         dummy, error_name, error_msg ? error_msg : ""
     );

@@ -130,6 +130,16 @@ int32_t  vein_drm_create_lease(uint64_t drm_id, const uint32_t *object_ids, uint
 int32_t  vein_drm_revoke_lease(uint64_t drm_id, uint32_t lessee_id);
 int32_t  vein_drm_drop_master_safe(uint64_t drm_id);
 int32_t  vein_drm_parse_edid(const uint8_t *edid, size_t len, VeinDrmConnectorInfo *out_info);
+int32_t  vein_drm_present_dumb(
+    uint64_t drm_id,
+    uint32_t connector_id,
+    uint32_t crtc_id,
+    uint32_t mode_index,
+    const uint8_t *bgra,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride
+);
 
 // libgbm buffer objects
 uint64_t vein_gbm_create_device(int32_t drm_fd);

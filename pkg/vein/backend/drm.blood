@@ -297,3 +297,16 @@ pub fn DrmDevice.drop_master_safe(d: DrmDevice) -> MasterDropResult needs { Vein
         MasterDropResult.Failed { code: rc }
     }
 }
+
+pub fn DrmDevice.present_dumb(
+    d: DrmDevice,
+    connector_id: u32,
+    crtc_id: u32,
+    mode_index: u32,
+    bgra: [u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> i32 needs { VeinBackendSys } {
+    VeinBackendSys.drm_present_dumb(d.handle, connector_id, crtc_id, mode_index, bgra, width, height, stride)
+}
