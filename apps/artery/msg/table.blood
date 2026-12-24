@@ -135,6 +135,12 @@ pub fn types() -> Vec<MsgTypeSpec> {
         hint: "--id N --blur BOOL",
     },
     MsgTypeSpec {
+        name: "view.decorations",
+        fields: ["id", "decorate"],
+        string_fields: [],
+        hint: "--id N [--decorate BOOL]",
+    },
+    MsgTypeSpec {
         name: "view.idle_inhibit",
         fields: ["id", "inhibit"],
         string_fields: [],
@@ -187,6 +193,72 @@ pub fn types() -> Vec<MsgTypeSpec> {
         fields: ["name", "width", "height", "refresh"],
         string_fields: ["name"],
         hint: "--name VIRTUAL-1 [--width 1920 --height 1080 --refresh 60]",
+    },
+    MsgTypeSpec {
+        name: "output.active",
+        fields: ["name"],
+        string_fields: ["name"],
+        hint: "--name DP-1",
+    },
+    MsgTypeSpec {
+        name: "output.hdr",
+        fields: ["name", "enabled"],
+        string_fields: ["name"],
+        hint: "--name DP-1 --enabled BOOL",
+    },
+    MsgTypeSpec {
+        name: "output.test_remove",
+        fields: ["name"],
+        string_fields: ["name"],
+        hint: "--name VIRTUAL-1",
+    },
+    MsgTypeSpec {
+        name: "config.gaps",
+        fields: ["inner", "outer", "smart"],
+        string_fields: [],
+        hint: "[--inner N] [--outer N] [--smart BOOL]",
+    },
+    MsgTypeSpec {
+        name: "config.border",
+        fields: ["radius", "width", "smart"],
+        string_fields: [],
+        hint: "[--radius N] [--width N] [--smart BOOL]",
+    },
+    MsgTypeSpec {
+        name: "config.wallpaper",
+        fields: ["path", "mode"],
+        string_fields: ["path", "mode"],
+        hint: "[--path PATH|#RRGGBB] [--mode fill|fit|stretch|center|tile]",
+    },
+    MsgTypeSpec {
+        name: "status.refresh",
+        fields: [],
+        string_fields: [],
+        hint: "",
+    },
+    MsgTypeSpec {
+        name: "status.volume",
+        fields: ["target", "delta"],
+        string_fields: ["target"],
+        hint: "--target sink|source --delta N",
+    },
+    MsgTypeSpec {
+        name: "screencast.rect",
+        fields: ["x", "y", "width", "height"],
+        string_fields: [],
+        hint: "--x N --y N --width N --height N",
+    },
+    MsgTypeSpec {
+        name: "gesture.capture",
+        fields: ["gestures"],
+        string_fields: [],
+        hint: "[--gestures JSON]",
+    },
+    MsgTypeSpec {
+        name: "session.save",
+        fields: ["state"],
+        string_fields: ["state"],
+        hint: "--state JSON",
     },
     MsgTypeSpec {
         name: "config.query",
@@ -286,9 +358,9 @@ pub fn types() -> Vec<MsgTypeSpec> {
     },
     MsgTypeSpec {
         name: "session.unlock",
-        fields: ["password"],
+        fields: ["password", "generation"],
         string_fields: ["password"],
-        hint: "--password SECRET",
+        hint: "[--generation N] --password SECRET",
     },
     MsgTypeSpec {
         name: "input.key",
@@ -352,9 +424,9 @@ pub fn types() -> Vec<MsgTypeSpec> {
     },
     MsgTypeSpec {
         name: "launcher.launch",
-        fields: ["id"],
+        fields: ["id", "generation"],
         string_fields: ["id"],
-        hint: "--id APP_ID",
+        hint: "--id APP_ID --generation N",
     },
     MsgTypeSpec {
         name: "notification.list",

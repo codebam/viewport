@@ -17,6 +17,10 @@ pub struct WindowRule {
     pub decorate: Option<bool> = .None
     pub floating: Option<bool> = .None
     pub focus: Option<bool> = .None
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    pub width: Option<i32> = .None
+    pub height: Option<i32> = .None
 }
 
 /// Layer-shell rule (namespace pattern + blur/ignore_alpha).

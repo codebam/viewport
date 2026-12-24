@@ -48,23 +48,185 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     state.needs_render = true
 }
 
+priv fn opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_bool() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
+    let v = f.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn esc_json(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\\' { b.push_str("\\\\") }
+        else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn valid_wallpaper_mode(m: str) -> bool {
+    m == "fill" || m == "fit" || m == "stretch" || m == "center" || m == "tile"
+}
+
+/// Format the full `config` event JSON carried by `config.query` and `view.query`.
+pub fn format_config_event(state: artery.state.ArteryState) -> str {
+    let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
+    let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
+    let g_smart = if state.config.gaps_smart { "true" } else { "false" }
+    let b_smart = if state.config.border_smart { "true" } else { "false" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"config\",\"layout\":\"${esc_json(state.active_layout)}\",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str")
+    out.push_str(",\"gaps\":{\"inner\":${state.config.gaps_inner},\"outer\":${state.config.gaps_outer},\"smart\":$g_smart}")
+    out.push_str(",\"border\":{\"radius\":${state.corner_radius},\"width\":${state.config.border_width},\"smart\":$b_smart}")
+    if state.config.wallpaper is .Some(wp) {
+        if !wp.is_empty() {
+            out.push_str(",\"wallpaper\":\"${esc_json(wp)}\"")
+        }
+    }
+    if state.config.wallpaper_mode is .Some(wm) {
+        if !wm.is_empty() {
+            out.push_str(",\"wallpaper_mode\":\"${esc_json(wm)}\"")
+        }
+    }
+    out.push_str(",\"binds\":[")
+    for i in 0..state.config.binds.len() {
+        if i > 0 { out.push_byte(',') }
+        let pair = state.config.binds[i]
+        out.push_str("{\"chord\":\"${esc_json(pair.0)}\",\"action\":\"${esc_json(pair.1)}\"}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"type\":\"config\"}"
+}
+
 pub fn dispatch(
     mut state: artery.state.ArteryState,
     req_type: str,
-    _cur: std.json.Cursor,
+    cur: std.json.Cursor,
     client_id: u64
-) {
+) needs { artery.sys.ArterySys } {
     match req_type {
         "config.query" => {
-            let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
-            let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
-            state.ipc.send_to(
-                client_id,
-                "{\"type\":\"config\",\"layout\":\"${state.active_layout}\",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str}"
-            )
+            let msg = format_config_event(state)
+            state.ipc.send_to(client_id, msg)
+        }
+        "config.gaps" => {
+            let new_inner = state.config.gaps_inner
+            let new_outer = state.config.gaps_outer
+            let new_smart = state.config.gaps_smart
+            if opt_i64(cur, "inner") is .Some(v) {
+                if v < 0 {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.gaps\",\"message\":\"config.gaps: inner must be non-negative\"}")
+                    return
+                }
+                new_inner = v.to_i32()
+            }
+            if opt_i64(cur, "outer") is .Some(v) {
+                if v < 0 {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.gaps\",\"message\":\"config.gaps: outer must be non-negative\"}")
+                    return
+                }
+                new_outer = v.to_i32()
+            }
+            if opt_bool(cur, "smart") is .Some(b) {
+                new_smart = b
+            }
+            state.config.gaps_inner = new_inner
+            state.config.gaps_outer = new_outer
+            state.config.gaps_smart = new_smart
+            state.needs_render = true
+        }
+        "config.border" => {
+            let new_rad = state.corner_radius
+            let new_w = state.config.border_width
+            let new_smart = state.config.border_smart
+            if opt_i64(cur, "radius") is .Some(v) {
+                if v < 0 {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.border\",\"message\":\"config.border: radius must be non-negative\"}")
+                    return
+                }
+                new_rad = v.to_i32()
+            }
+            if opt_i64(cur, "width") is .Some(v) {
+                if v < 0 {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.border\",\"message\":\"config.border: width must be non-negative\"}")
+                    return
+                }
+                new_w = v.to_i32()
+            }
+            if opt_bool(cur, "smart") is .Some(b) {
+                new_smart = b
+            }
+            state.corner_radius = new_rad
+            state.config.corner_radius = .Some(new_rad)
+            state.config.border_width = new_w
+            state.config.border_smart = new_smart
+            state.needs_render = true
+        }
+        "config.wallpaper" => {
+            let next_path = state.config.wallpaper.clone()
+            let next_mode = state.config.wallpaper_mode.clone()
+            if opt_str(cur, "path") is .Some(p) {
+                if p.is_empty() {
+                    next_path = .None
+                } else if p.starts_with("#") {
+                    next_path = .Some(p)
+                } else {
+                    let exists = provide { std.mem.Arena } {
+                        let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }
+                        artery.sys.ArterySys.file_exists(cp) != 0
+                    }
+                    if !exists {
+                        state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.wallpaper\",\"message\":\"config.wallpaper: file not found: ${esc_json(p)}\"}")
+                        return
+                    }
+                    next_path = .Some(p)
+                }
+            }
+            if opt_str(cur, "mode") is .Some(m) {
+                if !valid_wallpaper_mode(m) {
+                    state.ipc.send_to(client_id, "{\"type\":\"error\",\"context\":\"config.wallpaper\",\"message\":\"config.wallpaper: unknown mode: ${esc_json(m)}\"}")
+                    return
+                }
+                next_mode = .Some(m)
+            }
+            state.config.wallpaper = next_path
+            state.config.wallpaper_mode = next_mode
+            state.needs_render = true
         }
         "config.save" => {
-            state.ipc.send_to(client_id, "{\"type\":\"config.saved\",\"ok\":true}")
+            let saved_path = ""
+            if state.config_path is .Some(cp) {
+                let dir = std.path.parent(cp) catch { NotFound => "" }
+                if !dir.is_empty() {
+                    saved_path = std.path.join(dir, "settings.json")
+                    let g_smart = if state.config.gaps_smart { "true" } else { "false" }
+                    let b_smart = if state.config.border_smart { "true" } else { "false" }
+                    let body = "{\"gaps\":{\"inner\":${state.config.gaps_inner},\"outer\":${state.config.gaps_outer},\"smart\":$g_smart},\"border\":{\"radius\":${state.corner_radius},\"width\":${state.config.border_width},\"smart\":$b_smart}}\n"
+                    let bbytes = std.bytes.of_str(body)
+                    let _ = provide { std.mem.Arena } {
+                        let cp = std.ffi.CStr.from_str(saved_path) catch { std.Malformed { .. } => c"" }
+                        artery.sys.ArterySys.write_file(cp, bbytes.view_of(), bbytes.len())
+                    }
+                }
+            }
+            if saved_path.is_empty() {
+                state.ipc.send_to(client_id, "{\"type\":\"config.saved\",\"ok\":true}")
+            } else {
+                state.ipc.send_to(client_id, "{\"type\":\"config.saved\",\"ok\":true,\"path\":\"${esc_json(saved_path)}\"}")
+            }
         }
         "config.reload" => {
             state.auto_hdr_pending = true

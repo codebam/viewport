@@ -445,7 +445,7 @@ priv fn handle_method_call(
     }
 
     if msg.iface == artery.services.REMOTE_DESKTOP_IFACE && msg.path == artery.services.PORTAL_OBJECT_PATH {
-        artery.runtime_xwayland.handle_remote_desktop_call(dc, msg)
+        artery.runtime.handle_remote_desktop_call(dc, msg)
         return
     }
 

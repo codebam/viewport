@@ -6,23 +6,54 @@ namespace vein.handlers
 
 pub struct DataSourceRecord {
     pub obj_id: u64
+    pub client_id: u64
+    pub iface_idx: u32
     pub mimes: Vec<str>
     pub dnd_actions: u32
     pub used: bool
+}
+
+pub struct DataOfferRecord {
+    pub obj_id: u64
+    pub device_id: u64
+    pub source_id: u64
+    pub is_internal: bool
+    pub is_primary: bool
+}
+
+pub struct DeviceRecord {
+    pub obj_id: u64
+    pub client_id: u64
+}
+
+pub struct PendingReceive {
+    pub source_id: u64
+    pub is_internal: bool
+    pub is_primary: bool
+    pub mime: str
+    pub fd: i32
 }
 
 pub struct SelectionState {
     pub last_input_serial: u32
     pub clipboard_source: u64
     pub primary_source: u64
+    pub clipboard_internal: bool
+    pub clipboard_internal_mimes: Vec<str>
+    pub primary_internal: bool
+    pub primary_internal_mimes: Vec<str>
+    pub clipboard_changed: bool
     pub active_dnd_source: u64
     pub active_dnd_origin: u64
     pub sources: Vec<DataSourceRecord>
+    pub offers: Vec<DataOfferRecord>
+    pub pending_receives: Vec<PendingReceive>
     pub wl_devices: Vec<u64>
     pub zwp_primary_devices: Vec<u64>
     pub gtk_primary_devices: Vec<u64>
     pub wlr_control_devices: Vec<u64>
     pub ext_control_devices: Vec<u64>
+    pub device_clients: Map<u64, u64>
 }
 
 pub fn SelectionState.new() -> SelectionState {
@@ -30,14 +61,22 @@ pub fn SelectionState.new() -> SelectionState {
         last_input_serial: 0u32,
         clipboard_source: 0u64,
         primary_source: 0u64,
+        clipboard_internal: false,
+        clipboard_internal_mimes: [],
+        primary_internal: false,
+        primary_internal_mimes: [],
+        clipboard_changed: false,
         active_dnd_source: 0u64,
         active_dnd_origin: 0u64,
         sources: [],
+        offers: [],
+        pending_receives: [],
         wl_devices: [],
         zwp_primary_devices: [],
         gtk_primary_devices: [],
         wlr_control_devices: [],
         ext_control_devices: [],
+        device_clients: Map.new(),
     }
 }
 
@@ -51,18 +90,287 @@ priv fn sel_push_str(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
     a
 }
 
-priv fn SelectionState.add_mime(mut s: SelectionState, src_obj: u64, mime: str) {
+priv fn sel_new_id_arg(obj_id: u64) -> vein.wl.RawArg {
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_NEW_ID
+    a.obj_id = obj_id
+    a
+}
+
+priv fn sel_obj_arg(obj_id: u64) -> vein.wl.RawArg {
+    let a = vein.wl.RawArg.empty()
+    a.kind = vein.wl.ARG_OBJ
+    a.obj_id = obj_id
+    a
+}
+
+priv fn SelectionState.find_source_idx(s: SelectionState, src_obj: u64) -> Option<u64> {
+    for i in 0..s.sources.len() {
+        if s.sources[i].obj_id == src_obj {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SelectionState.add_mime(mut s: SelectionState, src_obj: u64, client_id: u64, iface_idx: u32, mime: str) {
     for i in 0..s.sources.len() {
         if s.sources[i].obj_id == src_obj {
             s.sources[i].mimes.push(mime.clone())
             return
         }
     }
-    s.sources.push(DataSourceRecord { obj_id: src_obj, mimes: [mime.clone()], dnd_actions: 0u32, used: false })
+    s.sources.push(DataSourceRecord { obj_id: src_obj, client_id, iface_idx, mimes: [mime.clone()], dnd_actions: 0u32, used: false })
+}
+
+priv fn SelectionState.cancel_source(s: SelectionState, src_obj: u64) needs { vein.VeinSys } {
+    if src_obj == 0u64 { return }
+    for src in s.sources {
+        if src.obj_id == src_obj {
+            let op = match src.iface_idx {
+                vein.proto.IFACE_WL_DATA_SOURCE => vein.proto.EV_WL_DATA_SOURCE_CANCELLED
+                vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1 => vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_CANCELLED
+                vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE => vein.proto.EV_GTK_PRIMARY_SELECTION_SOURCE_CANCELLED
+                vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1 => vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_CANCELLED
+                vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1 => vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_CANCELLED
+                _ => return,
+            }
+            vein.wl.post_event(src_obj, op, [], [])
+            return
+        }
+    }
+}
+
+pub fn SelectionState.send_from_source(s: SelectionState, src_obj: u64, mime: str, fd: i32) -> bool needs { vein.VeinSys } {
+    if src_obj == 0u64 || fd < 0i32 { return false }
+    for src in s.sources {
+        if src.obj_id == src_obj {
+            let op = match src.iface_idx {
+                vein.proto.IFACE_WL_DATA_SOURCE => vein.proto.EV_WL_DATA_SOURCE_SEND
+                vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1 => vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND
+                vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE => vein.proto.EV_GTK_PRIMARY_SELECTION_SOURCE_SEND
+                vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1 => vein.proto.EV_ZWLR_DATA_CONTROL_SOURCE_V1_SEND
+                vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1 => vein.proto.EV_EXT_DATA_CONTROL_SOURCE_V1_SEND
+                _ => return false,
+            }
+            let payload: Vec<u8> = []
+            let ma = sel_push_str(mut payload, mime)
+            vein.wl.post_event(src_obj, op, [ma, vein.wl.RawArg.fd(fd)], payload.view_of())
+            return true
+        }
+    }
+    false
+}
+
+priv fn SelectionState.current_mimes(s: SelectionState, is_primary: bool) -> (bool, u64, bool, Vec<str>) {
+    // Returns (has_selection, src_id, is_internal, mimes)
+    if is_primary {
+        if s.primary_internal {
+            return (true, 0u64, true, s.primary_internal_mimes.clone())
+        }
+        if s.primary_source != 0u64 {
+            if s.find_source_idx(s.primary_source) is .Some(i) {
+                return (true, s.primary_source, false, s.sources[i].mimes.clone())
+            }
+        }
+        return (false, 0u64, false, [])
+    }
+    if s.clipboard_internal {
+        return (true, 0u64, true, s.clipboard_internal_mimes.clone())
+    }
+    if s.clipboard_source != 0u64 {
+        if s.find_source_idx(s.clipboard_source) is .Some(i) {
+            return (true, s.clipboard_source, false, s.sources[i].mimes.clone())
+        }
+    }
+    (false, 0u64, false, [])
+}
+
+priv fn SelectionState.send_offer_to_device(
+    mut s: SelectionState,
+    dev_id: u64,
+    dev_kind: u32,
+    is_primary: bool,
+) needs { vein.VeinSys } {
+    let cid = s.device_clients.get_cloned(dev_id) ?? vein.VeinSys.wl_obj_client(dev_id)
+    if cid == 0u64 { return }
+    let (has_sel, src_id, is_internal, mimes) = s.current_mimes(is_primary)
+    let ver = vein.VeinSys.wl_obj_version(dev_id)
+    let (offer_iface, data_offer_ev, offer_mime_ev, sel_ev) = match dev_kind {
+        0u32 => (
+            vein.proto.IFACE_WL_DATA_OFFER,
+            vein.proto.EV_WL_DATA_DEVICE_DATA_OFFER,
+            vein.proto.EV_WL_DATA_OFFER_OFFER,
+            vein.proto.EV_WL_DATA_DEVICE_SELECTION,
+        )
+        1u32 => (
+            vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1,
+            vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_DATA_OFFER,
+            vein.proto.EV_ZWP_PRIMARY_SELECTION_OFFER_V1_OFFER,
+            vein.proto.EV_ZWP_PRIMARY_SELECTION_DEVICE_V1_SELECTION,
+        )
+        2u32 => (
+            vein.proto.IFACE_GTK_PRIMARY_SELECTION_OFFER,
+            vein.proto.EV_GTK_PRIMARY_SELECTION_DEVICE_DATA_OFFER,
+            vein.proto.EV_GTK_PRIMARY_SELECTION_OFFER_OFFER,
+            vein.proto.EV_GTK_PRIMARY_SELECTION_DEVICE_SELECTION,
+        )
+        3u32 => (
+            vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1,
+            vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_DATA_OFFER,
+            vein.proto.EV_ZWLR_DATA_CONTROL_OFFER_V1_OFFER,
+            if is_primary { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_ZWLR_DATA_CONTROL_DEVICE_V1_SELECTION },
+        )
+        _ => (
+            vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1,
+            vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_DATA_OFFER,
+            vein.proto.EV_EXT_DATA_CONTROL_OFFER_V1_OFFER,
+            if is_primary { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_PRIMARY_SELECTION } else { vein.proto.EV_EXT_DATA_CONTROL_DEVICE_V1_SELECTION },
+        )
+    }
+    if !has_sel {
+        vein.wl.post_event(dev_id, sel_ev, [sel_obj_arg(0u64)], [])
+        return
+    }
+    let offer_id = vein.VeinSys.wl_resource_create_server(cid, offer_iface, ver)
+    if offer_id == 0u64 { return }
+    s.offers.push(DataOfferRecord { obj_id: offer_id, device_id: dev_id, source_id: src_id, is_internal, is_primary })
+    vein.wl.post_event(dev_id, data_offer_ev, [sel_new_id_arg(offer_id)], [])
+    for m in mimes {
+        let p: Vec<u8> = []
+        let ma = sel_push_str(mut p, m)
+        vein.wl.post_event(offer_id, offer_mime_ev, [ma], p.view_of())
+    }
+    vein.wl.post_event(dev_id, sel_ev, [sel_obj_arg(offer_id)], [])
+}
+
+pub fn SelectionState.broadcast_selection(mut s: SelectionState, is_primary: bool) needs { vein.VeinSys } {
+    if is_primary {
+        let zp = s.zwp_primary_devices.clone()
+        for d in zp { s.send_offer_to_device(d, 1u32, true) }
+        let gp = s.gtk_primary_devices.clone()
+        for d in gp { s.send_offer_to_device(d, 2u32, true) }
+        let wd = s.wlr_control_devices.clone()
+        for d in wd { s.send_offer_to_device(d, 3u32, true) }
+        let ed = s.ext_control_devices.clone()
+        for d in ed { s.send_offer_to_device(d, 4u32, true) }
+    } else {
+        let wl = s.wl_devices.clone()
+        for d in wl { s.send_offer_to_device(d, 0u32, false) }
+        let wd = s.wlr_control_devices.clone()
+        for d in wd { s.send_offer_to_device(d, 3u32, false) }
+        let ed = s.ext_control_devices.clone()
+        for d in ed { s.send_offer_to_device(d, 4u32, false) }
+    }
+}
+
+pub fn SelectionState.set_internal_clipboard(mut s: SelectionState, mimes: Vec<str>) needs { vein.VeinSys } {
+    if s.clipboard_source != 0u64 {
+        s.cancel_source(s.clipboard_source)
+        s.clipboard_source = 0u64
+    }
+    s.clipboard_internal = true
+    s.clipboard_internal_mimes = mimes.clone()
+    s.broadcast_selection(false)
+}
+
+pub fn SelectionState.clear_clipboard(mut s: SelectionState) needs { vein.VeinSys } {
+    if s.clipboard_source != 0u64 {
+        s.cancel_source(s.clipboard_source)
+        s.clipboard_source = 0u64
+    }
+    s.clipboard_internal = false
+    s.clipboard_internal_mimes = []
+    s.broadcast_selection(false)
+}
+
+pub fn SelectionState.on_client_disconnect(mut s: SelectionState, client_id: u64) needs { vein.VeinSys } {
+    let keep_wl: Vec<u64> = []
+    for d in s.wl_devices {
+        if (s.device_clients.get_cloned(d) ?? 0u64) != client_id { keep_wl.push(d) }
+        else { let _ = s.device_clients.remove(d) }
+    }
+    s.wl_devices = keep_wl
+
+    let keep_zp: Vec<u64> = []
+    for d in s.zwp_primary_devices {
+        if (s.device_clients.get_cloned(d) ?? 0u64) != client_id { keep_zp.push(d) }
+        else { let _ = s.device_clients.remove(d) }
+    }
+    s.zwp_primary_devices = keep_zp
+
+    let keep_gp: Vec<u64> = []
+    for d in s.gtk_primary_devices {
+        if (s.device_clients.get_cloned(d) ?? 0u64) != client_id { keep_gp.push(d) }
+        else { let _ = s.device_clients.remove(d) }
+    }
+    s.gtk_primary_devices = keep_gp
+
+    let keep_wc: Vec<u64> = []
+    for d in s.wlr_control_devices {
+        if (s.device_clients.get_cloned(d) ?? 0u64) != client_id { keep_wc.push(d) }
+        else { let _ = s.device_clients.remove(d) }
+    }
+    s.wlr_control_devices = keep_wc
+
+    let keep_ec: Vec<u64> = []
+    for d in s.ext_control_devices {
+        if (s.device_clients.get_cloned(d) ?? 0u64) != client_id { keep_ec.push(d) }
+        else { let _ = s.device_clients.remove(d) }
+    }
+    s.ext_control_devices = keep_ec
+
+    let lost_clip = false
+    let lost_prim = false
+    for src in s.sources {
+        if src.client_id == client_id {
+            if src.obj_id == s.clipboard_source {
+                s.clipboard_source = 0u64
+                lost_clip = true
+            }
+            if src.obj_id == s.primary_source {
+                s.primary_source = 0u64
+                lost_prim = true
+            }
+        }
+    }
+    s.sources.retain { src => src.client_id != client_id }
+    if lost_clip && !s.clipboard_internal {
+        s.broadcast_selection(false)
+    }
+    if lost_prim && !s.primary_internal {
+        s.broadcast_selection(true)
+    }
+}
+
+priv fn SelectionState.enqueue_receive(mut s: SelectionState, offer_id: u64, mime: str, fd: i32) {
+    for o in s.offers {
+        if o.obj_id == offer_id {
+            s.pending_receives.push(PendingReceive {
+                source_id: o.source_id,
+                is_internal: o.is_internal,
+                is_primary: o.is_primary,
+                mime: mime.clone(),
+                fd,
+            })
+            return
+        }
+    }
+    s.pending_receives.push(PendingReceive {
+        source_id: 0u64,
+        is_internal: false,
+        is_primary: false,
+        mime: mime.clone(),
+        fd,
+    })
 }
 
 pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -> bool needs { vein.VeinSys } {
     let r = ev.raw
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        s.on_client_disconnect(r.client_id)
+        return false
+    }
     if r.kind != vein.wl.EV_REQUEST {
         return false
     }
@@ -70,9 +378,13 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     // wl_data_device_manager
     if r.iface_idx == vein.proto.IFACE_WL_DATA_DEVICE_MANAGER {
         if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE {
-            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, client_id: r.client_id, iface_idx: vein.proto.IFACE_WL_DATA_SOURCE, mimes: [], dnd_actions: 0u32, used: false })
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE {
             s.wl_devices.push(r.new_obj_id)
+            s.device_clients.insert(r.new_obj_id, r.client_id)
+            if s.clipboard_internal || s.clipboard_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 0u32, false)
+            }
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_MANAGER_RELEASE {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -81,7 +393,7 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_WL_DATA_SOURCE {
         if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_OFFER {
-            s.add_mime(r.obj_id, ev.arg_str(0u64))
+            s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_WL_DATA_SOURCE, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_SET_ACTIONS {
             for i in 0..s.sources.len() {
                 if s.sources[i].obj_id == r.obj_id {
@@ -89,8 +401,10 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 }
             }
         } else if r.opcode == vein.proto.REQ_WL_DATA_SOURCE_DESTROY {
-            if s.clipboard_source == r.obj_id { s.clipboard_source = 0u64 }
+            let was_clip = s.clipboard_source == r.obj_id
+            if was_clip { s.clipboard_source = 0u64 }
             s.sources.retain { src => src.obj_id != r.obj_id }
+            if was_clip && !s.clipboard_internal { s.broadcast_selection(false) }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -103,9 +417,12 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             if s.last_input_serial == 0u32 || serial >= s.last_input_serial {
                 s.last_input_serial = serial
                 if s.clipboard_source != 0u64 && s.clipboard_source != src {
-                    vein.wl.post_event(s.clipboard_source, vein.proto.EV_WL_DATA_SOURCE_CANCELLED, [], [])
+                    s.cancel_source(s.clipboard_source)
                 }
                 s.clipboard_source = src
+                s.clipboard_internal = false
+                s.clipboard_changed = src != 0u64
+                s.broadcast_selection(false)
             }
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_START_DRAG {
             let src = r.args[0].obj_id
@@ -117,13 +434,17 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             }
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_RELEASE {
             s.wl_devices.retain { d => d != r.obj_id }
+            let _ = s.device_clients.remove(r.obj_id)
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
     }
 
     if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER {
-        if r.opcode == vein.proto.REQ_WL_DATA_OFFER_DESTROY {
+        if r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
+            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+        } else if r.opcode == vein.proto.REQ_WL_DATA_OFFER_DESTROY {
+            s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -132,9 +453,13 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     // zwp_primary_selection_device_manager_v1
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_CREATE_SOURCE {
-            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, client_id: r.client_id, iface_idx: vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, mimes: [], dnd_actions: 0u32, used: false })
         } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_GET_DEVICE {
             s.zwp_primary_devices.push(r.new_obj_id)
+            s.device_clients.insert(r.new_obj_id, r.client_id)
+            if s.primary_internal || s.primary_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 1u32, true)
+            }
         } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -143,10 +468,12 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1 {
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_SOURCE_V1_OFFER {
-            s.add_mime(r.obj_id, ev.arg_str(0u64))
+            s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_SOURCE_V1_DESTROY {
-            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            let was_prim = s.primary_source == r.obj_id
+            if was_prim { s.primary_source = 0u64 }
             s.sources.retain { src => src.obj_id != r.obj_id }
+            if was_prim && !s.primary_internal { s.broadcast_selection(true) }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -156,11 +483,24 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
         if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION {
             let src = r.args[0].obj_id
             if s.primary_source != 0u64 && s.primary_source != src {
-                vein.wl.post_event(s.primary_source, vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_CANCELLED, [], [])
+                s.cancel_source(s.primary_source)
             }
             s.primary_source = src
+            s.primary_internal = false
+            s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_DESTROY {
             s.zwp_primary_devices.retain { d => d != r.obj_id }
+            let _ = s.device_clients.remove(r.obj_id)
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 {
+        if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
+            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+        } else if r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_DESTROY {
+            s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -169,9 +509,13 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     // gtk_primary_selection_device_manager
     if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE_MANAGER {
         if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_CREATE_SOURCE {
-            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, client_id: r.client_id, iface_idx: vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE, mimes: [], dnd_actions: 0u32, used: false })
         } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_GET_DEVICE {
             s.gtk_primary_devices.push(r.new_obj_id)
+            s.device_clients.insert(r.new_obj_id, r.client_id)
+            if s.primary_internal || s.primary_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 2u32, true)
+            }
         } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_MANAGER_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -180,10 +524,12 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE {
         if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_SOURCE_OFFER {
-            s.add_mime(r.obj_id, ev.arg_str(0u64))
+            s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_GTK_PRIMARY_SELECTION_SOURCE, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_SOURCE_DESTROY {
-            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            let was_prim = s.primary_source == r.obj_id
+            if was_prim { s.primary_source = 0u64 }
             s.sources.retain { src => src.obj_id != r.obj_id }
+            if was_prim && !s.primary_internal { s.broadcast_selection(true) }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -191,9 +537,26 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE {
         if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_SET_SELECTION {
-            s.primary_source = r.args[0].obj_id
+            let src = r.args[0].obj_id
+            if s.primary_source != 0u64 && s.primary_source != src {
+                s.cancel_source(s.primary_source)
+            }
+            s.primary_source = src
+            s.primary_internal = false
+            s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_DEVICE_DESTROY {
             s.gtk_primary_devices.retain { d => d != r.obj_id }
+            let _ = s.device_clients.remove(r.obj_id)
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_GTK_PRIMARY_SELECTION_OFFER {
+        if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_OFFER_RECEIVE {
+            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+        } else if r.opcode == vein.proto.REQ_GTK_PRIMARY_SELECTION_OFFER_DESTROY {
+            s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -202,9 +565,16 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     // zwlr_data_control_manager_v1
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE {
-            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, client_id: r.client_id, iface_idx: vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, mimes: [], dnd_actions: 0u32, used: false })
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE {
             s.wlr_control_devices.push(r.new_obj_id)
+            s.device_clients.insert(r.new_obj_id, r.client_id)
+            if s.clipboard_internal || s.clipboard_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 3u32, false)
+            }
+            if s.primary_internal || s.primary_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 3u32, true)
+            }
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_MANAGER_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -213,11 +583,15 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_OFFER {
-            s.add_mime(r.obj_id, ev.arg_str(0u64))
+            s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_ZWLR_DATA_CONTROL_SOURCE_V1, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_SOURCE_V1_DESTROY {
-            if s.clipboard_source == r.obj_id { s.clipboard_source = 0u64 }
-            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            let was_clip = s.clipboard_source == r.obj_id
+            let was_prim = s.primary_source == r.obj_id
+            if was_clip { s.clipboard_source = 0u64 }
+            if was_prim { s.primary_source = 0u64 }
             s.sources.retain { src => src.obj_id != r.obj_id }
+            if was_clip && !s.clipboard_internal { s.broadcast_selection(false) }
+            if was_prim && !s.primary_internal { s.broadcast_selection(true) }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -225,11 +599,35 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
-            s.clipboard_source = r.args[0].obj_id
+            let src = r.args[0].obj_id
+            if s.clipboard_source != 0u64 && s.clipboard_source != src {
+                s.cancel_source(s.clipboard_source)
+            }
+            s.clipboard_source = src
+            s.clipboard_internal = false
+            s.clipboard_changed = src != 0u64
+            s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
-            s.primary_source = r.args[0].obj_id
+            let src = r.args[0].obj_id
+            if s.primary_source != 0u64 && s.primary_source != src {
+                s.cancel_source(s.primary_source)
+            }
+            s.primary_source = src
+            s.primary_internal = false
+            s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_DEVICE_V1_DESTROY {
             s.wlr_control_devices.retain { d => d != r.obj_id }
+            let _ = s.device_clients.remove(r.obj_id)
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_ZWLR_DATA_CONTROL_OFFER_V1 {
+        if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_RECEIVE {
+            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+        } else if r.opcode == vein.proto.REQ_ZWLR_DATA_CONTROL_OFFER_V1_DESTROY {
+            s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -238,9 +636,16 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
     // ext_data_control_manager_v1
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_MANAGER_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_CREATE_DATA_SOURCE {
-            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, mimes: [], dnd_actions: 0u32, used: false })
+            s.sources.push(DataSourceRecord { obj_id: r.new_obj_id, client_id: r.client_id, iface_idx: vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, mimes: [], dnd_actions: 0u32, used: false })
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_GET_DATA_DEVICE {
             s.ext_control_devices.push(r.new_obj_id)
+            s.device_clients.insert(r.new_obj_id, r.client_id)
+            if s.clipboard_internal || s.clipboard_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 4u32, false)
+            }
+            if s.primary_internal || s.primary_source != 0u64 {
+                s.send_offer_to_device(r.new_obj_id, 4u32, true)
+            }
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_MANAGER_V1_DESTROY {
             vein.wl.destroy_resource(r.obj_id)
         }
@@ -249,11 +654,15 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_OFFER {
-            s.add_mime(r.obj_id, ev.arg_str(0u64))
+            s.add_mime(r.obj_id, r.client_id, vein.proto.IFACE_EXT_DATA_CONTROL_SOURCE_V1, ev.arg_str(0u64))
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_SOURCE_V1_DESTROY {
-            if s.clipboard_source == r.obj_id { s.clipboard_source = 0u64 }
-            if s.primary_source == r.obj_id { s.primary_source = 0u64 }
+            let was_clip = s.clipboard_source == r.obj_id
+            let was_prim = s.primary_source == r.obj_id
+            if was_clip { s.clipboard_source = 0u64 }
+            if was_prim { s.primary_source = 0u64 }
             s.sources.retain { src => src.obj_id != r.obj_id }
+            if was_clip && !s.clipboard_internal { s.broadcast_selection(false) }
+            if was_prim && !s.primary_internal { s.broadcast_selection(true) }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true
@@ -261,11 +670,35 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
 
     if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1 {
         if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_SELECTION {
-            s.clipboard_source = r.args[0].obj_id
+            let src = r.args[0].obj_id
+            if s.clipboard_source != 0u64 && s.clipboard_source != src {
+                s.cancel_source(s.clipboard_source)
+            }
+            s.clipboard_source = src
+            s.clipboard_internal = false
+            s.clipboard_changed = src != 0u64
+            s.broadcast_selection(false)
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_SET_PRIMARY_SELECTION {
-            s.primary_source = r.args[0].obj_id
+            let src = r.args[0].obj_id
+            if s.primary_source != 0u64 && s.primary_source != src {
+                s.cancel_source(s.primary_source)
+            }
+            s.primary_source = src
+            s.primary_internal = false
+            s.broadcast_selection(true)
         } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_DEVICE_V1_DESTROY {
             s.ext_control_devices.retain { d => d != r.obj_id }
+            let _ = s.device_clients.remove(r.obj_id)
+            vein.wl.destroy_resource(r.obj_id)
+        }
+        return true
+    }
+
+    if r.iface_idx == vein.proto.IFACE_EXT_DATA_CONTROL_OFFER_V1 {
+        if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_RECEIVE {
+            s.enqueue_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd)
+        } else if r.opcode == vein.proto.REQ_EXT_DATA_CONTROL_OFFER_V1_DESTROY {
+            s.offers.retain { o => o.obj_id != r.obj_id }
             vein.wl.destroy_resource(r.obj_id)
         }
         return true

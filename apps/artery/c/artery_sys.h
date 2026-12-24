@@ -176,6 +176,21 @@ int32_t artery_sys_create_keymap_fd(const char *keymap_data, size_t len);
 /* Write formatted log line directly to stderr and flush immediately. */
 void artery_sys_eprint_raw(const char *msg, size_t len);
 
+/* Create a nonblocking CLOEXEC pipe pair (out_fds[0]=read, out_fds[1]=write). */
+int32_t artery_sys_pipe(int32_t *out_fds);
+
+/* Spawn `/bin/sh -c cmd` in the background (inherits env including WAYLAND_DISPLAY). */
+int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid);
+
+/* Write all bytes to fd (handles EINTR/EAGAIN with short poll timeout). Returns 0 or -errno. */
+int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len);
+
+/* Return 1 if path exists (stat succeeds), 0 otherwise. */
+int32_t artery_sys_file_exists(const char *path);
+
+/* Write text/bytes to path (0644, truncating). Returns 0 or -errno. */
+int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -84,6 +84,36 @@ pub shareable extern service ArterySys {
     ) -> i32 = "artery_sys_spawn_shell";
     fn create_keymap_fd(@ptr data: [u8], len: u64) -> i32 = "artery_sys_create_keymap_fd";
     fn eprint_raw(@ptr msg: [u8], len: u64) = "artery_sys_eprint_raw";
+    fn pipe(@ptr mut out_fds: [i32]) -> i32 = "artery_sys_pipe";
+    fn spawn_sh(cmd: std.ffi.CStr, @ptr mut out_pid: [i32]) -> i32 = "artery_sys_spawn_sh";
+    fn fd_write_all(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_fd_write_all";
+    fn file_exists(path: std.ffi.CStr) -> i32 = "artery_sys_file_exists";
+    fn write_file(path: std.ffi.CStr, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_write_file";
+}
+
+/// Safe wrapper creating a nonblocking CLOEXEC pipe pair (a=read, b=write).
+pub fn create_pipe() -> Result<FdPair, i32> needs { ArterySys } {
+    let fds: [i32; 2] = [-1, -1]
+    let rc = ArterySys.pipe(mut fds)
+    if rc == 0 {
+        .Ok(FdPair { a: fds[0], b: fds[1] })
+    } else {
+        .Err(rc)
+    }
+}
+
+/// Spawn a shell command via `sh -c <cmd>` without blocking.
+pub fn spawn_sh(cmd: str) -> Result<i32, i32> needs { ArterySys } {
+    let pid: [i32; 1] = [-1]
+    let rc = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(cmd) catch { std.Malformed { .. } => return .Err(-22) }
+        ArterySys.spawn_sh(cp, mut pid)
+    }
+    if rc == 0 {
+        .Ok(pid[0])
+    } else {
+        .Err(rc)
+    }
 }
 
 /// Safe wrapper canonicalizing a path via realpath(3).

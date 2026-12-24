@@ -61,6 +61,7 @@ pub struct OutputInfo {
     pub x: i32 = 0
     pub y: i32 = 0
     pub enabled: bool = true
+    pub active: bool = false
     pub hdr: bool = false
     pub hdr_capable: bool = false
     pub vrr: VrrMode = .Off
@@ -185,7 +186,7 @@ pub struct OutputManager {
 
 pub fn OutputManager.new(width: u32, height: u32) -> OutputManager {
     let mgr: OutputManager = OutputManager {}
-    mgr.list.push(OutputInfo { name: "HEADLESS-1", width, height })
+    mgr.list.push(OutputInfo { name: "HEADLESS-1", width, height, active: true })
     mgr
 }
 

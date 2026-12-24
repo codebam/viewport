@@ -1,0 +1,785 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Live runtime helpers for ext-session-lock-v1 lifecycle & focus,
+/// clipboard / primary-selection pipe fd transfer & history,
+/// popup + ext-background-effect-v1 + window-rule blur compositing,
+/// zwp_idle_inhibit_v1 / ext_idle_notifier_v1 / lock-delay activity,
+/// zero-opacity self-healing, and live --watch-config rule reloads.
+namespace artery.runtime_lock_clip
+
+pub const MAX_CLIP_BYTES: u64 = 1_048_576u64
+pub const OPACITY_HEAL_GRACE_MS: u64 = 350u64
+pub const LOCK_UNDRAWN_WARN_MS: u64 = 3_000u64
+
+pub struct ClipHistoryEntry {
+    pub id: u64
+    pub text: str
+    pub mimes: Vec<str>
+}
+
+pub struct ActiveClipPipe {
+    pub fd: i32
+    pub buf: Vec<u8>
+    pub mimes: Vec<str>
+    pub started_ms: u64
+}
+
+pub struct LockClipState {
+    pub clip_history: Vec<ClipHistoryEntry> = []
+    pub next_clip_id: u64 = 1u64
+    pub active_clip_pipes: Vec<ActiveClipPipe> = []
+    pub internal_clip_bytes: Vec<u8> = []
+    pub internal_clip_mimes: Vec<str> = []
+    pub kbd_clients: Map<u64, u64> = Map.new()
+    pub opacity_zero_since: Map<u32, u64> = Map.new()
+    pub last_lock_gen_logged: u64 = 0u64
+    pub lock_started_ms: u64 = 0u64
+    pub lock_warned_gen: u64 = 0u64
+    pub last_delay_deadline_logged: u64 = 0u64
+    pub last_activity_ms: u64 = 0u64
+    pub rule_blur_logged: Map<u32, bool> = Map.new()
+    pub rule_applied_once: Map<u32, bool> = Map.new()
+    pub surface_has_committed_buf: Map<u64, bool> = Map.new()
+    pub surface_pending_null_attach: Map<u64, bool> = Map.new()
+    pub config_watch_pending_ms: Option<u64> = .None
+    pub spawned_lock_gen: u64 = 0u64
+}
+
+pub fn LockClipState.new(now_ms: u64) -> LockClipState {
+    LockClipState {
+        last_activity_ms: now_ms,
+    }
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\\' { b.push_str("\\\\") }
+        else if ch == '\n' { b.push_str("\\n") }
+        else if ch == '\r' { b.push_str("\\r") }
+        else if ch == '\t' { b.push_str("\\t") }
+        else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_text_mime(m: str) -> bool {
+    m == "text/plain;charset=utf-8"
+        || m == "text/plain; charset=utf-8"
+        || m == "text/plain"
+        || m == "UTF8_STRING"
+        || m == "STRING"
+        || m == "TEXT"
+}
+
+priv fn pick_text_mime(mimes: [str]) -> Option<str> {
+    let preferred: [str; 5] = [
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+        "STRING",
+    ]
+    for p in preferred {
+        for m in mimes {
+            if m == p {
+                return .Some(m.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Apply horizontal box blur over `[rx0, rx1) x [ry0, ry1)` optionally masked by a WlRegion.
+pub fn apply_box_blur_rgba(
+    mut buf: Vec<u8>,
+    fw: i32,
+    fh: i32,
+    origin_x: i32,
+    origin_y: i32,
+    rx0: i32,
+    ry0: i32,
+    rx1: i32,
+    ry1: i32,
+    reg_opt: Option<vein.compositor.WlRegion>,
+) {
+    let cx0 = std.num.max(rx0, 0i32)
+    let cy0 = std.num.max(ry0, 0i32)
+    let cx1 = std.num.min(rx1, fw)
+    let cy1 = std.num.min(ry1, fh)
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return
+    }
+    let snap = buf.clone()
+    let rad: i32 = 16i32
+    let step: i32 = 4i32
+    for sy in cy0..cy1 {
+        for sx in cx0..cx1 {
+            if reg_opt is .Some(reg) {
+                if !reg.contains_point(sx - origin_x, sy - origin_y) {
+                    continue
+                }
+            }
+            let sb: u32 = 0u32
+            let sg: u32 = 0u32
+            let sr: u32 = 0u32
+            let cnt: u32 = 0u32
+            let dx = 0i32 - rad
+            while dx <= rad {
+                let kx = sx + dx
+                if kx >= 0i32 && kx < fw {
+                    let koff = (sy.to_u64() * fw.to_u64() + kx.to_u64()) * 4u64
+                    if koff + 3u64 < snap.len() {
+                        sb += snap[koff].to_u32()
+                        sg += snap[koff + 1u64].to_u32()
+                        sr += snap[koff + 2u64].to_u32()
+                        cnt += 1u32
+                    }
+                }
+                dx += step
+            }
+            if cnt > 0u32 {
+                let doff = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
+                if doff + 3u64 < buf.len() {
+                    buf[doff] = (sb / cnt).to_u8()
+                    buf[doff + 1u64] = (sg / cnt).to_u8()
+                    buf[doff + 2u64] = (sr / cnt).to_u8()
+                    buf[doff + 3u64] = 0xffu8
+                }
+            }
+        }
+    }
+}
+
+/// Alpha-blend a surface pixel buffer (`format`: 0=ARGB8888, 1=XRGB8888) onto `dst`.
+pub fn blend_surface_onto(
+    mut dst: Vec<u8>,
+    fw: i32,
+    fh: i32,
+    src: [u8],
+    sw: i32,
+    sh: i32,
+    stride: u32,
+    fmt: u32,
+    dst_x: i32,
+    dst_y: i32,
+    src_x: i32,
+    src_y: i32,
+) {
+    let opaque = fmt == 1u32
+    for row in 0..sh {
+        let sy = dst_y + row
+        if sy < 0i32 || sy >= fh { continue }
+        let ry = src_y + row
+        if ry < 0i32 { continue }
+        for col in 0..sw {
+            let sx = dst_x + col
+            if sx < 0i32 || sx >= fw { continue }
+            let rx = src_x + col
+            if rx < 0i32 { continue }
+            let soff = ry.to_u64() * stride.to_u64() + rx.to_u64() * 4u64
+            let doff = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
+            if soff + 3u64 >= src.len() || doff + 3u64 >= dst.len() { continue }
+            let sa = if opaque { 255u32 } else { src[soff + 3u64].to_u32() }
+            if sa >= 255u32 {
+                dst[doff] = src[soff]
+                dst[doff + 1u64] = src[soff + 1u64]
+                dst[doff + 2u64] = src[soff + 2u64]
+                dst[doff + 3u64] = 0xffu8
+            } else if sa > 0u32 {
+                let inv = 255u32 - sa
+                let b = src[soff].to_u32() + (dst[doff].to_u32() * inv) / 255u32
+                let g = src[soff + 1u64].to_u32() + (dst[doff + 1u64].to_u32() * inv) / 255u32
+                let r = src[soff + 2u64].to_u32() + (dst[doff + 2u64].to_u32() * inv) / 255u32
+                dst[doff] = if b > 255u32 { 255u8 } else { b.to_u8() }
+                dst[doff + 1u64] = if g > 255u32 { 255u8 } else { g.to_u8() }
+                dst[doff + 2u64] = if r > 255u32 { 255u8 } else { r.to_u8() }
+                dst[doff + 3u64] = 0xffu8
+            }
+        }
+    }
+}
+
+/// Composite a foreign-toplevel capture buffer INCLUDING any child `xdg_popup`
+/// surfaces and their `ext-background-effect-v1` backdrop blur regions.
+pub fn composite_window_capture_with_popups(
+    rt: artery.runtime.ArteryRuntime,
+    target_win_id: u64,
+    base_surf_id: u64,
+    gx: i32,
+    gy: i32,
+    gw: u32,
+    gh: u32,
+) -> Option<Vec<u8>> {
+    let pi = match rt.find_surface_pixels(base_surf_id) {
+        .Some(i) => i
+        .None => return .None,
+    }
+    let sp = rt.surface_pixels[pi]
+    let iw = gw.to_i32()
+    let ih = gh.to_i32()
+    let total = gw.to_u64() * gh.to_u64() * 4u64
+    let out: Vec<u8> = std.Vec.filled(total, 0u8)
+    let bi: u64 = 3u64
+    while bi < total { out[bi] = 0xffu8; bi += 4u64 }
+
+    blend_surface_onto(
+        mut out,
+        iw,
+        ih,
+        sp.pixels.view_of(),
+        iw,
+        ih,
+        sp.stride,
+        sp.format,
+        0i32,
+        0i32,
+        gx,
+        gy,
+    )
+
+    // Find the parent xdg_surface object id for this window.
+    let parent_xdg: u64 = 0u64
+    for si in 0..rt.handlers.xdg.surfaces.len() {
+        if rt.handlers.xdg.surfaces[si].window_id == target_win_id {
+            parent_xdg = rt.handlers.xdg.surfaces[si].obj_id
+            break
+        }
+    }
+    if parent_xdg != 0u64 {
+        for pop_i in 0..rt.space.popups.popups.len() {
+            let pop = rt.space.popups.popups[pop_i]
+            if !pop.mapped || pop.parent_surface_id != parent_xdg {
+                continue
+            }
+            let px = pop.geometry.x
+            let py = pop.geometry.y
+            let pw = pop.geometry.width
+            let ph = pop.geometry.height
+
+            // Apply backdrop blur under popup's ext-background-effect-v1 region BEFORE blending.
+            let blur_obj_id: u64 = 0u64
+            for be in rt.handlers.bg_effect.effects {
+                if be.surface_id == pop.surface_id && be.active {
+                    blur_obj_id = be.obj_id
+                    break
+                }
+            }
+            if blur_obj_id != 0u64 {
+                if rt.bg_blur_regions.get_view(blur_obj_id) is .Some(reg) {
+                    let b = reg.bounds()
+                    apply_box_blur_rgba(
+                        mut out,
+                        iw,
+                        ih,
+                        px,
+                        py,
+                        px + b.x,
+                        py + b.y,
+                        px + b.x + b.w,
+                        py + b.y + b.h,
+                        .Some(reg.clone_region()),
+                    )
+                }
+            }
+            if rt.find_surface_pixels(pop.surface_id) is .Some(ppi) {
+                let psp = rt.surface_pixels[ppi]
+                let cw = if pw > 0i32 { std.num.min(pw, psp.width.to_i32()) } else { psp.width.to_i32() }
+                let ch = if ph > 0i32 { std.num.min(ph, psp.height.to_i32()) } else { psp.height.to_i32() }
+                blend_surface_onto(
+                    mut out,
+                    iw,
+                    ih,
+                    psp.pixels.view_of(),
+                    cw,
+                    ch,
+                    psp.stride,
+                    psp.format,
+                    px,
+                    py,
+                    0i32,
+                    0i32,
+                )
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Format clipboard history JSON (newest first) for `clipboard.query`.
+pub fn format_clipboard_history(lc: LockClipState) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"clipboard.history\",\"entries\":[")
+    for i in 0..lc.clip_history.len() {
+        if i > 0 { b.push_byte(',') }
+        let e = lc.clip_history[i]
+        b.push_str("{\"id\":${e.id},\"text\":\"${escape_json_str(e.text)}\"}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{\"type\":\"clipboard.history\",\"entries\":[]}"
+}
+
+priv fn push_history_entry(mut lc: LockClipState, max_cap: u64, text: str, mimes: Vec<str>) {
+    if max_cap == 0u64 || text.is_empty() {
+        return
+    }
+    // Deduplicate existing identical text and move to front (newest first).
+    let keep: Vec<ClipHistoryEntry> = []
+    for i in 0..lc.clip_history.len() {
+        if lc.clip_history[i].text != text {
+            keep.push(lc.clip_history[i].clone())
+        }
+    }
+    let id = lc.next_clip_id
+    lc.next_clip_id += 1u64
+    let next: Vec<ClipHistoryEntry> = [ClipHistoryEntry { id, text: text.clone(), mimes: mimes.clone() }]
+    for i in 0..keep.len() {
+        if next.len() >= max_cap { break }
+        next.push(keep[i].clone())
+    }
+    lc.clip_history = next
+}
+
+/// Activate an internal clipboard offer from a saved history entry ID (moves it to newest).
+pub fn paste_history_entry(
+    mut lc: LockClipState,
+    mut sel: vein.handlers.SelectionState,
+    entry_id: u64,
+) -> bool needs { vein.VeinSys } {
+    let found: Option<ClipHistoryEntry> = .None
+    let keep: Vec<ClipHistoryEntry> = []
+    for i in 0..lc.clip_history.len() {
+        if lc.clip_history[i].id == entry_id {
+            found = .Some(lc.clip_history[i].clone())
+        } else {
+            keep.push(lc.clip_history[i].clone())
+        }
+    }
+    if found is .Some(entry) {
+        let next: Vec<ClipHistoryEntry> = [entry.clone()]
+        for i in 0..keep.len() {
+            next.push(keep[i].clone())
+        }
+        lc.clip_history = next
+        lc.internal_clip_bytes = std.bytes.of_str(entry.text).view_of().to_vec()
+        let mimes: Vec<str> = if entry.mimes.is_empty() {
+            ["text/plain;charset=utf-8", "text/plain"]
+        } else {
+            entry.mimes.clone()
+        }
+        lc.internal_clip_mimes = mimes.clone()
+        sel.set_internal_clipboard(mimes)
+        return true
+    }
+    false
+}
+
+/// Forget all clipboard history AND withdraw any active clipboard offer.
+pub fn forget_clipboard(
+    mut lc: LockClipState,
+    mut sel: vein.handlers.SelectionState,
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    lc.clip_history = []
+    lc.internal_clip_bytes = []
+    lc.internal_clip_mimes = []
+    for i in 0..lc.active_clip_pipes.len() {
+        let _ = artery.sys.ArterySys.fd_close(lc.active_clip_pipes[i].fd)
+    }
+    lc.active_clip_pipes = []
+    sel.clear_clipboard()
+}
+
+/// Drain pending Wayland selection `receive` requests and record clipboard history via nonblocking pipes.
+pub fn service_clipboard_pipes(
+    mut lc: LockClipState,
+    mut sel: vein.handlers.SelectionState,
+    max_history: u64,
+    now_ms: u64,
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    // 1. Handle client `receive(mime, fd)` requests.
+    let pending = sel.pending_receives.clone()
+    sel.pending_receives = []
+    for i in 0..pending.len() {
+        let req = pending[i]
+        if req.fd < 0i32 { continue }
+        if req.is_internal {
+            if !req.is_primary && !lc.internal_clip_bytes.is_empty() {
+                let _ = artery.sys.ArterySys.fd_write_all(
+                    req.fd,
+                    lc.internal_clip_bytes.view_of(),
+                    lc.internal_clip_bytes.len(),
+                )
+            }
+            let _ = artery.sys.ArterySys.fd_close(req.fd)
+        } else if req.source_id != 0u64 {
+            let _ = sel.send_from_source(req.source_id, req.mime, req.fd)
+            let _ = artery.sys.ArterySys.fd_close(req.fd)
+        } else {
+            let _ = artery.sys.ArterySys.fd_close(req.fd)
+        }
+    }
+
+    // 2. If clipboard changed to a live client source and history is enabled, capture text via pipe.
+    if sel.clipboard_changed {
+        sel.clipboard_changed = false
+        if max_history > 0u64 && sel.clipboard_source != 0u64 && !sel.clipboard_internal {
+            let mimes: Vec<str> = []
+            for s in sel.sources {
+                if s.obj_id == sel.clipboard_source {
+                    mimes = s.mimes.clone()
+                    break
+                }
+            }
+            if pick_text_mime(mimes.view_of()) is .Some(tm) {
+                if artery.sys.create_pipe() is .Ok(fds) {
+                    let ok = sel.send_from_source(sel.clipboard_source, tm, fds.b)
+                    let _ = artery.sys.ArterySys.fd_close(fds.b)
+                    if ok {
+                        let kept_mimes: Vec<str> = []
+                        for m in mimes {
+                            if is_text_mime(m) { kept_mimes.push(m.clone()) }
+                        }
+                        if kept_mimes.is_empty() { kept_mimes = ["text/plain;charset=utf-8", "text/plain"] }
+                        lc.active_clip_pipes.push(ActiveClipPipe {
+                            fd: fds.a,
+                            buf: [],
+                            mimes: kept_mimes,
+                            started_ms: now_ms,
+                        })
+                    } else {
+                        let _ = artery.sys.ArterySys.fd_close(fds.a)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Drain active history capture pipes nonblockingly.
+    let still_open: Vec<ActiveClipPipe> = []
+    let scratch: [u8; 4096] = [0; 4096]
+    for i in 0..lc.active_clip_pipes.len() {
+        let p = lc.active_clip_pipes[i].clone()
+        let closed = false
+        loop {
+            let n = artery.sys.ArterySys.fd_read(p.fd, mut scratch, 4096u64)
+            if n > 0 {
+                let un = n.to_u64()
+                let avail = if MAX_CLIP_BYTES > p.buf.len() { MAX_CLIP_BYTES - p.buf.len() } else { 0u64 }
+                let take = if un < avail { un } else { avail }
+                for j in 0..take {
+                    p.buf.push(scratch[j])
+                }
+                if take < un {
+                    closed = true
+                    break
+                }
+            } else if n == 0 {
+                closed = true
+                break
+            } else {
+                let err = 0 - n
+                if err == 11 {
+                    break
+                }
+                closed = true
+                break
+            }
+        }
+        if !closed && (now_ms > p.started_ms && (now_ms - p.started_ms) > 2000u64) {
+            closed = true
+        }
+        if closed {
+            let _ = artery.sys.ArterySys.fd_close(p.fd)
+            if !p.buf.is_empty() {
+                let text = std.text.from_utf8_lossy(p.buf.view_of())
+                push_history_entry(mut lc, max_history, text, p.mimes)
+            }
+        } else {
+            still_open.push(move p)
+        }
+    }
+    lc.active_clip_pipes = still_open
+}
+
+/// Update `wl_keyboard` enter/leave focus for accepted `ext-session-lock-v1` surfaces.
+pub fn sync_lock_keyboard_focus(
+    mut lc: LockClipState,
+    mut sl: vein.handlers.SessionLockState,
+    wl_keyboards: [u64],
+) needs { vein.VeinSys } {
+    if !sl.locked || sl.builtin_locked || sl.active_lock_obj == 0u64 {
+        if sl.focused_surface_id != 0u64 && sl.focused_client_id != 0u64 {
+            for k in wl_keyboards {
+                if (lc.kbd_clients.get_cloned(k) ?? 0u64) == sl.focused_client_id {
+                    let sarg = vein.wl.RawArg.empty()
+                    sarg.kind = vein.wl.ARG_OBJ
+                    sarg.obj_id = sl.focused_surface_id
+                    let ser = sl.focus_serial
+                    sl.focus_serial += 1u32
+                    vein.wl.post_event(k, vein.proto.EV_WL_KEYBOARD_LEAVE, [vein.wl.RawArg.uint(ser), sarg], [])
+                }
+            }
+            sl.focused_surface_id = 0u64
+            sl.focused_client_id = 0u64
+        }
+        return
+    }
+    let want_surf: u64 = 0u64
+    let want_client: u64 = 0u64
+    for ls in sl.surfaces {
+        if ls.lock_obj_id == sl.active_lock_obj && ls.acked && ls.has_buffer && !ls.stale {
+            want_surf = ls.surface_id
+            want_client = ls.client_id
+            break
+        }
+    }
+    if want_surf == 0u64 || (want_surf == sl.focused_surface_id && want_client == sl.focused_client_id) {
+        return
+    }
+    if sl.focused_surface_id != 0u64 && sl.focused_client_id != 0u64 {
+        for k in wl_keyboards {
+            if (lc.kbd_clients.get_cloned(k) ?? 0u64) == sl.focused_client_id {
+                let sarg = vein.wl.RawArg.empty()
+                sarg.kind = vein.wl.ARG_OBJ
+                sarg.obj_id = sl.focused_surface_id
+                let ser = sl.focus_serial
+                sl.focus_serial += 1u32
+                vein.wl.post_event(k, vein.proto.EV_WL_KEYBOARD_LEAVE, [vein.wl.RawArg.uint(ser), sarg], [])
+            }
+        }
+    }
+    sl.focused_surface_id = want_surf
+    sl.focused_client_id = want_client
+    for k in wl_keyboards {
+        if (lc.kbd_clients.get_cloned(k) ?? 0u64) == want_client {
+            let sarg = vein.wl.RawArg.empty()
+            sarg.kind = vein.wl.ARG_OBJ
+            sarg.obj_id = want_surf
+            let arr = vein.wl.RawArg.empty()
+            arr.kind = vein.wl.ARG_ARRAY
+            let ser = sl.focus_serial
+            sl.focus_serial += 1u32
+            vein.wl.post_event(k, vein.proto.EV_WL_KEYBOARD_ENTER, [vein.wl.RawArg.uint(ser), sarg, arr], [])
+        }
+    }
+}
+
+/// Returns true if surface already has an xdg / layer role (for `ext-session-lock-v1` role check).
+pub fn surface_has_non_lock_role(rt: artery.runtime.ArteryRuntime, surface_id: u64) -> bool {
+    for xs in rt.handlers.xdg.surfaces {
+        if xs.surface_id == surface_id && xs.has_role {
+            return true
+        }
+    }
+    for ls in rt.handlers.layer.surfaces {
+        if ls.surface_id == surface_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Record user activity (e.g. from `zwp_virtual_keyboard_v1.key`): resets idle timer
+/// and cancels any armed `idle.lock_delay` window, waking blanked outputs.
+pub fn record_user_activity(
+    mut lc: LockClipState,
+    mut state: artery.state.ArteryState,
+    now_ms: u64,
+) needs { artery.sys.ArterySys } {
+    lc.last_activity_ms = now_ms
+    state.input.idle.notify_activity(now_ms)
+    if state.lock_power.lock_delay_deadline_ms.is_some() {
+        state.lock_power.lock_delay_deadline_ms = .None
+        state.lock_power.lock_delay_keep_blanked = false
+        state.lock_power.outputs_blanked = false
+        lc.last_delay_deadline_logged = 0u64
+        artery.sys.log_err("lock: cancelled by user activity")
+        state.needs_render = true
+    }
+}
+
+/// Tick lock-command spawning, built-in lock logging/warnings, lock-delay logging,
+/// Wayland `zwp_idle_inhibit_v1` + `ext_idle_notifier_v1`, and zero-opacity self-healing.
+pub fn tick_lock_idle_and_heal(
+    mut lc: LockClipState,
+    mut state: artery.state.ArteryState,
+    mut sl: vein.handlers.SessionLockState,
+    mut input_ext: vein.handlers.InputExtState,
+    space: vein.desktop.Space,
+    now_ms: u64,
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    // 1. Lock delay armed log.
+    if state.lock_power.lock_delay_deadline_ms is .Some(dl) {
+        if dl != lc.last_delay_deadline_logged {
+            lc.last_delay_deadline_logged = dl
+            let secs = state.lock_power.lock_delay_ms / 1000u64
+            artery.sys.log_err("lock: standing black for ${secs}s")
+        }
+    }
+
+    // 2. Sync lock transitions initiated by IPC `session.lock` or delay expiry.
+    if state.lock_power.locked && state.lock_power.lock_generation != lc.last_lock_gen_logged {
+        let prev_dl = lc.last_delay_deadline_logged
+        lc.last_delay_deadline_logged = 0u64
+        if prev_dl != 0u64 {
+            artery.sys.log_err("lock: delay over; locking")
+        }
+        lc.last_lock_gen_logged = state.lock_power.lock_generation
+        lc.lock_started_ms = now_ms
+        match state.lock_power.mode {
+            .Command(cmd) => {
+                if lc.spawned_lock_gen != state.lock_power.lock_generation {
+                    lc.spawned_lock_gen = state.lock_power.lock_generation
+                    let _ = artery.sys.spawn_sh(cmd)
+                }
+            }
+            .BuiltIn => {
+                let _ = sl.supersede_for_builtin()
+                artery.sys.log_err("the shell draws the lock screen")
+            }
+        }
+        artery.sys.log_err("session locked")
+    } else if !state.lock_power.locked && sl.builtin_locked {
+        sl.unlock_from_builtin()
+        lc.lock_warned_gen = 0u64
+    }
+
+    // 3. Warn after 3s if built-in lock screen is still not drawing.
+    if state.lock_power.locked && state.lock_power.lock_owned_by_shell && !state.lock_power.is_drawing() {
+        let gen = state.lock_power.lock_generation
+        if lc.lock_warned_gen != gen && now_ms > lc.lock_started_ms && (now_ms - lc.lock_started_ms) >= LOCK_UNDRAWN_WARN_MS {
+            lc.lock_warned_gen = gen
+            artery.sys.log_err("the shell has not drawn a lock screen yet")
+        }
+    }
+
+    // 4. Wayland zwp_idle_inhibit_v1 + ext_idle_notifier_v1.
+    if lc.last_activity_ms == 0u64 {
+        lc.last_activity_ms = now_ms
+    }
+    let inhibited = input_ext.is_idle_inhibited(space)
+    let idle_ms = if inhibited {
+        0u64
+    } else if now_ms > lc.last_activity_ms {
+        now_ms - lc.last_activity_ms
+    } else {
+        0u64
+    }
+    for i in 0..input_ext.idle_notifications.len() {
+        let n = input_ext.idle_notifications[i]
+        if !inhibited && idle_ms >= n.timeout_ms.to_u64() {
+            if !n.idled {
+                input_ext.idle_notifications[i].idled = true
+                vein.wl.post_event(n.obj_id, vein.proto.EV_EXT_IDLE_NOTIFICATION_V1_IDLED, [], [])
+            }
+        } else if n.idled {
+            input_ext.idle_notifications[i].idled = false
+            vein.wl.post_event(n.obj_id, vein.proto.EV_EXT_IDLE_NOTIFICATION_V1_RESUMED, [], [])
+        }
+    }
+
+    // 5. Heal views left at opacity 0 after grace period (`tests/see-through.test.sh`).
+    for i in 0..state.views.items.len() {
+        let vid = state.views.items[i].id
+        if state.views.items[i].opacity <= 0.001 {
+            match lc.opacity_zero_since.get_cloned(vid) {
+                .Some(t0) => {
+                    if now_ms >= t0 && (now_ms - t0) >= OPACITY_HEAL_GRACE_MS {
+                        state.views.items[i].opacity = 1.0
+                        let _ = lc.opacity_zero_since.remove(vid)
+                        state.needs_render = true
+                        artery.sys.log_err("view $vid: drawn see-through (opacity 0); restoring to 1.0")
+                    }
+                }
+                .None => {
+                    lc.opacity_zero_since.insert(vid, now_ms)
+                }
+            }
+        } else if lc.opacity_zero_since.contains(vid) {
+            let _ = lc.opacity_zero_since.remove(vid)
+        }
+    }
+}
+
+/// Apply window rule blur/floating/rect on sync and log `"type":"view.blur"` transitions.
+pub fn sync_window_rules(
+    mut lc: LockClipState,
+    mut state: artery.state.ArteryState,
+    vidx: u64,
+    vid: u32,
+    app_id: str,
+    title: str,
+    now_ms: u64,
+) needs { artery.sys.ArterySys } {
+    let matched = artery.config.rules.find_window_rule(state.config.rules.view_of(), app_id, title)
+    let want_blur = false
+    if matched is .Some(rule) {
+        if !state.views.items[vidx].capture_resolved {
+            if rule.capture_allowed is .Some(ca) { state.views.items[vidx].capture_allowed = ca }
+        }
+        if rule.opacity is .Some(op) { state.views.items[vidx].rule_opacity = op }
+        if rule.blur is .Some(b) {
+            state.views.items[vidx].rule_blur = b
+            want_blur = b
+        } else {
+            state.views.items[vidx].rule_blur = false
+        }
+        if rule.floating is .Some(fl) { state.views.items[vidx].floating = fl }
+        if !(lc.rule_applied_once.get_cloned(vid) ?? false) {
+            lc.rule_applied_once.insert(vid, true)
+            let has_rect = rule.x.is_some() || rule.y.is_some() || rule.width.is_some() || rule.height.is_some()
+            if has_rect {
+                let rx = rule.x ?? state.views.items[vidx].box_rect.x
+                let ry = rule.y ?? state.views.items[vidx].box_rect.y
+                let rw = rule.width ?? state.views.items[vidx].box_rect.width
+                let rh = rule.height ?? state.views.items[vidx].box_rect.height
+                state.views.items[vidx].box_rect = artery.state.views.Rect { x: rx, y: ry, width: rw, height: rh }
+                state.views.items[vidx].placed = true
+                state.views.items[vidx].placed_at_ms = .Some(now_ms)
+                if !state.stack_order.contains(vid) {
+                    state.stack_order.push(vid)
+                }
+                state.restack()
+            }
+        }
+    } else {
+        state.views.items[vidx].rule_blur = false
+    }
+    let prev_blur = lc.rule_blur_logged.get_cloned(vid) ?? false
+    if want_blur != prev_blur {
+        lc.rule_blur_logged.insert(vid, want_blur)
+        let bstr = if want_blur { "true" } else { "false" }
+        artery.sys.log_err("{\"type\":\"view.blur\",\"id\":$vid,\"blur\":$bstr}")
+        state.needs_render = true
+    }
+}
+
+/// Reload config file on `--watch-config` changes and re-evaluate window rules (e.g. blur toggled off).
+pub fn poll_config_watch(
+    mut lc: LockClipState,
+    mut state: artery.state.ArteryState,
+    now_ms: u64,
+) needs { artery.sys.ArterySys, std.sys.Fs } {
+    if state.config_watch.inotify_fd >= 0 && state.config_watch.poll_changed() {
+        lc.config_watch_pending_ms = .Some(now_ms + 100u64)
+    }
+    if lc.config_watch_pending_ms is .Some(deadline) {
+        if now_ms >= deadline {
+            lc.config_watch_pending_ms = .None
+            if state.config_watch.path is .Some(p) {
+                if artery.config.load_config_file(p) is .Ok(.Some(cfg)) {
+                    artery.apply.config.apply_config(mut state, cfg)
+                    for vi in 0..state.views.items.len() {
+                        let vid = state.views.items[vi].id
+                        let app_id = state.views.items[vi].app_id.clone()
+                        let title = state.views.items[vi].title.clone()
+                        sync_window_rules(mut lc, mut state, vi, vid, app_id, title, now_ms)
+                    }
+                    state.needs_render = true
+                    artery.sys.log_err("config reloaded from $p")
+                }
+            }
+        }
+    }
+}

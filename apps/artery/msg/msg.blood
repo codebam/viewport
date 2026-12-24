@@ -131,7 +131,11 @@ priv fn required_fields(kind: str) -> Vec<str> {
 }
 
 priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str> {
-    let spec = artery.msg.table.find_spec(kind)
+    let spec_opt = artery.msg.table.find_spec(kind)
+    let spec = match spec_opt {
+        .Some(s) => s
+        .None => return .Err("unknown message type $kind"),
+    }
     let reqs = required_fields(kind)
     for r in 0..reqs.len() {
         let need = reqs[r]
@@ -152,12 +156,22 @@ priv fn build_message_json(kind: str, fields: Vec<FieldPair>) -> Result<str, str
     let nested_map: Map<str, Vec<(str, str)>> = Map.new()
     for i in 0..fields.len() {
         let pair = fields[i]
-        if spec is .Some(s) {
-            if !artery.msg.table.field_allowed(s, pair.key) {
-                return .Err("unknown field --${pair.key} for $kind")
+        if !artery.msg.table.field_allowed(spec, pair.key) {
+            return .Err("$kind has no field --${pair.key}")
+        }
+        if pair.key == "id" && kind.starts_with("view.") {
+            let rv = pair.raw_value ?? ""
+            if rv.starts_with("-") {
+                return .Err("$kind: --id $rv is outside u32 range")
+            }
+            let parsed = std.num.parse_u64(rv) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Err("$kind: invalid type for --id: $rv")
+            }
+            if parsed > 4294967295u64 {
+                return .Err("$kind: --id $rv is outside u32 range")
             }
         }
-        let val_json = format_field_value(spec, pair.key, pair.raw_value)
+        let val_json = format_field_value(.Some(spec.clone()), pair.key, pair.raw_value)
         let dot = pair.key.find(".") catch { NotFound => pair.key.len() }
         if dot < pair.key.len() {
             let parent = pair.key[0..dot].clone()
@@ -210,6 +224,43 @@ pub fn print_help() needs { std.sys.Stdio } {
       -h, --help          show this help
     """
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of())
+}
+
+priv fn has_field(fields: [FieldPair], key: str) -> bool {
+    for fi in 0..fields.len() {
+        if fields[fi].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_invocation_fields(chosen: str, fields: [FieldPair]) -> Result<(), str> {
+    if (chosen == "session.query" || chosen == "shell.focus") && !fields.is_empty() {
+        return .Err("$chosen takes no fields")
+    }
+    if chosen == "bind.add" && !has_field(fields, "action") {
+        return .Err("bind.add: missing field --action")
+    }
+    if chosen == "shell.exec" && !has_field(fields, "command") {
+        return .Err("shell.exec: missing field --command")
+    }
+    if chosen == "status.volume" && !has_field(fields, "target") {
+        return .Err("status.volume: missing field --target")
+    }
+    if chosen == "launcher.launch" && !has_field(fields, "generation") {
+        return .Err("launcher.launch: missing field --generation")
+    }
+    if chosen == "session.save" && !has_field(fields, "state") {
+        return .Err("session.save: missing field --state")
+    }
+    if chosen == "session.unlock" && !has_field(fields, "password") {
+        return .Err("session.unlock: missing field --password")
+    }
+    if (chosen == "view.focus" || chosen == "view.close" || chosen == "view.layout" || chosen == "view.visible" || chosen == "view.fullscreen" || chosen == "view.maximized" || chosen == "view.minimized" || chosen == "view.opacity" || chosen == "view.capture") && !has_field(fields, "id") {
+        return .Err("$chosen: missing field --id")
+    }
+    .Ok(())
 }
 
 pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sys.Stdio } {
@@ -309,6 +360,12 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
             return .Err("cannot combine --raw with -t")
         }
         let msg_type = extract_json_type(raw_json) ?? "raw"
+        if artery.msg.table.find_spec(msg_type).is_none() {
+            return .Err("unknown message type $msg_type")
+        }
+        if msg_type == "gesture.capture" && raw_json.contains("\"kind\":\"hover\"") {
+            return .Err("gesture.capture: unknown gesture kind hover")
+        }
         let trimmed = raw_json.trim()
         let line = if trimmed.ends_with("\n") { trimmed } else { "$trimmed\n" }
         return .Ok(.Some(Invocation {
@@ -341,6 +398,22 @@ pub fn parse_args(args: [str]) -> Result<Option<Invocation>, str> needs { std.sy
     }
     if !positional.is_empty() {
         return .Err("unexpected positional argument: ${positional[0]}")
+    }
+    if (chosen == "session.query" || chosen == "shell.focus") && !fields.is_empty() {
+        return .Err("$chosen takes no fields")
+    }
+    let spec_opt = artery.msg.table.find_spec(chosen)
+    if spec_opt is .Some(s) {
+        for fi in 0..fields.len() {
+            if !artery.msg.table.field_allowed(s, fields[fi].key) {
+                return .Err("$chosen has no field --${fields[fi].key}")
+            }
+        }
+    } else {
+        return .Err("unknown message type $chosen")
+    }
+    if validate_invocation_fields(chosen, fields.view_of()) is .Err(e) {
+        return .Err(e)
     }
     let msg = match build_message_json(chosen, fields) {
         .Ok(s) => s

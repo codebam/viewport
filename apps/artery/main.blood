@@ -260,6 +260,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     }
 
     let state = artery.state.ArteryState.new(opts.width, opts.height)
+    state.config_path = cfg_path.clone()
     artery.apply.config.apply_config(mut state, cfg)
     if std.sys.Env.var("VIEWPORT_OUTPUT_REVERT_SECS") is .Some(rs) {
         let secs = std.num.parse_f64(rs) catch { std.Malformed { .. } => 0.0 }
@@ -347,8 +348,9 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     }
 
     let start_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000
-    state.input.idle.notify_activity(start_ms)
     let last_vblank_ms: u64 = start_ms
+    rt.lc.last_activity_ms = start_ms
+    state.input.idle.notify_activity(start_ms)
     loop {
         let now_ns = artery.sys.ArterySys.monotonic_ns()
         let now_ms = now_ns / 1_000_000
@@ -397,8 +399,54 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             artery.runtime_dbus.handle_service_ipc(mut rt, mut state, pair.0, pair.1)
             rt.handle_ipc_xwayland(mut state, pair.0, pair.1, now_ms)
         }
+        if state.pending_clip_paste_id is .Some(cid) {
+            state.pending_clip_paste_id = .None
+            let _ = artery.runtime_lock_clip.paste_history_entry(mut rt.lc, mut rt.handlers.selection, cid)
+            state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+            rt.display.flush()
+        }
+        if state.pending_clip_forget {
+            state.pending_clip_forget = false
+            artery.runtime_lock_clip.forget_clipboard(mut rt.lc, mut rt.handlers.selection)
+            state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+            rt.display.flush()
+        }
+        if !state.pending_close_view_ids.is_empty() {
+            let close_ids = state.pending_close_view_ids.clone()
+            state.pending_close_view_ids = []
+            for ci in 0..close_ids.len() {
+                let cvid = close_ids[ci]
+                for li in 0..rt.links.len() {
+                    if rt.links[li].view_id == cvid {
+                        let wl_wid = rt.links[li].wl_win_id
+                        for ti in 0..rt.handlers.xdg.toplevels.len() {
+                            if rt.handlers.xdg.toplevels[ti].window_id == wl_wid {
+                                vein.wl.post_event(rt.handlers.xdg.toplevels[ti].obj_id, vein.proto.EV_XDG_TOPLEVEL_CLOSE, [], [])
+                                break
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            rt.display.flush()
+        }
         state.ipc.flush_and_reap(now_ms)
         rt.poll_xw_pending_reads(now_ms)
+        if state.pending_unlock.clone() is .Some((ugen, upw)) {
+            state.pending_unlock = .None
+            let v = state.lock_power.auth.verify(ugen, upw)
+            if v.ok {
+                state.lock_power.unlock()
+                artery.sys.log_err("session unlocked")
+                state.ipc.broadcast("{\"type\":\"session.unlock\",\"generation\":$ugen}", false)
+                state.needs_render = true
+            } else {
+                let umsg = v.message ?? "authentication failed"
+                state.ipc.broadcast("{\"type\":\"session.lock.error\",\"generation\":$ugen,\"message\":\"$umsg\"}", false)
+            }
+            state.ipc.flush_and_reap(now_ms)
+        }
 
         // Poll XWayland WM events if running.
         if rt.x11wm.is_some() {
@@ -421,6 +469,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
         // Poll --watch-shell debounced reload.
         rt.poll_shell_watch(mut state, now_ms)
+        artery.runtime_lock_clip.poll_config_watch(mut rt.lc, mut state, now_ms)
 
         state.tick_housekeeping(now_ms)
         if state.auto_hdr_pending {

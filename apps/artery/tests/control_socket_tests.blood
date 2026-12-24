@@ -112,16 +112,18 @@ test "untrusted client is refused mutating requests and redacted in view.query" 
 
         dispatch_json(mut state, untrusted, "{\"type\":\"view.query\"}")
         let u_vq = take_client_lines(mut state, untrusted)
-        assert u_vq.len() == 2
-        assert u_vq[0].contains("view.added")
-        assert !u_vq[0].contains("\"rect\"")
-        assert u_vq[1].contains("artery.snapshot.complete")
+        assert u_vq.len() == 4
+        assert u_vq[0].contains("\"type\":\"config\"")
+        assert u_vq[1].contains("\"type\":\"screencast.active\"")
+        assert u_vq[2].contains("view.added")
+        assert !u_vq[2].contains("\"rect\"")
+        assert u_vq[3].contains("artery.snapshot.complete")
 
         dispatch_json(mut state, trusted, "{\"type\":\"view.query\"}")
         let t_vq = take_client_lines(mut state, trusted)
-        assert t_vq.len() == 2
-        assert t_vq[0].contains("\"rect\"")
-        assert t_vq[0].contains("800")
+        assert t_vq.len() == 4
+        assert t_vq[2].contains("\"rect\"")
+        assert t_vq[2].contains("800")
     }
 }
 

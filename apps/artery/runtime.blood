@@ -31,6 +31,9 @@ pub struct ViewLink {
     pub logged_place: bool = false
     pub last_title: str = ""
     pub last_app_id: str = ""
+    pub last_wl_fullscreen: bool = false
+    pub last_wl_maximized: bool = false
+    pub last_wl_minimized: bool = false
 }
 
 pub struct X11ViewLink {
@@ -83,6 +86,7 @@ pub struct ArteryRuntime {
     pub cm_enabled: bool = true
     pub blur_enabled: bool = true
     pub xw: XWaylandBridgeState = XWaylandBridgeState.new()
+    pub lc: artery.runtime_lock_clip.LockClipState = artery.runtime_lock_clip.LockClipState.new(0u64)
 }
 
 priv fn push_str_arg(mut payload: Vec<u8>, s: str) -> vein.wl.RawArg {
@@ -613,7 +617,7 @@ priv fn ArteryRuntime.upsert_surface_pixels(mut rt: ArteryRuntime, surface_id: u
     rt.surface_pixels.push(ShmSurfacePixels { surface_id, width: w, height: h, stride, format: fmt, pixels: move pixels })
 }
 
-priv fn ArteryRuntime.find_surface_pixels(rt: ArteryRuntime, surface_id: u64) -> Option<u64> {
+pub fn ArteryRuntime.find_surface_pixels(rt: ArteryRuntime, surface_id: u64) -> Option<u64> {
     for i in 0..rt.surface_pixels.len() {
         if rt.surface_pixels[i].surface_id == surface_id {
             return .Some(i)
@@ -635,6 +639,24 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
         }
         let pix_idx = rt.find_surface_pixels(surf_id)
         let has_buffer = pix_idx.is_some()
+        if !has_buffer {
+            // Unmapped (or never attached): omit from ArteryState.views & emit view.removed if previously mapped.
+            let keep_l: Vec<ViewLink> = []
+            for li in 0..rt.links.len() {
+                if rt.links[li].wl_win_id == tl.window_id {
+                    let vid = rt.links[li].view_id
+                    if rt.links[li].logged_map {
+                        artery.handlers.policy.on_view_closed(mut state, vid, now_ms)
+                        state.ipc.broadcast("{\"type\":\"view.removed\",\"id\":$vid}", false)
+                    }
+                    vein.VeinSys.wl_remove_toplevel_snap(rt.display.handle, tl.window_id)
+                } else {
+                    keep_l.push(rt.links[li].clone())
+                }
+            }
+            rt.links = keep_l
+            continue
+        }
         let link_idx: Option<u64> = .None
         for li in 0..rt.links.len() {
             if rt.links[li].wl_win_id == tl.window_id {
@@ -661,27 +683,46 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
             let changed_props = state.views.items[vidx].title != tl.title || state.views.items[vidx].app_id != tl.app_id
             state.views.items[vidx].app_id = tl.app_id.clone()
             state.views.items[vidx].title = tl.title.clone()
-            state.views.items[vidx].fullscreen = tl.fullscreen
-            state.views.items[vidx].maximized = tl.maximized
-            state.views.items[vidx].minimized = tl.minimized
-            if artery.config.rules.find_window_rule(state.config.rules.view_of(), tl.app_id, tl.title) is .Some(rule) {
-                if !state.views.items[vidx].capture_resolved {
-                    if rule.capture_allowed is .Some(ca) { state.views.items[vidx].capture_allowed = ca }
+            state.views.items[vidx].min_width = tl.min_w
+            state.views.items[vidx].min_height = tl.min_h
+            let wl_state_changed = false
+            if link_idx is .Some(li_s) {
+                if rt.links[li_s].last_wl_fullscreen != tl.fullscreen {
+                    rt.links[li_s].last_wl_fullscreen = tl.fullscreen
+                    state.views.items[vidx].fullscreen = tl.fullscreen
+                    wl_state_changed = true
                 }
-                if rule.opacity is .Some(op) { state.views.items[vidx].rule_opacity = op }
-                if rule.blur is .Some(b) { state.views.items[vidx].rule_blur = b }
-                if rule.floating is .Some(fl) { state.views.items[vidx].floating = fl }
+                if rt.links[li_s].last_wl_maximized != tl.maximized {
+                    rt.links[li_s].last_wl_maximized = tl.maximized
+                    state.views.items[vidx].maximized = tl.maximized
+                    wl_state_changed = true
+                }
+                if rt.links[li_s].last_wl_minimized != tl.minimized {
+                    rt.links[li_s].last_wl_minimized = tl.minimized
+                    state.views.items[vidx].minimized = tl.minimized
+                    wl_state_changed = true
+                }
             }
+            let _ = wl_state_changed
+            artery.runtime_lock_clip.sync_window_rules(mut rt.lc, mut state, vidx, vid, tl.app_id, tl.title, now_ms)
             // Keep vein.desktop.Window metadata synchronized for foreign-toplevel & capture queries.
             for wi in 0..rt.space.windows.len() {
                 if rt.space.windows[wi].id == tl.window_id {
+                    let ft_changed = changed_props
+                        || rt.space.windows[wi].fullscreen != state.views.items[vidx].fullscreen
+                        || rt.space.windows[wi].maximized != state.views.items[vidx].maximized
+                        || rt.space.windows[wi].minimized != state.views.items[vidx].minimized
                     rt.space.windows[wi].app_id = tl.app_id.clone()
                     rt.space.windows[wi].title = tl.title.clone()
+                    rt.space.windows[wi].fullscreen = state.views.items[vidx].fullscreen
+                    rt.space.windows[wi].maximized = state.views.items[vidx].maximized
+                    rt.space.windows[wi].minimized = state.views.items[vidx].minimized
                     rt.space.windows[wi].mapped = has_buffer || rt.space.windows[wi].mapped
-                    if changed_props {
+                    if ft_changed {
                         rt.handlers.foreign_toplevel.notify_window_changed(rt.space.windows[wi])
                     }
                     if has_buffer {
+                        rt.handlers.foreign_toplevel.notify_window_mapped(rt.space.windows[wi])
                         provide { std.mem.Arena } {
                             let ca = std.ffi.CStr.from_str(tl.app_id) catch { std.Malformed { .. } => c"" }
                             let ct = std.ffi.CStr.from_str(tl.title) catch { std.Malformed { .. } => c"" }
@@ -712,6 +753,7 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             if !state.stack_order.contains(vid) {
                                 state.stack_order.push(vid)
                             }
+                            state.restack()
                             state.focused_view_id = vid
                         }
                     }
@@ -781,9 +823,9 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
     if rt.framebuffer.len() != total {
         rt.framebuffer = std.Vec.filled(total, 0u8)
     }
-    // Fail-closed lock screen: solid black until an active ext-session-lock-v1
-    // surface paints on top. Never reveal the unlocked desktop while locked.
-    if rt.handlers.session_lock.locked || state.lock_power.locked {
+    // Fail-closed lock screen and lock-delay black phase: solid black until an active
+    // ext-session-lock-v1 surface paints on top. Never reveal the unlocked desktop while locked/blanked.
+    if state.lock_power.outputs_blanked || rt.handlers.session_lock.locked || state.lock_power.locked {
         let px: u64 = 0
         while px + 3 < total {
             rt.framebuffer[px] = 0u8
@@ -792,24 +834,17 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
             rt.framebuffer[px + 3] = 0xffu8
             px += 4
         }
-        for lsi in 0..rt.handlers.session_lock.surfaces.len() {
-            let ls = rt.handlers.session_lock.surfaces[lsi]
-            if ls.acked {
-                if rt.find_surface_pixels(ls.surface_id) is .Some(pi) {
-                    let sp = rt.surface_pixels[pi]
-                    let cw = std.num.min(sp.width.to_i32(), fw)
-                    let ch = std.num.min(sp.height.to_i32(), fh)
-                    for row in 0..ch {
-                        for col in 0..cw {
-                            let soff = row.to_u64() * sp.stride.to_u64() + col.to_u64() * 4u64
-                            let doff = (row.to_u64() * fw.to_u64() + col.to_u64()) * 4u64
-                            if soff + 3 < sp.pixels.len() && doff + 3 < rt.framebuffer.len() {
-                                rt.framebuffer[doff] = sp.pixels[soff]
-                                rt.framebuffer[doff + 1] = sp.pixels[soff + 1]
-                                rt.framebuffer[doff + 2] = sp.pixels[soff + 2]
-                                rt.framebuffer[doff + 3] = 0xffu8
-                            }
-                        }
+        if rt.handlers.session_lock.locked || state.lock_power.locked {
+            for lsi in 0..rt.handlers.session_lock.surfaces.len() {
+                let ls = rt.handlers.session_lock.surfaces[lsi]
+                if ls.acked && ls.has_buffer && !ls.stale {
+                    if rt.find_surface_pixels(ls.surface_id) is .Some(pi) {
+                        let sp = rt.surface_pixels[pi]
+                        let cw = std.num.min(sp.width.to_i32(), fw)
+                        let ch = std.num.min(sp.height.to_i32(), fh)
+                        artery.runtime_lock_clip.blend_surface_onto(
+                            mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, 0i32, 0i32, 0i32, 0i32
+                        )
                     }
                 }
             }
@@ -863,26 +898,19 @@ pub fn ArteryRuntime.composite_framebuffer(mut rt: ArteryRuntime, state: artery.
             }
             continue
         }
+                if v.rule_blur {
+                    artery.runtime_lock_clip.apply_box_blur_rgba(
+                        mut rt.framebuffer, fw, fh, dst_x, dst_y,
+                        dst_x, dst_y, dst_x + dst_w, dst_y + dst_h, .None
+                    )
+                }
                 if rt.find_surface_pixels(v.surface_id) is .Some(pi) {
                     let sp = rt.surface_pixels[pi]
                     let cw = if dst_w < sp.width.to_i32() { dst_w } else { sp.width.to_i32() }
                     let ch = if dst_h < sp.height.to_i32() { dst_h } else { sp.height.to_i32() }
-                    for row in 0..ch {
-                        let sy = dst_y + row
-                        if sy < 0 || sy >= fh { continue }
-                        for col in 0..cw {
-                            let sx = dst_x + col
-                            if sx < 0 || sx >= fw { continue }
-                            let soff = row.to_u64() * sp.stride.to_u64() + col.to_u64() * 4u64
-                            let doff = (sy.to_u64() * fw.to_u64() + sx.to_u64()) * 4u64
-                            if soff + 3 < sp.pixels.len() && doff + 3 < rt.framebuffer.len() {
-                                rt.framebuffer[doff] = sp.pixels[soff]
-                                rt.framebuffer[doff + 1] = sp.pixels[soff + 1]
-                                rt.framebuffer[doff + 2] = sp.pixels[soff + 2]
-                                rt.framebuffer[doff + 3] = 0xffu8
-                            }
-                        }
-                    }
+                    artery.runtime_lock_clip.blend_surface_onto(
+                        mut rt.framebuffer, fw, fh, sp.pixels.view_of(), cw, ch, sp.stride, sp.format, dst_x, dst_y, 0i32, 0i32
+                    )
                 }
     }
 
@@ -1069,17 +1097,16 @@ priv fn ArteryRuntime.complete_pending_captures(mut rt: ArteryRuntime, state: ar
                                         0i32,
                                         0i32
                                     )
-                                } else if rt.find_surface_pixels(v.surface_id) is .Some(pi) {
-                                    let sp = rt.surface_pixels[pi]
+                                } else if artery.runtime_lock_clip.composite_window_capture_with_popups(rt, target_win_id, v.surface_id, gx, gy, gw, gh) is .Some(win_buf) {
                                     rc = vein.VeinSys.wl_shm_write_buffer(
                                         f.buffer_id,
-                                        sp.pixels.view_of(),
-                                        std.ffi.CSize.from_u64(sp.pixels.len()),
-                                        sp.width,
-                                        sp.height,
-                                        sp.stride,
-                                        gx,
-                                        gy
+                                        win_buf.view_of(),
+                                        std.ffi.CSize.from_u64(win_buf.len()),
+                                        gw,
+                                        gh,
+                                        gw * 4u32,
+                                        0i32,
+                                        0i32
                                     )
                                 }
                                 rt.handlers.screencopy.complete_copy_frame(f.obj_id, rc == 0i32, 0u32, sec, nsec)
@@ -1127,10 +1154,8 @@ pub fn ArteryRuntime.dispatch_wayland_events(
         let r = ev.raw
 
         if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
-            if rt.handlers.session_lock.locked && rt.handlers.session_lock.active_lock_obj != 0u64 {
-                if vein.VeinSys.wl_obj_client(rt.handlers.session_lock.active_lock_obj) == r.client_id {
-                    artery.sys.log_err("session lock client exited without unlocking; session stays locked")
-                }
+            if rt.handlers.session_lock.on_client_disconnect(r.client_id) {
+                artery.sys.log_err("session lock client exited without unlocking; session stays locked")
             }
         }
 
@@ -1155,6 +1180,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                 }
                 if r.opcode == vein.proto.REQ_WL_SEAT_GET_KEYBOARD && r.new_obj_id != 0u64 {
                     rt.wl_keyboards.push(r.new_obj_id)
+                    rt.lc.kbd_clients.insert(r.new_obj_id, r.client_id)
                     ArteryRuntime.send_keyboard_keymap(r.new_obj_id)
                     continue
                 }
@@ -1179,6 +1205,17 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             if r.iface_idx == vein.proto.IFACE_EXT_BACKGROUND_EFFECT_SURFACE_V1 && r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY {
                 let _ = rt.bg_blur_regions.remove(r.obj_id)
+            }
+            if r.iface_idx == vein.proto.IFACE_EXT_SESSION_LOCK_V1 && r.opcode == vein.proto.REQ_EXT_SESSION_LOCK_V1_GET_LOCK_SURFACE {
+                let surf_id = r.args[1].obj_id
+                let has_role = artery.runtime_lock_clip.surface_has_non_lock_role(rt, surf_id)
+                let has_buf = rt.pending_buffer_by_surface.get_cloned(surf_id).is_some()
+                    || (rt.lc.surface_has_committed_buf.get_cloned(surf_id) ?? false)
+                let _ = rt.handlers.session_lock.handle_event_with_checks(ev, mut rt.space, has_role, has_buf)
+                continue
+            }
+            if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 && r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEY {
+                artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
             }
             if r.iface_idx == vein.proto.IFACE_ZWP_VIRTUAL_KEYBOARD_V1 && r.opcode == vein.proto.REQ_ZWP_VIRTUAL_KEYBOARD_V1_KEYMAP {
                 let kfd = r.args[1].fd
@@ -1209,8 +1246,10 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     let buf_id = r.args[0].obj_id
                     if buf_id != 0u64 {
                         rt.pending_buffer_by_surface.insert(r.obj_id, buf_id)
+                        let _ = rt.lc.surface_pending_null_attach.remove(r.obj_id)
                     } else {
                         let _ = rt.pending_buffer_by_surface.remove(r.obj_id)
+                        rt.lc.surface_pending_null_attach.insert(r.obj_id, true)
                     }
                 } else if r.opcode == vein.proto.REQ_WL_SURFACE_FRAME && r.new_obj_id != 0u64 {
                     let cbs = rt.pending_cb_by_surface.get_cloned(r.obj_id) ?? []
@@ -1230,27 +1269,69 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                             break
                         }
                     }
+                    let is_lock_surf = rt.handlers.session_lock.is_any_lock_surface_id(r.obj_id)
+                    let null_attach = rt.lc.surface_pending_null_attach.remove(r.obj_id) ?? false
+                    let copied_buf_id: u64 = 0u64
+                    let copied_opt: Option<vein.compositor.ShmCopyResult> = .None
                     if rt.pending_buffer_by_surface.remove(r.obj_id) is .Some(buf_id) {
-                        let copy_opt = try {
+                        copied_buf_id = buf_id
+                        copied_opt = try {
                             Option<vein.compositor.ShmCopyResult>.Some(rt.compositor.shm.copy_buffer(buf_id, 0u64)?)
                         } catch {
                             _ => Option<vein.compositor.ShmCopyResult>.None
                         }
-                        if copy_opt is .Some(res) {
-                            rt.upsert_surface_pixels(
-                                r.obj_id,
-                                res.meta.width,
-                                res.meta.height,
-                                res.meta.stride,
-                                res.meta.format,
-                                move res.pixels
-                            )
-                            vein.wl.post_event(buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                    }
+                    let allow_buf = true
+                    let active_lock_surf = false
+                    if is_lock_surf {
+                        let bw: u32 = 0u32
+                        let bh: u32 = 0u32
+                        let has_att = false
+                        if copied_opt is .Some(res) {
+                            bw = res.meta.width
+                            bh = res.meta.height
+                            has_att = true
+                        }
+                        let (ab, als) = rt.handlers.session_lock.validate_commit(r.obj_id, has_att, null_attach, bw, bh)
+                        allow_buf = ab
+                        active_lock_surf = als
+                    }
+                    if !allow_buf {
+                        let _ = rt.pending_cb_by_surface.remove(r.obj_id)
+                        continue
+                    }
+                    if !is_lock_surf && null_attach && copied_opt.is_none() {
+                        rt.surface_pixels.retain { sp => sp.surface_id != r.obj_id }
+                        let _ = rt.lc.surface_has_committed_buf.remove(r.obj_id)
+                    } else if !is_lock_surf && !null_attach && copied_opt.is_none() && rt.find_surface_pixels(r.obj_id).is_none() {
+                        // xdg-shell remap: empty commit on an unmapped xdg_toplevel requests a fresh configure.
+                        for ti in 0..rt.handlers.xdg.toplevels.len() {
+                            let tl_rec = rt.handlers.xdg.toplevels[ti]
+                            for si in 0..rt.handlers.xdg.surfaces.len() {
+                                if rt.handlers.xdg.surfaces[si].obj_id == tl_rec.xdg_surface_id && rt.handlers.xdg.surfaces[si].surface_id == r.obj_id {
+                                    let _ = rt.handlers.xdg.configure_toplevel(tl_rec.obj_id, tl_rec.xdg_surface_id, 0i32, 0i32, [])
+                                    break
+                                }
+                            }
                         }
                     }
+                    if copied_opt is .Some(res) {
+                        rt.lc.surface_has_committed_buf.insert(r.obj_id, true)
+                        rt.upsert_surface_pixels(
+                            r.obj_id,
+                            res.meta.width,
+                            res.meta.height,
+                            res.meta.stride,
+                            res.meta.format,
+                            move res.pixels
+                        )
+                        vein.wl.post_event(copied_buf_id, vein.proto.EV_WL_BUFFER_RELEASE, [], [])
+                    }
                     if rt.pending_cb_by_surface.remove(r.obj_id) is .Some(cbs) {
-                        for ci in 0..cbs.len() {
-                            rt.pending_frame_cbs.push(cbs[ci])
+                        if !is_lock_surf || active_lock_surf {
+                            for ci in 0..cbs.len() {
+                                rt.pending_frame_cbs.push(cbs[ci])
+                            }
                         }
                     }
                     state.needs_render = true
@@ -1279,6 +1360,10 @@ pub fn ArteryRuntime.dispatch_wayland_events(
     }
 
     rt.sync_views(mut state, now_ms)
+    artery.runtime_lock_clip.service_clipboard_pipes(mut rt.lc, mut rt.handlers.selection, state.config.clipboard_history, now_ms)
+    state.clipboard_history_json = artery.runtime_lock_clip.format_clipboard_history(rt.lc)
+    artery.runtime_lock_clip.sync_lock_keyboard_focus(mut rt.lc, mut rt.handlers.session_lock, rt.wl_keyboards.view_of())
+    artery.runtime_lock_clip.tick_lock_idle_and_heal(mut rt.lc, mut state, mut rt.handlers.session_lock, mut rt.handlers.input_ext, rt.space, now_ms)
     rt.complete_pending_captures(state, now_ns)
     rt.display.flush()
 }

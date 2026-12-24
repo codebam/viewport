@@ -885,16 +885,7 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
     let req_type = (try { cur.field("type")? } catch { std.json.Bad { .. } => return }).as_str() catch { std.json.Bad { .. } => return }
 
     if req_type == "clipboard.query" {
-        let entries_json = std.bytes.Bytes.new()
-        entries_json.push_byte('[')
-        for i in 0..rt.xw.clip_history.len() {
-            if i > 0u64 { entries_json.push_byte(',') }
-            let e = rt.xw.clip_history[i]
-            entries_json.push_str("{\"id\":${e.id},\"mime\":\"${escape_json(e.mime)}\",\"text\":\"${escape_json(e.text)}\"}")
-        }
-        entries_json.push_byte(']')
-        let arr = entries_json.to_str() ?? "[]"
-        state.ipc.send_to(client_id, "{\"type\":\"clipboard.history\",\"entries\":$arr}")
+        // Handled by ipc/server.blood via state.clipboard_history_json.
         return
     }
     if req_type == "clipboard.paste" {
