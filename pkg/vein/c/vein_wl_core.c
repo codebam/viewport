@@ -508,6 +508,8 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
                 }
                 if (xover < 3u) {
                     wl_resource_post_event(xos->wl, 2u);           // done (deprecated in v3+)
+                } else if (wl_out && wl_out->wl && wl_resource_get_version(wl_out->wl) >= 2) {
+                    wl_resource_post_event(wl_out->wl, 2u);        // wl_output.done commits xdg_output in v3+
                 }
             } else {
                 int32_t ow = d->out_w > 0 ? d->out_w : 1920;
@@ -518,7 +520,11 @@ static int vein_wl_dispatcher(const void *impl, void *target, uint32_t opcode,
                     wl_resource_post_event(xos->wl, 3u, "HEADLESS-1");      // name
                     wl_resource_post_event(xos->wl, 4u, "Headless Output"); // description
                 }
-                wl_resource_post_event(xos->wl, 2u);              // done
+                if (xover < 3u) {
+                    wl_resource_post_event(xos->wl, 2u);          // done
+                } else if (wl_out && wl_out->wl && wl_resource_get_version(wl_out->wl) >= 2) {
+                    wl_resource_post_event(wl_out->wl, 2u);       // wl_output.done
+                }
             }
         }
     }

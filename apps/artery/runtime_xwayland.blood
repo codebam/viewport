@@ -270,7 +270,19 @@ pub fn ArteryRuntime.send_xdg_output_info_scaled(rt: ArteryRuntime, obj_id: u64)
         let da = push_str_arg(mut p_d, o.description)
         vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DESCRIPTION, [da], p_d.view_of())
     }
-    vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
+    if ver < 3u32 {
+        vein.wl.post_event(obj_id, vein.proto.EV_ZXDG_OUTPUT_V1_DONE, [], [])
+    } else {
+        for xi in 0..rt.xdg_outputs.len() {
+            if rt.xdg_outputs[xi].0 == obj_id {
+                let wl_out_obj = rt.xdg_outputs[xi].1
+                if wl_out_obj != 0u64 && vein.VeinSys.wl_obj_version(wl_out_obj) >= 2u32 {
+                    vein.wl.post_event(wl_out_obj, vein.proto.EV_WL_OUTPUT_DONE, [], [])
+                }
+                break
+            }
+        }
+    }
 }
 
 priv fn ArteryRuntime.next_serial(mut rt: ArteryRuntime) -> u32 {
