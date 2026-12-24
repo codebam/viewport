@@ -115,34 +115,47 @@ static void on_video_param_changed(
     v->width = info.info.raw.size.width;
     v->height = info.info.raw.size.height;
 
-    uint32_t data_types = (1u << SPA_DATA_MemPtr);
+    uint32_t stride = v->width * 4u;
+    uint32_t buf_size = stride * v->height;
+    uint32_t data_types = (1u << SPA_DATA_MemFd) | (1u << SPA_DATA_MemPtr);
     if (v->allow_dmabuf) {
         data_types |= (1u << SPA_DATA_DmaBuf);
     }
 
-    uint8_t buf[512];
+    uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    const struct spa_pod *params[3];
+    const struct spa_pod *params[4];
 
     params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 16),
+        SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+        SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)buf_size),
+        SPA_PARAM_BUFFERS_stride, SPA_POD_Int((int32_t)stride),
+        SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_Int((int32_t)data_types)
     );
     params[1] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+        SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_header))
+    );
+    params[2] = (const struct spa_pod *)spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
         SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_region))
     );
-    params[2] = (const struct spa_pod *)spa_pod_builder_add_object(
+    params[3] = (const struct spa_pod *)spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage),
         SPA_PARAM_META_size,
         SPA_POD_Int((int32_t)(sizeof(struct spa_meta_region) * ARTERY_PW_MAX_DAMAGE))
     );
-    pw_stream_update_params(v->stream, params, 3);
+    pw_stream_update_params(v->stream, params, 4);
 }
 
 static const struct pw_stream_events g_video_events = {
@@ -216,13 +229,23 @@ ArteryPwVideo *artery_pw_video_create(
 
     uint8_t pod_buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
-    struct spa_video_info_raw raw;
-    memset(&raw, 0, sizeof(raw));
-    raw.format = SPA_VIDEO_FORMAT_BGRx;
-    raw.size = SPA_RECTANGLE(width, height);
-    raw.framerate = SPA_FRACTION(v->fps_num, v->fps_den);
     const struct spa_pod *params[1];
-    params[0] = spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &raw);
+    struct spa_rectangle def_size = SPA_RECTANGLE(width, height);
+    struct spa_fraction zero_fps = SPA_FRACTION(0, 1);
+    struct spa_fraction max_fps = SPA_FRACTION(v->fps_num, v->fps_den);
+    struct spa_fraction min_fps = SPA_FRACTION(1, 1);
+    params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+            3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA
+        ),
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&def_size),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&zero_fps),
+        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&max_fps, &min_fps, &max_fps)
+    );
 
     enum pw_stream_flags flags = (enum pw_stream_flags)(
         PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS
@@ -318,6 +341,10 @@ int32_t artery_pw_video_push_shm(
 ) {
     if (!v || !v->loop || !v->stream || !pixels) return -1;
     pw_thread_loop_lock(v->loop);
+    if (!v->streaming) {
+        pw_thread_loop_unlock(v->loop);
+        return 1;
+    }
     struct pw_buffer *pbuf = pw_stream_dequeue_buffer(v->stream);
     if (!pbuf) {
         pw_thread_loop_unlock(v->loop);
@@ -330,17 +357,23 @@ int32_t artery_pw_video_push_shm(
         return -1;
     }
     struct spa_data *d = &sbuf->datas[0];
-    uint32_t dst_stride = stride;
+    uint32_t copy_w = (width > 0 && width <= v->width) ? width : v->width;
+    uint32_t dst_stride = copy_w * 4u;
     size_t max_bytes = d->maxsize;
-    size_t need_bytes = (size_t)dst_stride * (size_t)height;
-    uint32_t copy_h = height;
-    if (dst_stride > 0 && need_bytes > max_bytes) {
+    uint32_t copy_h = (height > 0 && height <= v->height) ? height : v->height;
+    if (dst_stride > 0 && (size_t)dst_stride * (size_t)copy_h > max_bytes) {
         copy_h = (uint32_t)(max_bytes / dst_stride);
     }
     if (dst_stride > 0 && copy_h > 0) {
-        memcpy(d->data, pixels, (size_t)dst_stride * (size_t)copy_h);
+        if (stride == dst_stride) {
+            memcpy(d->data, pixels, (size_t)dst_stride * (size_t)copy_h);
+        } else if (stride >= dst_stride) {
+            uint8_t *dst = (uint8_t *)d->data;
+            for (uint32_t y = 0; y < copy_h; y++) {
+                memcpy(dst + (size_t)y * dst_stride, pixels + (size_t)y * stride, dst_stride);
+            }
+        }
     }
-    (void)width;
     d->chunk->offset = 0;
     d->chunk->stride = (int32_t)dst_stride;
     d->chunk->size = dst_stride * copy_h;

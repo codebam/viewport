@@ -138,7 +138,18 @@ pub fn XwaylandProcess.terminate(mut p: XwaylandProcess) needs { VeinXwaylandSys
     if p.pid > 0i32 {
         let _ = VeinXwaylandSys.kill(p.pid, 15i32)
         let status: i32 = 0i32
-        let _ = VeinXwaylandSys.waitpid(p.pid, 0i32, mut status)
+        let reaped = false
+        for _ in 0..20 {
+            let r = VeinXwaylandSys.waitpid(p.pid, 1i32, mut status)
+            if r != 0i32 {
+                reaped = true
+                break
+            }
+        }
+        if !reaped {
+            let _ = VeinXwaylandSys.kill(p.pid, 9i32)
+            let _ = VeinXwaylandSys.waitpid(p.pid, 1i32, mut status)
+        }
         p.pid = 0i32
     }
     if p.wm_fd >= 0i32 {

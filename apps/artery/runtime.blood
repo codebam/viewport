@@ -636,7 +636,7 @@ pub fn ArteryRuntime.configure_toplevel(mut rt: ArteryRuntime, toplevel_obj: u64
     rt.display.flush()
 }
 
-pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+pub fn ArteryRuntime.poll_nested(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.render.VeinRenderSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     if rt.nested is .None {
         return
     }
@@ -918,8 +918,11 @@ priv fn ArteryRuntime.dispatch_key_press(
     is_pressed: bool,
     time_ms: u32,
     now_ms: u64
-) needs { vein.VeinSys, artery.sys.ArterySys } {
+) needs { vein.VeinSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     artery.runtime_lock_clip.record_user_activity(mut rt.lc, mut state, now_ms)
+    if artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, evdev_key, is_pressed) {
+        return
+    }
     if state.lock_power.locked && state.lock_power.lock_owned_by_shell && !rt.handlers.session_lock.locked && rt.shell_surface_id != 0u64 {
         rt.focus_wl_surface(rt.shell_surface_id)
     }
@@ -2270,7 +2273,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     .Ok(())
 }
 
-pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery.services.ArteryDbusSys, artery.services.ArteryPwSys } {
     if rt.seat is .None {
         return
     }
@@ -5877,13 +5880,18 @@ pub fn ArteryRuntime.shutdown(move rt: ArteryRuntime, mut state: artery.state.Ar
         state.shell.child_pid = -1
     }
 
-    // 3. Stop XWayland cleanly.
+    // 3. Stop XWayland cleanly (wm.disconnect closes wm_fd via xcb_disconnect, so clear xw.wm_fd to avoid double-close).
+    let wm_closed_fd = false
     if rt.x11wm is .Some(wm_copy) {
         let wm = wm_copy.clone()
         wm.disconnect()
+        wm_closed_fd = true
     }
     if rt.xwayland is .Some(xw_copy) {
         let xw = xw_copy.clone()
+        if wm_closed_fd {
+            xw.wm_fd = -1i32
+        }
         xw.terminate()
     }
 
