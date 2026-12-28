@@ -14,7 +14,7 @@
   },
   "devDependencies": {
     "vitepress": "^1.6.4",
-    "wrangler": "^4.176.0"
+    "wrangler": "^4.177.0"
   },
   "overrides": {
     "vite": "^7.3.8"
